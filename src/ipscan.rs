@@ -180,7 +180,7 @@ unsafe fn build() {
     );
 
     ctl("STATIC", "网卡:", 0, 16, 58, 40, 18, -1);
-    let nic = ctl(
+    ctl(
         "COMBOBOX",
         "",
         CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
