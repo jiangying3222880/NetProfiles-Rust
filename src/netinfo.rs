@@ -983,30 +983,74 @@ pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
     }
 }
 
-/// Ping（返回毫秒，失败 None）
-pub fn ping(host: &str) -> Option<u32> {
-    // 防参数注入：目标不允许以 "-" 开头（否则可被解析成 ping 的选项，如 -t 导致无限运行）
-    if host.trim().starts_with('-') {
+/// Ping 的三态结果。
+///
+/// 旧实现只有一个 `Option<u32>`，"域名解析不了"和"目标不可达"被混成同一个 None，
+/// 界面上只能显示"不可达"—— 用户填了个错域名，会以为自己网络有问题。
+/// 现在把"解析不了"单独拎出来，界面才能给出可操作的提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PingOutcome {
+    /// 可达，耗时毫秒
+    Reachable(u32),
+    /// 目标合法（IPv4 或能解析的域名）但没有回应
+    Unreachable,
+    /// 目标无法解析成 IPv4 地址（格式非法 / 域名解析失败），附原因
+    Unresolvable(String),
+}
+
+/// 域名 → 第一个 IPv4 地址（解析失败返回 None）。
+///
+/// 用 `ToSocketAddrs` 走系统解析器（getaddrinfo），不自己实现 DNS：
+/// 域名可能是内网域名、可能有 hosts 记录、可能要走 NRPT 规则 ——
+/// 自己解析等于把这些全丢。
+pub fn resolve_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let host = host.trim();
+    if host.is_empty() {
+        // 空串会被 getaddrinfo 当成本机名解析（实测能返回本机 IP），必须挡住
         return None;
     }
-    let out = std::process::Command::new(sys_exe("ping.exe"))
-        .args(["-n", "1", "-w", "1000", host])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    let text = crate::util::os_bytes_to_string(&out.stdout);
-    if text.contains("TTL=") {
-        // "时间=12ms" 或 "time<1ms" 或 "time=12ms"
-        for seg in text.split(['=', '<', ' ']) {
-            if let Ok(v) = seg.trim_end_matches("ms").parse::<u32>() {
-                if seg.ends_with("ms") {
-                    return Some(v);
-                }
-            }
+    // (host, port) 形式的 ToSocketAddrs：端口填 0，只用它的主机解析部分
+    let addrs = (host, 0u16).to_socket_addrs().ok()?;
+    // 只要第一个 IPv4：IcmpSendEcho 只吃 IPv4 地址，IPv6 走不了这条路
+    for a in addrs {
+        if let SocketAddr::V4(v4) = a {
+            // SocketAddrV4::ip() 返回 &Ipv4Addr（指向 socket 内部），这里要拷出来
+            return Some(*v4.ip());
         }
-        Some(0)
-    } else {
-        None
+    }
+    None
+}
+
+/// Ping 一个目标（IPv4 字面量或域名），返回三态结果。
+///
+/// 统一走 `icmp_ping`（`IcmpSendEcho`）—— 旧实现另起一套 `ping.exe` 子进程，
+/// 两套实现的判定口径不一样（子进程版靠文本里有没有 "TTL="，原生版看 ICMP 状态码），
+/// 会出现"多 Ping 说通、主界面说不通"的自相矛盾。现在只留原生这一套。
+///
+/// 超时固定 1000ms（与旧 `ping.exe -w 1000` 一致）。
+pub fn ping_host(host: &str, timeout_ms: u32) -> PingOutcome {
+    let host = host.trim();
+    if host.is_empty() {
+        return PingOutcome::Unresolvable("目标为空".into());
+    }
+    // 防参数注入 / 防误判：目标不允许以 "-" 开头
+    //（历史行为：ping.exe 会把 "-t" 解析成"持续 ping"选项）
+    if host.starts_with('-') {
+        return PingOutcome::Unresolvable("目标不能以 '-' 开头".into());
+    }
+    let ip = match crate::tools::parse_ipv4(host) {
+        Some(_) => host.to_string(),
+        None => match resolve_ipv4(host) {
+            Some(v4) => v4.to_string(),
+            None => {
+                return PingOutcome::Unresolvable(format!("不是合法的 IPv4 地址，且域名解析失败：{}", host));
+            }
+        },
+    };
+    match icmp_ping(&ip, timeout_ms) {
+        Some(ms) => PingOutcome::Reachable(ms),
+        None => PingOutcome::Unreachable,
     }
 }
 
