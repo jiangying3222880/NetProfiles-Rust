@@ -1,0 +1,7 @@
+out 0 -> new_idx=3
+
+当前顺序：
+[0] 总部双IP (group=总部)
+[1] 分公司多DNS (group=分公司)
+[2] 自动获取 (group=-)
+[3] 总部静态 (group=-)
