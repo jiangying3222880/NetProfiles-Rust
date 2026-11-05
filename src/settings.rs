@@ -477,7 +477,7 @@ fn profile_content_valid(p: &crate::store::Profile) -> bool {
             return false;
         }
     }
-    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
         return false;
     }
     if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
@@ -529,7 +529,7 @@ unsafe fn do_import_csv() {
                         ok = false;
                     }
                 }
-                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
                     ok = false;
                 }
                 if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {

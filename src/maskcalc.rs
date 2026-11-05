@@ -172,12 +172,8 @@ fn mask_text_to_bits(s: &str) -> Option<u32> {
     if v == 0 {
         return Some(0); // 0.0.0.0 是合法的 /0
     }
-    let b = tools::mask_to_bits(t);
-    if b == 0 {
-        None // 非连续掩码
-    } else {
-        Some(b)
-    }
+    // mask_to_bits 返回 None = 非连续/非法掩码
+    tools::mask_to_bits(t)
 }
 
 unsafe fn recalc() {

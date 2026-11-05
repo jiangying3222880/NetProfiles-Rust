@@ -803,10 +803,9 @@ fn run_steps(
     match runner.run(&arg_refs) {
         Ok(_) => {
             let bits = crate::tools::mask_to_bits(&mask);
-            applied.push(if bits > 0 {
-                format!("IP {}/{}", ip, bits)
-            } else {
-                format!("IP {}", ip)
+            applied.push(match bits {
+                Some(b) if b > 0 => format!("IP {}/{}", ip, b),
+                _ => format!("IP {}", ip),
             });
             if !p.gateway.is_empty() {
                 applied.push(format!("网关 {}", p.gateway));
@@ -1096,9 +1095,10 @@ pub fn nic_summary(n: &NicInfo) -> String {
     }
     let mut s = n.ips[0].clone();
     if let Some(m) = n.masks.first() {
-        let bits = crate::tools::mask_to_bits(m);
-        if bits > 0 {
-            s = format!("{}/{}", s, bits);
+        if let Some(bits) = crate::tools::mask_to_bits(m) {
+            if bits > 0 {
+                s = format!("{}/{}", s, bits);
+            }
         }
     }
     s

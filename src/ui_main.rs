@@ -431,7 +431,7 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     p.ips = ips;
     // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
     let mask0 = masks.first().cloned().unwrap_or_default();
-    p.mask = if crate::tools::mask_to_bits(&mask0) > 0 {
+    p.mask = if crate::tools::mask_to_bits(&mask0).is_some() {
         mask0
     } else {
         "255.255.255.0".into()
@@ -543,7 +543,11 @@ unsafe fn refresh_adapters() -> bool {
             continue;
         }
         let mut s = format!("{}  {}", n.name, n.ips[0]);
-        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m)).unwrap_or(0);
+        let bits = n
+            .masks
+            .first()
+            .map(|m| crate::tools::mask_to_bits(m).unwrap_or(0))
+            .unwrap_or(0);
         if bits > 0 {
             s.push_str(&format!("/{}", bits));
         }
@@ -1445,7 +1449,7 @@ fn apply_profile_flow(idx: usize) {
                 errs.push(format!("IP 地址不合法: {}", ip));
             }
         }
-        if !p.dhcp && crate::tools::mask_to_bits(&p.mask) == 0 {
+        if !p.dhcp && crate::tools::mask_to_bits(&p.mask).is_none() {
             errs.push(format!("子网掩码不合法: {}", p.mask));
         }
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
