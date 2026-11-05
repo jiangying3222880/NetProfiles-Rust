@@ -37,8 +37,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
+# opt-level 保持 "z"：实测 z→s 仅 +89KB(+11.3%)，而本项目热点
+# （get_nics 每 8 秒一次、ICMP/TCP/UDP 扫描）多是 syscall 主导，
+# 值不回这个价。等有实测性能数据再调。
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# panic = "unwind"：托盘常驻程序里任一工作线程 panic 就 abort 整个进程，
+# 会让用户的配置工具、托盘图标、所有小工具一起消失。
+# unwind 让工作线程的 panic 可被 catch_unwind 捕获，只降级成"一个功能失败"。
+# 实测体积代价 +79,872 字节（787,968 → 867,840，+10.1%），对绿色版可接受。
+panic = "unwind"
 strip = true
+
+[lints.clippy]
+# profiles.json 的 camelCase 字段名（lastUsed / lastAdapter / startMinimized）
+# 是与 C# 版互导的硬约束，不能改名 —— 必须 allow。
+non_snake_case = "allow"
