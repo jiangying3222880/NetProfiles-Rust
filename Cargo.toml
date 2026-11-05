@@ -8,6 +8,41 @@ description = "网络配置管理器 - Rust/Win32 原生版"
 name = "NetProfiles"
 path = "src/main.rs"
 
+# ---------- 编译期开关 ----------
+#
+# 默认**不带任何调试能力**：正式版 exe 里根本不存在 /menudump、/dragtest=
+# 这些调试参数的分支（不是"存在但不常用"，是"根本不在"）。
+#
+# 为什么必须收进 feature（而不是靠"用户不会去敲"）：
+#   ① 这些分支全部跑在**提权进程**下（app.manifest 是 requireAdministrator），
+#      /shotwindow= 还能把命令行里的路径直接拼进 exe 目录写文件；
+#   ② 它们原本在单实例互斥检查**之前**执行，常驻实例运行时照样能被触发，
+#      两个进程会并发写同一个 txt 文件；
+#   ③ 正式版用户误敲一个参数就可能改坏自己的 profiles.json。
+#
+# 开发期需要调试参数时：cargo build --features devtools
+[features]
+default = []
+devtools = []
+
+# ---------- 回归测试 ----------
+#
+# 黄金样本回归（tests/golden_regression.rs）驱动 exe 的 /menudump 与 /dragtest=
+# 两个调试参数来比对基线，而这两个参数**只在 devtools feature 下存在**。
+# 所以本测试目标也只在 devtools 下编译运行：
+#
+#   cargo test                        → 默认构建（验证正式版形状），73 个用例
+#   cargo test --features devtools    → 78 个用例全跑（含 5 个黄金样本）
+#
+# 为什么用 required-features 而不是把整个测试文件用 #[cfg(feature="devtools")]
+# 包起来：前者由 cargo 直接跳过整个目标（连编译都不做，也就不会因为
+# env!("CARGO_BIN_EXE_NetProfiles") 在默认构建下指向"没有调试参数的 exe"
+# 而产生误导性的失败；后者仍会编译出一个"没有 /menudump 却以为有"的空壳。
+[[test]]
+name = "golden_regression"
+path = "tests/golden_regression.rs"
+required-features = ["devtools"]
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -15,6 +50,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
