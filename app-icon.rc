@@ -1,0 +1,3 @@
+// 仅图标（无清单）：NP_SKIP_MANIFEST=1 时给 cargo test 用，
+// 测试二进制不带 requireAdministrator 才能在非提权 shell 里跑。
+1 ICON "app.ico"

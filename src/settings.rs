@@ -1,0 +1,805 @@
+//! 设置窗：常规（自启/导入导出）+ 悬停/左键/右键三动作页，
+//! 每页显示内容可选：配置切换 / 网卡详情 / 快捷入口，各自独立设置。
+//! 键名与 C# 版一致（profiles.json settings 节互通）。
+
+use crate::netinfo;
+use crate::store::ContentCfg;
+use crate::util::*;
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::ptr::null;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::SS_ETCHEDHORZ;
+use windows_sys::Win32::UI::Controls::{
+    BST_CHECKED, LVIS_STATEIMAGEMASK, LVM_DELETEALLITEMS,
+    LVM_GETITEMCOUNT, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
+    LVS_REPORT,
+};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const CW: i32 = 480; // 客户区宽
+const CH: i32 = 600;
+
+const IDC_AUTOSTART: i32 = 10;
+const IDC_IMPORT: i32 = 11;
+const IDC_EXPORT: i32 = 12;
+/// 快捷入口页的装饰控件（分隔线/组标题），随面板一起显隐
+const IDC_MENU_DECOR: i32 = 60;
+const IDC_PAGE: i32 = 13;
+const IDC_SAVE: i32 = 14;
+const IDC_CANCEL: i32 = 15;
+// 每页控件（三页复用，切换时换内容）
+const IDC_CONTENT: i32 = 20;
+// 配置切换面板
+const IDC_SW_GROUPED: i32 = 21;
+const IDC_SW_MAX: i32 = 22;
+const IDC_SW_PER: i32 = 23;
+const IDC_SW_EXIT: i32 = 24;
+// 网卡详情面板
+const IDC_SHOW_IP: i32 = 30;
+const IDC_SHOW_MASK: i32 = 31;
+const IDC_SHOW_GW: i32 = 32;
+const IDC_SHOW_DNS: i32 = 33;
+const IDC_SHOW_MAC: i32 = 34;
+const IDC_SHOW_DOWN: i32 = 35;
+const IDC_NICLIST: i32 = 36;
+// 快捷入口面板（12 项连续 ID）
+// 40..=51（12 项：4 个独立项 + 快捷工具 5 + Windows 位置 4；「网络状态摘要」已下线）
+const IDC_MENU_BASE: i32 = 40;
+// 面板内的无交互标签（也要跟面板一起显隐，否则三页控件叠在一起）
+const IDC_LBL_NIC: i32 = 504;
+const IDC_LBL_NICTIP: i32 = 505;
+const IDC_LBL_SW_MAX: i32 = 506;
+const IDC_LBL_SW_PER: i32 = 507;
+
+static mut HWND: Option<HWND> = None;
+static mut PAGE: usize = 0;
+static mut CONTENT: [i64; 3] = [1, 2, 0];
+static mut CFG: [Option<ContentCfg>; 3] = [None, None, None];
+static mut LOADING: bool = false;
+/// 网卡列表当前的"未勾选"名单（打开设置时从存档载入）。
+/// 用户每次改动都同步进这里，换页/重建列表回填也用它——
+/// 旧版只在点「保存」时从控件读一次，切「设置对象」页就把还没保存的勾选冲掉了。
+static mut NIC_HIDDEN: Option<Vec<String>> = None;
+/// 列表每一行对应的网卡名（建表那一刻的快照）。
+/// 保存时必须按这张表把行号翻译回网卡名：不能用"保存时重新枚举的名单"按下标对，
+/// 中途拔插 USB/虚拟网卡会让整张表错位，把没勾的网卡写进隐藏名单。
+static mut NIC_ROWS: Option<Vec<String>> = None;
+
+unsafe fn h() -> HWND {
+    match &*std::ptr::addr_of!(HWND) {
+        Some(x) => *x,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 调试用：直接切到指定显示内容页（0 配置切换 / 1 网卡详情 / 2 快捷入口），供截图核对版式
+pub fn debug_select_page(p: usize) {
+    unsafe {
+        let hw = h();
+        if hw.is_null() {
+            return;
+        }
+        SendMessageW(GetDlgItem(hw, IDC_CONTENT), CB_SETCURSEL, p.min(2), 0);
+        SendMessageW(
+            hw,
+            WM_COMMAND,
+            ((CBN_SELCHANGE as i32) << 16 | IDC_CONTENT) as usize,
+            GetDlgItem(hw, IDC_CONTENT) as isize,
+        );
+    }
+}
+
+pub fn show(parent: HWND) {    unsafe {
+        if !h().is_null() {
+            SetForegroundWindow(h());
+            return;
+        }
+        PAGE = 0;
+        let store = crate::ui_main::store();
+        CONTENT = [store.content_of(0), store.content_of(1), store.content_of(2)];
+        CFG = [
+            Some(ContentCfg::load(&store, "hover")),
+            Some(ContentCfg::load(&store, "left")),
+            Some(ContentCfg::load(&store, "right")),
+        ];
+        // 网卡隐藏名单以存档为准起手；列表行名快照等 fill_nic_list 时再建
+        NIC_HIDDEN = Some(store.hidden_nics());
+        NIC_ROWS = None;
+        let hinst = GetModuleHandleW(null());
+        let class = w("NPSettingsWnd");
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        wc.hbrBackground = crate::theme::bg_brush();
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        // 计算含边框的窗口尺寸（此前 0×0 创建，GetWindowRect 拿回 0 尺寸，内容全被裁掉只剩标题栏）
+        let wstyle = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
+        let mut wrc: RECT = zeroed();
+        wrc.right = CW;
+        wrc.bottom = CH;
+        AdjustWindowRect(&mut wrc, wstyle, 0);
+        let wd = wrc.right - wrc.left;
+        let ht = wrc.bottom - wrc.top;
+        // WS_EX_DLGMODALFRAME 是 Win95 立体灰边，去掉更现代
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            w("设置").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            0, 0, wd, ht,
+            parent,
+            std::ptr::null_mut(),
+            hinst,
+            null() as *const c_void,
+        );
+        HWND = Some(hwnd);
+        crate::theme::round_corners(hwnd);
+        build();
+        // 居中
+        let mut rc: RECT = zeroed();
+        GetWindowRect(hwnd, &mut rc);
+        let wd = rc.right - rc.left;
+        let ht = rc.bottom - rc.top;
+        let mut pr: RECT = zeroed();
+        GetWindowRect(parent, &mut pr);
+        SetWindowPos(hwnd, std::ptr::null_mut(),
+            pr.left + ((pr.right - pr.left) - wd) / 2,
+            pr.top + ((pr.bottom - pr.top) - ht) / 2,
+            wd, ht, SWP_NOZORDER);
+        ShowWindow(hwnd, SW_SHOW);
+    }
+}
+
+unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: i32, id: i32) -> HWND {
+    let hinst = GetModuleHandleW(null());
+    // 只有输入类控件保留凹边框；按钮/复选框/静态文本全部平铺，
+    // 否则每个复选框都带一圈下陷的方框（用户反馈"方框陷进去"的根源）
+    let ex = if class == "EDIT" || class == "COMBOBOX" { WS_EX_CLIENTEDGE } else { 0 };
+    let h = CreateWindowExW(
+        ex,
+        w(class).as_ptr(),
+        w(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x, y, wd, ht,
+        h(), id as *mut c_void, hinst, null() as *const c_void,
+    );
+    apply_font(h, crate::ui_main::ui_font());
+    h
+}
+
+unsafe fn check(text: &str, x: i32, y: i32, wd: i32, id: i32) -> HWND {
+    ctl("BUTTON", text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, x, y, wd, 22, id)
+}
+
+unsafe fn load_page_controls() {
+    LOADING = true;
+    let page = PAGE;
+    let content = CONTENT[page];
+    SendMessageW(GetDlgItem(h(), IDC_CONTENT), CB_SETCURSEL, content as usize, 0);
+    let c = CFG[page].as_ref().unwrap().clone();
+    // 配置切换
+    set_check(IDC_SW_GROUPED, c.sw_grouped);
+    set_text(GetDlgItem(h(), IDC_SW_MAX), &c.sw_max.to_string());
+    set_text(GetDlgItem(h(), IDC_SW_PER), &c.sw_per.to_string());
+    set_check(IDC_SW_EXIT, c.sw_show_exit);
+    // 网卡详情
+    set_check(IDC_SHOW_IP, c.show_ip);
+    set_check(IDC_SHOW_MASK, c.show_mask);
+    set_check(IDC_SHOW_GW, c.show_gw);
+    set_check(IDC_SHOW_DNS, c.show_dns);
+    set_check(IDC_SHOW_MAC, c.show_mac);
+    set_check(IDC_SHOW_DOWN, c.show_down);
+    fill_nic_list();
+    // 快捷入口（12 项，顺序必须与控件 ID 一一对应）
+    let flags = [
+        c.menu_main, c.menu_multiping, c.menu_mask, c.menu_portscan, c.menu_cam,
+        c.menu_ipscan, c.menu_ncpa, c.menu_netsharing, c.menu_panel, c.menu_devmgr,
+        c.menu_about, c.menu_exit,
+    ];
+    for (i, f) in flags.iter().enumerate() {
+        set_check(IDC_MENU_BASE + i as i32, *f);
+    }
+    show_panels(content as usize);
+    LOADING = false;
+}
+
+unsafe fn set_check(id: i32, v: bool) {
+    SendMessageW(GetDlgItem(h(), id), BM_SETCHECK, if v { BST_CHECKED as usize } else { 0 }, 0);
+}
+
+unsafe fn get_check(id: i32) -> bool {
+    SendMessageW(GetDlgItem(h(), id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+}
+
+unsafe fn fill_nic_list() {
+    let lv = GetDlgItem(h(), IDC_NICLIST);
+    // 清空重建
+    SendMessageW(lv, WM_SETREDRAW, 0, 0);
+    let lv = GetDlgItem(h(), IDC_NICLIST);
+    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+    let names = netinfo::registry_adapter_names();
+    // 勾选态来自 NIC_HIDDEN（存档 + 用户当前改动），不直接读 store：
+    // 这样换页重建列表不会把还没保存的勾选冲掉
+    let hidden = match &*std::ptr::addr_of!(NIC_HIDDEN) {
+        Some(v) => v.clone(),
+        None => Vec::new(),
+    };
+    for (i, n) in names.iter().enumerate() {
+        let mut it: windows_sys::Win32::UI::Controls::LVITEMW = zeroed();
+        it.mask = (windows_sys::Win32::UI::Controls::LVIF_TEXT) as u32;
+        let mut t = w(n);
+        it.pszText = t.as_mut_ptr();
+        it.iItem = i as i32;
+        let idx = SendMessageW(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+        let checked = !hidden.iter().any(|x| x == n);
+        let mut st: windows_sys::Win32::UI::Controls::LVITEMW = zeroed();
+        // LVM_SETITEMSTATE 只认 LVITEM.stateMask（配 state），mask 字段在这里是没用的。
+        // 旧代码写成 st.mask = LVIS_STATEIMAGEMASK → stateMask 为 0 → 一个状态位都不改，
+        // 于是每次打开设置网卡全是未勾选（"勾好保存，重开又全没了"的根因）。
+        st.stateMask = LVIS_STATEIMAGEMASK as u32;
+        st.state = (if checked { 0x2000 } else { 0x1000 }) as u32; // INDEXTOSTATEIMAGEMASK(2/1)
+        st.iItem = idx as i32;
+        SendMessageW(lv, LVM_SETITEMSTATE, idx as usize, &st as *const _ as isize);
+    }
+    NIC_ROWS = Some(names);
+    SendMessageW(lv, WM_SETREDRAW, 1, 0);
+    InvalidateRect(lv, std::ptr::null(), 1);
+}
+
+/// 把列表当前勾选状态同步进 NIC_HIDDEN（未勾选 = 隐藏）。
+/// 只在 collect() 里调用：切页、点保存前都会走一遍，用户改动永不丢失。
+unsafe fn sync_hidden_from_list() {
+    let rows = match &*std::ptr::addr_of!(NIC_ROWS) {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => return,
+    };
+    let lv = GetDlgItem(h(), IDC_NICLIST);
+    if lv.is_null() {
+        return;
+    }
+    let n = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let mut hidden: Vec<String> = Vec::new();
+    for i in 0..rows.len().min(n) {
+        let checked = SendMessageW(lv, LVM_GETITEMSTATE, i, LVIS_STATEIMAGEMASK as isize) & 0x2000 != 0;
+        if !checked {
+            hidden.push(rows[i].clone());
+        }
+    }
+    // 本次没枚举到的历史隐藏项原样保留：USB / 虚拟网卡临时拔掉再插回来，
+    // 不该因为"这一行没出现在列表里"就被当作已勾选而从名单里抹掉
+    if let Some(old) = &*std::ptr::addr_of!(NIC_HIDDEN) {
+        for x in old {
+            if !rows.iter().any(|r| r == x) && !hidden.iter().any(|hh| hh == x) {
+                hidden.push(x.clone());
+            }
+        }
+    }
+    NIC_HIDDEN = Some(hidden);
+}
+
+unsafe fn show_panel_ids(ids: &[i32], show: bool) {
+    for &id in ids {
+        ShowWindow(GetDlgItem(h(), id), if show { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+unsafe fn show_panels(content: usize) {
+    // 三个面板的控件逐个切显隐（平铺布局后没有组框可切）
+    let sw_ids = [IDC_SW_GROUPED, IDC_SW_MAX, IDC_SW_PER, IDC_SW_EXIT, IDC_LBL_SW_MAX, IDC_LBL_SW_PER];
+    let dt_ids = [IDC_SHOW_IP, IDC_SHOW_MASK, IDC_SHOW_GW, IDC_SHOW_DNS, IDC_SHOW_MAC, IDC_SHOW_DOWN, IDC_NICLIST, IDC_LBL_NIC, IDC_LBL_NICTIP];
+    let mu_ids: [i32; 12] = std::array::from_fn(|i| IDC_MENU_BASE + i as i32);
+    let decor_ids: [i32; 5] = std::array::from_fn(|i| IDC_MENU_DECOR + i as i32);
+    show_panel_ids(&sw_ids, content == 0);
+    show_panel_ids(&dt_ids, content == 1);
+    show_panel_ids(&mu_ids, content == 2);
+    show_panel_ids(&decor_ids, content == 2);
+}
+
+unsafe fn collect() {
+    let page = PAGE;
+    let c = CFG[page].as_mut().unwrap();
+    let sw_max: i64 = get_text(GetDlgItem(h(), IDC_SW_MAX)).trim().parse().unwrap_or(0);
+    let sw_per: i64 = get_text(GetDlgItem(h(), IDC_SW_PER)).trim().parse().unwrap_or(0);
+    // 「网络状态摘要」已下线（悬停「网卡详情」已完整展示网卡状态）：
+    // 界面上不再有控件承载它的勾选态，原值原样透传，
+    // 免得每次保存都把 profiles.json 里的 menuStatus 抹成 false 而丢了 C# 版互导的字段
+    let keep_status = c.menu_status;
+    *c = ContentCfg {
+        sw_max: sw_max.clamp(0, 500),
+        sw_per: sw_per.clamp(0, 200),
+        sw_grouped: get_check(IDC_SW_GROUPED),
+        sw_show_exit: get_check(IDC_SW_EXIT),
+        show_ip: get_check(IDC_SHOW_IP),
+        show_mask: get_check(IDC_SHOW_MASK),
+        show_gw: get_check(IDC_SHOW_GW),
+        show_dns: get_check(IDC_SHOW_DNS),
+        show_mac: get_check(IDC_SHOW_MAC),
+        show_down: get_check(IDC_SHOW_DOWN),
+        menu_main: get_check(IDC_MENU_BASE),
+        // 组不单设开关：托盘里由子项推导（任一子项勾选就显示该组）
+        menu_tools: true,
+        menu_multiping: get_check(IDC_MENU_BASE + 1),
+        menu_mask: get_check(IDC_MENU_BASE + 2),
+        menu_portscan: get_check(IDC_MENU_BASE + 3),
+        menu_cam: get_check(IDC_MENU_BASE + 4),
+        menu_ipscan: get_check(IDC_MENU_BASE + 5),
+        menu_win: true,
+        menu_ncpa: get_check(IDC_MENU_BASE + 6),
+        menu_netsharing: get_check(IDC_MENU_BASE + 7),
+        menu_panel: get_check(IDC_MENU_BASE + 8),
+        menu_devmgr: get_check(IDC_MENU_BASE + 9),
+        menu_status: keep_status,
+        menu_about: get_check(IDC_MENU_BASE + 10),
+        menu_exit: get_check(IDC_MENU_BASE + 11),
+    };
+    // 网卡勾选也在这里收：切页/保存前都会走 collect()，
+    // 不在这里收的话"切到左键页再切回来"就会把勾选冲掉（旧版就这么丢的）
+    sync_hidden_from_list();
+}
+
+unsafe fn save() {
+    // 收集当前页（内含网卡勾选同步）
+    collect();
+    let mut store = crate::ui_main::store();
+    // 不用 CFG.iter()/CFG.len()：对 static mut 取共享引用是 UB 风险（static_mut_refs）
+    for i in 0..3usize {
+        if let Some(c) = CFG[i].clone() {
+            c.save(&mut store, if i == 0 { "hover" } else if i == 1 { "left" } else { "right" });
+        }
+        store.set_content_of(i, CONTENT[i]);
+    }
+    // 网卡隐藏名单：直接用 collect() 收好的那份（按建表时的行名快照翻译，不用重新枚举的名单）
+    let hidden = match &*std::ptr::addr_of!(NIC_HIDDEN) {
+        Some(v) => v.clone(),
+        None => Vec::new(),
+    };
+    store.set_hidden_nics(hidden);
+    if let Err(e) = store.save() {
+        MessageBoxW(h(), w(&e).as_ptr(), w("保存失败").as_ptr(), 0x10);
+        return;
+    }
+    // 开机自启
+    let want = get_check(IDC_AUTOSTART);
+    let cur = netinfo::is_auto_start();
+    if want != cur {
+        let msg = netinfo::set_auto_start(want);
+        log_any(&msg);
+    }
+    crate::ui_main::on_settings_saved();
+    DestroyWindow(h());
+}
+
+unsafe fn log_any(_s: &str) {}
+
+unsafe fn do_import() {
+    let path = match open_file_dialog(h(), "导入全部配置（将替换当前配置与设置）", "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*") {
+        Some(p) => p,
+        None => return,
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            MessageBoxW(h(), w(&format!("读不了这个文件: {}", e)).as_ptr(), w("导入配置").as_ptr(), 0x10);
+            return;
+        }
+    };
+    // 找 [Data] 节 json=
+    let mut json = String::new();
+    let mut in_data = false;
+    for line in text.replace("\r\n", "\n").split('\n') {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_data = line == "[Data]";
+            continue;
+        }
+        if in_data && line.starts_with("json=") {
+            json = line[5..].trim().to_string();
+        }
+    }
+    if json.is_empty() {
+        MessageBoxW(h(), w("这不是本程序的备份文件（没找到 [Data] 节的 json 数据）。").as_ptr(), w("导入配置").as_ptr(), 0x40);
+        return;
+    }
+    let v: serde_json::Value = match serde_json::from_str(&json) {
+        Ok(v) => v,
+        Err(e) => {
+            MessageBoxW(h(), w(&format!("备份文件数据不完整或已损坏: {}", e)).as_ptr(), w("导入配置").as_ptr(), 0x10);
+            return;
+        }
+    };
+    if v.get("profiles").is_none() {
+        MessageBoxW(h(), w("备份文件数据不完整或已损坏，导入已取消。").as_ptr(), w("导入配置").as_ptr(), 0x10);
+        return;
+    }
+    let r = MessageBoxW(
+        h(),
+        w("导入将替换当前全部配置和设置。\n\n导入前会自动备份当前数据到 profiles.json.bak-* 文件。\n\n继续？").as_ptr(),
+        w("确认导入").as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if r != IDOK {
+        return;
+    }
+    let store = crate::ui_main::store();
+    let _ = crate::ui_main::backup_current();
+    store.data.lastAdapter = v.get("lastAdapter").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    store.data.startMinimized = v.get("startMinimized").and_then(|x| x.as_bool()).unwrap_or(true);
+    if let Some(s) = v.get("settings") {
+        if let Some(map) = s.as_object() {
+            store.data.settings = map.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
+        }
+    }
+    if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
+        // 导入校验：内容非法（IP/掩码/网关/DNS 不合法）的配置整条拒绝并汇总提示，
+        // 此前只做字段级过滤、零内容校验，恶意 .ini 可静默把 DNS 指向任意解析器
+        let mut bad = 0usize;
+        let mut ps: Vec<crate::store::Profile> = Vec::new();
+        for p in arr.iter().filter_map(|x| serde_json::from_value::<crate::store::Profile>(x.clone()).ok()) {
+            if profile_content_valid(&p) {
+                ps.push(p);
+            } else {
+                bad += 1;
+            }
+        }
+        store.data.profiles = ps;
+        if bad > 0 {
+            MessageBoxW(
+                h(),
+                w(&format!("有 {} 条配置内容非法（IP/掩码/网关/DNS 不合法），已拒绝导入。", bad)).as_ptr(),
+                w("导入配置").as_ptr(),
+                0x30,
+            );
+        }
+    }
+    let n = store.data.profiles.len();
+    if let Err(e) = store.save() {
+        // 此前 let _ = 吞掉保存失败，用户以为导入成功
+        MessageBoxW(h(), w(&format!("导入完成但写盘失败：{}\n\n请检查磁盘空间后重新导出/导入。", e)).as_ptr(), w("导入配置").as_ptr(), 0x10);
+        crate::ui_main::on_data_imported();
+        return;
+    }
+    crate::ui_main::on_data_imported();
+    MessageBoxW(h(), w(&format!("导入完成：共 {} 条配置（含分组、托盘显示设置等全部内容）。", n)).as_ptr(), w("导入配置").as_ptr(), 0x40);
+    DestroyWindow(h());
+}
+
+/// 导入校验：配置内容里出现的 IP/网关/DNS 必须是合法 IPv4，静态掩码必须是合法掩码
+fn profile_content_valid(p: &crate::store::Profile) -> bool {
+    for ip in &p.ips {
+        if crate::tools::parse_ipv4(ip).is_none() {
+            return false;
+        }
+    }
+    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+        return false;
+    }
+    if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
+        return false;
+    }
+    for d in [&p.dns1, &p.dns2] {
+        for part in d.split([';', '；']) {
+            let part = part.trim();
+            if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(dead_code)]
+/// 导入 CSV 配置（列格式与 C# 版 IP配置模板.csv 一致，追加导入，重名跳过）
+unsafe fn do_import_csv() {
+    let path = match open_file_dialog(h(), "导入 CSV 配置（追加，重名跳过）", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*") {
+        Some(p) => p,
+        None => return,
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            MessageBoxW(h(), w(&format!("读不了这个文件: {}", e)).as_ptr(), w("导入 CSV").as_ptr(), 0x10);
+            return;
+        }
+    };
+    let text = crate::csvio::decode_csv_bytes(&bytes);
+    let rows = crate::csvio::parse_csv(&text);
+    let mut ps: Vec<crate::store::Profile> = Vec::new();
+    let mut bad = 0usize;
+    let mut first = true;
+    for r in &rows {
+        // 跳过表头（第一行且首列是"分组"）
+        if first {
+            first = false;
+            if r.first().map(|c| c.trim() == "分组").unwrap_or(false) {
+                continue;
+            }
+        }
+        match crate::csvio::row_to_profile(r) {
+            Some(p) => {
+                let mut ok = true;
+                for ip in &p.ips {
+                    if crate::tools::parse_ipv4(ip).is_none() {
+                        ok = false;
+                    }
+                }
+                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+                    ok = false;
+                }
+                if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
+                    ok = false;
+                }
+                for d in [&p.dns1, &p.dns2] {
+                    for part in d.split([';', '；']) {
+                        let part = part.trim();
+                        if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
+                            ok = false;
+                        }
+                    }
+                }
+                if ok {
+                    ps.push(p);
+                } else {
+                    bad += 1;
+                }
+            }
+            None => bad += 1,
+        }
+    }
+    if ps.is_empty() {
+        MessageBoxW(h(), w("没有从 CSV 解析出任何有效配置（请确认列格式：分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注）。").as_ptr(), w("导入 CSV").as_ptr(), 0x30);
+        return;
+    }
+    let store = crate::ui_main::store();
+    // 重名跳过（同名同分组视为已有）
+    let mut skipped = 0usize;
+    let mut added = 0usize;
+    for p in ps {
+        let dup = store.data.profiles.iter().any(|x| x.group == p.group && x.name == p.name);
+        if dup {
+            skipped += 1;
+        } else {
+            store.data.profiles.push(p);
+            added += 1;
+        }
+    }
+    if let Err(e) = store.save() {
+        MessageBoxW(h(), w(&format!("导入完成但写盘失败：{}", e)).as_ptr(), w("导入 CSV").as_ptr(), 0x10);
+        crate::ui_main::on_data_imported();
+        return;
+    }
+    crate::ui_main::on_data_imported();
+    let mut msg = format!("导入完成：新增 {} 条配置。", added);
+    if skipped > 0 {
+        msg.push_str(&format!("\n重名跳过 {} 条。", skipped));
+    }
+    if bad > 0 {
+        msg.push_str(&format!("\n内容非法跳过 {} 条。", bad));
+    }
+    MessageBoxW(h(), w(&msg).as_ptr(), w("导入 CSV").as_ptr(), 0x40);
+}
+
+#[allow(dead_code)]
+/// 导出 CSV 配置（Excel 可直接打开；列格式与 C# 版模板一致）
+unsafe fn do_export_csv() {
+    let path = match save_file_dialog(h(), "导出 CSV 配置", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "配置.csv") {
+        Some(p) => p,
+        None => return,
+    };
+    let store = crate::ui_main::store();
+    let count = store.data.profiles.len();
+    let csv = crate::csvio::profiles_to_csv(&store.data.profiles);
+    let mut bytes = vec![0xEF, 0xBB, 0xBF]; // UTF-8 BOM，Excel 不乱码
+    bytes.extend_from_slice(csv.as_bytes());
+    match std::fs::write(&path, bytes) {
+        Ok(_) => MessageBoxW(h(), w(&format!("已导出 {} 条配置到\r\n{}", count, path)).as_ptr(), w("导出 CSV").as_ptr(), 0x40),
+        Err(e) => MessageBoxW(h(), w(&format!("导出失败: {}", e)).as_ptr(), w("导出 CSV").as_ptr(), 0x10),
+    };
+}
+
+unsafe fn do_export() {
+    let path = match save_file_dialog(h(), "导出全部配置（含所有配置项、分组、托盘设置）", "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*", "config.ini") {
+        Some(p) => p,
+        None => return,
+    };
+    let store = crate::ui_main::store();
+    let json = serde_json::to_string(&store.data).unwrap_or_default();
+    let count = store.data.profiles.len();
+    let content = format!(
+        "[NetProfiles Backup]\r\nformat=1\r\nexported={}\r\ncount={}\r\n\r\n[Data]\r\njson={}\r\n",
+        crate::ui_main::now_full(),
+        count,
+        json
+    );
+    // UTF-8 BOM
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(content.as_bytes());
+    match std::fs::write(&path, bytes) {
+        Ok(_) => MessageBoxW(h(), w(&format!("已导出全部配置到\r\n{}（{} 条配置）", path, count)).as_ptr(), w("导出配置").as_ptr(), 0x40),
+        Err(e) => MessageBoxW(h(), w(&format!("导出失败: {}", e)).as_ptr(), w("导出配置").as_ptr(), 0x10),
+    };
+}
+
+/// 平铺小节标题：粗体文字 + 底部分隔线，替代旧版立体组框
+unsafe fn flat_header(text: &str, x: i32, y: i32, wd: i32, bold: HFONT) {
+    let t = ctl("STATIC", text, 0, x, y, wd, 20, -1);
+    apply_font(t, bold);
+    let _ = ctl("STATIC", "", SS_ETCHEDHORZ as u32, x, y + 22, wd, 2, -1);
+}
+
+unsafe fn build() {
+    let bold = crate::util::make_bold_font();
+
+    // ===== 常规 =====
+    flat_header("常规", 14, 8, CW - 28, bold);
+    let asr = check("开机自动启动（最小化到托盘）", 14, 38, 240, IDC_AUTOSTART);
+    let _ = asr;
+    set_check(IDC_AUTOSTART, netinfo::is_auto_start());
+    ctl("BUTTON", "导入备份…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 258, 34, 96, 28, IDC_IMPORT);
+    ctl("BUTTON", "导出备份…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 358, 34, 96, 28, IDC_EXPORT);
+
+    // ===== 设置对象 =====
+    let l = ctl("STATIC", "设置对象:", 0, 14, 120, 64, 18, -1);
+    let _ = l;
+    let page = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32, 84, 116, 230, 200, IDC_PAGE);
+    SendMessageW(page, CB_ADDSTRING, 0, w("悬停（鼠标停在托盘图标上）").as_ptr() as isize);
+    SendMessageW(page, CB_ADDSTRING, 0, w("左键（单击托盘图标）").as_ptr() as isize);
+    SendMessageW(page, CB_ADDSTRING, 0, w("右键（单击托盘图标）").as_ptr() as isize);
+    SendMessageW(page, CB_SETCURSEL, 0, 0);
+
+    // ===== 动作内容 =====
+    flat_header("动作内容", 14, 148, CW - 28, bold);
+    let lc = ctl("STATIC", "显示内容:", 0, 24, 180, 64, 18, -1);
+    let _ = lc;
+    let content = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32, 92, 176, 260, 200, IDC_CONTENT);
+    SendMessageW(content, CB_ADDSTRING, 0, w("配置切换（列出全部配置供应用）").as_ptr() as isize);
+    SendMessageW(content, CB_ADDSTRING, 0, w("网卡详情").as_ptr() as isize);
+    SendMessageW(content, CB_ADDSTRING, 0, w("快捷入口").as_ptr() as isize);
+
+    // --- 面板1：配置切换 ---
+    check("按分组展示（取消勾选则全部平铺列出）", 24, 210, 340, IDC_SW_GROUPED);
+    let l1 = ctl("STATIC", "最大展示条数（0=不限）", 0, 36, 240, 150, 18, IDC_LBL_SW_MAX);
+    let _ = l1;
+    ctl("EDIT", "0", ES_AUTOHSCROLL as u32, 200, 236, 70, 24, IDC_SW_MAX);
+    let l2 = ctl("STATIC", "每组最多条数（0=不限）", 0, 36, 268, 150, 18, IDC_LBL_SW_PER);
+    let _ = l2;
+    ctl("EDIT", "0", ES_AUTOHSCROLL as u32, 200, 264, 70, 24, IDC_SW_PER);
+    check("显示「退出」", 36, 294, 200, IDC_SW_EXIT);
+
+    // --- 面板2：网卡详情 ---
+    check("IP 地址", 24, 210, 130, IDC_SHOW_IP);
+    check("子网掩码", 24, 234, 130, IDC_SHOW_MASK);
+    check("网关", 24, 258, 130, IDC_SHOW_GW);
+    check("DNS", 24, 282, 130, IDC_SHOW_DNS);
+    check("MAC 地址", 24, 306, 130, IDC_SHOW_MAC);
+    check("显示未连接的网卡", 24, 330, 180, IDC_SHOW_DOWN);
+    let ln = ctl("STATIC", "要显示的网卡（取消勾选则不显示）:", 0, 220, 210, 210, 18, IDC_LBL_NIC);
+    let _ = ln;
+    let lv = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        w("SysListView32").as_ptr(),
+        w("").as_ptr(),
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | WS_TABSTOP as u32,
+        220, 232, 234, 180,
+        h(), IDC_NICLIST as *mut c_void, GetModuleHandleW(null()), null() as *const c_void,
+    );
+    apply_font(lv, crate::ui_main::ui_font());
+    let mut col: windows_sys::Win32::UI::Controls::LVCOLUMNW = zeroed();
+    col.mask = (windows_sys::Win32::UI::Controls::LVCF_TEXT | windows_sys::Win32::UI::Controls::LVCF_WIDTH) as u32;
+    let mut ct = w("网卡");
+    col.pszText = ct.as_mut_ptr();
+    col.cx = 224;
+    SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as isize);
+    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT) as isize);
+    // 脚注（全局设置说明）
+    let tip = ctl(
+        "STATIC",
+        "名单是全局设置：取消勾选的网卡不会出现在悬停/菜单的网卡详情里。",
+        0, 26, 436, CW - 44, 18, IDC_LBL_NICTIP,
+    );
+    let _ = tip;
+
+    // --- 面板3：快捷入口 ---
+    // 组不单设勾选框：子项全不勾选时，托盘里整组自动隐藏（见 tray.rs 的 show_tools/show_win）
+    let col2 = 24 + 214 + 10;
+    let mut y = 206;
+    // 装饰控件固定 5 个：分隔线 3 条 + 组标题 2 个（ID 必须随面板一起显隐）
+    let decor_sep = |yy: i32, id: i32| {
+        ctl("STATIC", "", SS_ETCHEDHORZ as u32, 24, yy, CW - 48, 1, id);
+    };
+    let decor_group = |yy: i32, text: &str, id: i32| {
+        let l = ctl("STATIC", text, 0, 24, yy, 240, 18, id);
+        apply_font(l, bold);
+    };
+    check("打开主界面", 24, y, 210, IDC_MENU_BASE);
+    y += 30;
+    decor_sep(y, IDC_MENU_DECOR);
+    y += 10;
+    decor_group(y, "快捷工具", IDC_MENU_DECOR + 1);
+    y += 24;
+    check("多 Ping", 24, y, 210, IDC_MENU_BASE + 1);
+    check("掩码计算", col2, y, 210, IDC_MENU_BASE + 2);
+    y += 26;
+    check("端口扫描", 24, y, 210, IDC_MENU_BASE + 3);
+    check("摄像头发现", col2, y, 210, IDC_MENU_BASE + 4);
+    y += 26;
+    check("现场找 IP", 24, y, 210, IDC_MENU_BASE + 5);
+    y += 30;
+    decor_sep(y, IDC_MENU_DECOR + 2);
+    y += 10;
+    decor_group(y, "Windows 位置", IDC_MENU_DECOR + 3);
+    y += 24;
+    check("网络连接", 24, y, 210, IDC_MENU_BASE + 6);
+    check("网络和共享中心", col2, y, 210, IDC_MENU_BASE + 7);
+    y += 26;
+    check("控制面板", 24, y, 210, IDC_MENU_BASE + 8);
+    check("设备管理器", col2, y, 210, IDC_MENU_BASE + 9);
+    y += 30;
+    decor_sep(y, IDC_MENU_DECOR + 4);
+    y += 10;
+    // 「网络状态摘要」已删除：网卡状态请用「网卡详情」显示内容（含 IP/掩码/网关/DNS/MAC）
+    check("关于", 24, y, 210, IDC_MENU_BASE + 10);
+    check("退出", col2, y, 210, IDC_MENU_BASE + 11);
+
+    // ===== 底部按钮 =====
+    ctl("BUTTON", "保存", BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 14, CH - 44, 110, 32, IDC_SAVE);
+    ctl("BUTTON", "取消", BS_PUSHBUTTON as u32 | WS_TABSTOP, 134, CH - 44, 80, 32, IDC_CANCEL);
+
+    load_page_controls();
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            let code = (wp >> 16) as i32;
+            match id {
+                IDC_PAGE => {
+                    if code == CBN_SELCHANGE as i32 {
+                        collect();
+                        let p = SendMessageW(GetDlgItem(hwnd, IDC_PAGE), CB_GETCURSEL, 0, 0) as usize;
+                        PAGE = p.min(2);
+                        load_page_controls();
+                    }
+                }
+                IDC_CONTENT => {
+                    if code == CBN_SELCHANGE as i32 && !LOADING {
+                        let c = SendMessageW(GetDlgItem(hwnd, IDC_CONTENT), CB_GETCURSEL, 0, 0) as i64;
+                        CONTENT[PAGE] = c;
+                        show_panels(c as usize);
+                    }
+                }
+                IDC_SAVE => save(),
+                IDC_CANCEL | IDCLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                IDC_IMPORT => do_import(),
+                IDC_EXPORT => do_export(),
+                _ => {}
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            use windows_sys::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, HDC, TRANSPARENT};
+            let hdc = wp as HDC;
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, crate::theme::CLR_TEXT);
+            crate::theme::bg_brush() as LRESULT
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            HWND = None;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-gnu]
+linker = "D:\\Rust\\mingw64\\bin\\gcc.exe"
+ar = "D:\\Rust\\mingw64\\bin\\ar.exe"
+
+[source.crates-io]
+replace-with = "tuna"
+
+[source.tuna]
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"

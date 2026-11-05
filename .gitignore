@@ -1,0 +1,49 @@
+# ===== Rust 构建产物（可再生，体积巨大：target 609M + target-np 189M）=====
+/target/
+/target-np/
+**/*.rs.bk
+
+# ===== 开发期临时产物 =====
+/_dev/
+/_shot/
+/_build.log
+/result.txt
+/NetProfiles_list.txt
+*.tmp
+
+# ===== 打包产物（由发版脚本重建）=====
+/dist/
+
+# ===== 用户运行时数据（绝不入库：含真实内网 IP / 网卡名 / 客户配置）=====
+profiles.json
+profiles.json.tmp
+profiles.json.tmp-*
+profiles.json.corrupt-*
+last_snapshot.json
+*.bak-*
+logs/
+panic_log.txt
+trace.log
+.np_write_test*
+
+# ===== 老版本（C#）：产物不入库，但源码必须入库 =====
+# 源码是"新版本能否正确迁移老用户"的唯一事实来源：
+#   AppCore.cs:316  互斥体名 NetProfiles_SingleInstance_2026
+#   NetUtil.cs:710  自启任务名 NetProfiles_AutoStart（与 Rust 版一致）
+#   NetUtil.cs:418  静态分支先清残留 IP 的行为 oracle
+#   Profile.cs:365  C# 版配置路径判定规则
+/老版本/*.exe
+/老版本/*.TMP
+/老版本/_shot/
+/老版本/profiles.json
+/老版本/last_snapshot.json
+/老版本/运行日志.txt
+/老版本/*.ps1
+
+# ===== 交付文档：评审报告与产品策略要入库（是项目的知识资产）=====
+# deliverables/gstack/ 是外部工具产物，排除
+/deliverables/gstack/
+
+# ===== AI 助手工作目录（工具状态，不是项目资产）=====
+/.workbuddy/
+/.gstack/

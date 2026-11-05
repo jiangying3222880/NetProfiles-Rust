@@ -1,0 +1,6 @@
+1 ICON "app.ico"
+
+// RT_MANIFEST(24)：嵌入清单 —— comctl32 v6 现代主题 + requireAdministrator + DPI 感知。
+// 注意：mingw gcc 的 endfile 规格会无条件链入系统 asInvoker 默认清单，
+// 项目用 mingw-endfile-nomanifest.specs（build.rs 经 -specs 传入）把它摘掉，避免双清单冲突。
+1 24 "app.manifest"

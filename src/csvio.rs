@@ -1,0 +1,165 @@
+//! 配置级 CSV 导入导出。
+//! 列格式与 C# 版《IP配置模板.csv》完全一致（9 列，IP 多值分号分隔）：
+//!   分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注
+//! 编码：导出 UTF-8 带 BOM（Excel 直接打开不乱码）；导入 UTF-8 失败自动回退 GB18030/GBK。
+
+use crate::store::Profile;
+
+pub const CSV_HEADER: &str = "分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注";
+
+/// 字段含逗号/引号/换行时加引号转义
+fn esc(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn profiles_to_csv(ps: &[Profile]) -> String {
+    let mut out = String::from(CSV_HEADER);
+    out.push_str("\r\n");
+    for p in ps {
+        let ip = p.ip_text();
+        let cols = [
+            p.group.as_str(),
+            p.name.as_str(),
+            p.adapter.as_str(),
+            if p.dhcp { "" } else { ip.as_str() },
+            if p.dhcp { "" } else { p.mask.as_str() },
+            if p.dhcp { "" } else { p.gateway.as_str() },
+            p.dns1.as_str(),
+            p.dns2.as_str(),
+            p.note.as_str(),
+        ];
+        out.push_str(&cols.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// 极简 CSV 解析：支持双引号转义（""、内嵌逗号与换行）
+pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if it.peek() == Some(&'"') {
+                        field.push('"');
+                        it.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                _ => field.push(c),
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.into_iter().filter(|r| r.iter().any(|f| !f.trim().is_empty())).collect()
+}
+
+/// CSV 行 → Profile；列数不足返回 None。IP 列为空 = DHCP 配置。
+pub fn row_to_profile(r: &[String]) -> Option<Profile> {
+    if r.len() < 9 {
+        return None;
+    }
+    let g = |i: usize| r[i].trim().to_string();
+    let mut p = Profile::default();
+    p.id = Profile::new_id();
+    p.group = g(0);
+    p.name = g(1);
+    p.adapter = g(2);
+    p.ips = r[3]
+        .split([';', '；'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    p.mask = g(4);
+    p.gateway = g(5);
+    p.dns1 = g(6);
+    p.dns2 = g(7);
+    p.note = g(8);
+    p.dhcp = p.ips.is_empty();
+    Some(p)
+}
+
+/// CSV 文件字节解码：UTF-8（含 BOM）优先，失败回退 GB18030，再回退 GBK
+pub fn decode_csv_bytes(b: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let b = if b.starts_with(&[0xEF, 0xBB, 0xBF]) { &b[3..] } else { b };
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_string();
+    }
+    unsafe {
+        for cp in [54936 /* GB18030 */, 936 /* GBK */] {
+            let n = MultiByteToWideChar(cp, 0, b.as_ptr(), b.len() as i32, std::ptr::null_mut(), 0);
+            if n > 0 {
+                let mut w = vec![0u16; n as usize];
+                MultiByteToWideChar(cp, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+                return String::from_utf16_lossy(&w);
+            }
+        }
+    }
+    String::from_utf8_lossy(b).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_roundtrip() {
+        let mut p = Profile::default();
+        p.group = "监控".into();
+        p.name = "站点A,机房".into(); // 含逗号要加引号
+        p.adapter = "以太网".into();
+        p.ips = vec!["192.168.1.10".into(), "10.1.1.10".into()];
+        p.mask = "255.255.255.0".into();
+        p.gateway = "192.168.1.1".into();
+        p.dns1 = "114.114.114.114".into();
+        p.note = "含\"引号\"备注".into();
+        let csv = profiles_to_csv(&[p.clone()]);
+        let rows = parse_csv(&csv);
+        assert_eq!(rows.len(), 2, "表头 + 1 行数据");
+        let back = row_to_profile(&rows[1]).unwrap();
+        assert_eq!(back.name, "站点A,机房");
+        assert_eq!(back.ips, vec!["192.168.1.10".to_string(), "10.1.1.10".to_string()]);
+        assert_eq!(back.note, "含\"引号\"备注");
+        assert!(!back.dhcp);
+    }
+
+    #[test]
+    fn empty_ip_means_dhcp() {
+        let rows = parse_csv("分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注\r\n,自动获取,,,,,,,,\r\n");
+        let p = row_to_profile(&rows[1]).unwrap();
+        assert!(p.dhcp);
+        assert!(p.ips.is_empty());
+    }
+
+    #[test]
+    fn header_row_skipped_shape() {
+        let rows = parse_csv(&format!("{}\r\na,b,c,d,e,f,g,h,i\r\n", CSV_HEADER));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "分组");
+    }
+}

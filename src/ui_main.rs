@@ -1,0 +1,2001 @@
+//! 主窗口：分区布局 + 树 + 编辑区 + 工具 + 日志（与 C# 版 980x640 版式一致）
+
+use crate::netinfo::{self};
+use crate::theme;
+use std::os::windows::process::CommandExt;
+use crate::store::{Profile, Store};
+use crate::util::*;
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::ptr::null;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HFONT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{SS_ETCHEDFRAME, SS_ETCHEDVERT};
+use windows_sys::Win32::UI::Controls::{
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
+    EM_REPLACESEL, EM_SETSEL, NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO,
+    TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_DROPHILITE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_ROOT,
+    TVIF_PARAM, TVIF_TEXT, TVI_LAST,
+    TVI_ROOT, TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVM_DELETEITEM, TVM_EXPAND,
+    TVM_GETITEMRECT, TVM_GETITEMSTATE, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETINSERTMARK, TVM_SETITEMW, TVN_BEGINDRAGW,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    TVN_SELCHANGEDW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_DEVICECHANGE_V: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+
+/// 网卡热插拔补刷定时器（与托盘提示定时器 1 区分）
+const TIMER_NIC: usize = 2;
+/// 补刷阶段：0=800ms 1=2500ms 2=6000ms，覆盖 USB 网卡驱动加载/注册表条目生成的时间差
+static mut NIC_STAGE: u8 = 0;
+/// 上次刷新时的网卡签名（名字|连接|禁用），用于判定是否真的变化
+static mut LAST_NIC_SIG: String = String::new();
+/// 上次刷新时的网卡名列表（用于日志区分新增/移除）
+static mut LAST_NIC_NAMES: Vec<String> = Vec::new();
+/// 首次枚举不算"变化"
+static mut FIRST_NIC_REFRESH: bool = true;
+const EN_CHANGE_CODE: i32 = 0x0300;
+
+// ---------- 控件 ID ----------
+const IDC_REFRESH: i32 = 100;
+const IDC_SETTINGS: i32 = 101;
+const IDC_SEARCH: i32 = 110;
+const IDC_TREE: i32 = 111;
+const IDC_NEW: i32 = 120;
+const IDC_RENAME: i32 = 121;
+const IDC_DEL: i32 = 122;
+const IDC_NEWGROUP: i32 = 124;
+const IDC_GROUP: i32 = 130;
+/// 分组下拉里的"不分组"选项：选中它 = 该配置不进入任何分组
+const GROUP_NONE: &str = "（不分组）";
+const IDC_NAME: i32 = 131;
+const IDC_ADAPTER: i32 = 132;
+const IDC_MODE: i32 = 133;
+const IDC_IPS: i32 = 134;
+const IDC_MASK: i32 = 135;
+const IDC_GW: i32 = 136;
+const IDC_DNS: i32 = 137;
+const IDC_NOTE: i32 = 138;
+const IDC_APPLY: i32 = 140;
+const IDC_SAVE: i32 = 141;
+const IDC_PROBE: i32 = 142;
+const IDC_UNDO: i32 = 143;
+const IDC_MASKCALC: i32 = 150;
+const IDC_MULTIPING: i32 = 151;
+const IDC_PINGGW: i32 = 152;
+const IDC_PORTSCAN: i32 = 153;
+const IDC_CAMFIND: i32 = 156;
+const IDC_ABOUT: i32 = 154;
+const IDC_IPSUM: i32 = 155;
+const IDC_NCPA: i32 = 160;
+const IDC_SHARE: i32 = 161;
+const IDC_CTRL: i32 = 162;
+const IDC_DEVMGR: i32 = 163;
+const IDC_LOG: i32 = 170;
+const IDC_TOGGLE: i32 = 180;
+const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
+
+const APP_CLASS: &str = "NetProfilesRustWnd";
+const GROUP_FLAG: usize = 0x4000_0000;
+
+pub struct MainUi {
+    pub hwnd: HWND,
+    pub store: Store,
+    pub font: HFONT,
+    pub current: Option<usize>,
+}
+
+static mut UI: Option<*mut MainUi> = None;
+
+unsafe fn ui() -> &'static mut MainUi {
+    match &mut *std::ptr::addr_of_mut!(UI) {
+        Some(p) => &mut **p,
+        // 绝不用 unreachable_unchecked：一旦时序异常，UB 比崩溃更难排查；
+        // panic 会被 panic hook 记录到 panic_log.txt
+        None => panic!("MainUi 尚未初始化就收到了 UI 调用"),
+    }
+}
+
+pub fn create() -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class = w(APP_CLASS);
+        let mut wc: WNDCLASSW = zeroed();
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        let hicon = LoadIconW(hinst, 1 as *const u16); // 资源 ID 1 = app.ico
+        wc.hIcon = if hicon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            hicon
+        };
+        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        wc.hbrBackground = theme::bg_brush();
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+
+        let title = w("网络配置管理器  v1.2.0");
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            996,
+            679,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            null() as *const c_void,
+        );
+        if hwnd.is_null() {
+            return std::ptr::null_mut();
+        }
+        // Win11 圆角窗口（旧系统自动忽略）
+        theme::round_corners(hwnd);
+        // 禁用最大化按钮 + 宽度锁死（布局为 980x640 绝对坐标）
+        let style = GetWindowLongW(hwnd, GWL_STYLE) & !(WS_MAXIMIZEBOX as i32);
+        SetWindowLongW(hwnd, GWL_STYLE, style);
+        // startMinimized：已用过且设了启动即托盘则不显示主窗（/shot 调试和首次运行仍显示）
+        let minimize = ui().store.data.startMinimized
+            && !ui().store.data.profiles.is_empty()
+            && !std::env::args().any(|a| a == "/shot" || a == "/list");
+        if !minimize {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        hwnd
+    }
+}
+
+unsafe fn ctl(
+    class: &str,
+    text: &str,
+    style: u32,
+    ex: u32,
+    x: i32,
+    y: i32,
+    wd: i32,
+    ht: i32,
+    id: i32,
+) -> HWND {
+    let hinst = GetModuleHandleW(null());
+    let h = CreateWindowExW(
+        ex,
+        w(class).as_ptr(),
+        w(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        wd,
+        ht,
+        ui().hwnd,
+        id as *mut c_void,
+        hinst,
+        null() as *const c_void,
+    );
+    apply_font(h, ui().font);
+    h
+}
+
+unsafe fn button(x: i32, y: i32, wd: i32, text: &str, id: i32) -> HWND {
+    ctl("BUTTON", text, WS_TABSTOP | BS_PUSHBUTTON as u32, 0, x, y, wd, 30, id)
+}
+
+unsafe fn label(x: i32, y: i32, wd: i32, text: &str) {
+    ctl("STATIC", text, 0, 0, x, y + 4, wd, 18, -1);
+}
+
+unsafe fn separator(x: i32, y: i32, wd: i32, ht: i32) {
+    ctl("STATIC", "", SS_ETCHEDFRAME, 0, x, y, wd, ht, -1);
+}
+
+unsafe fn build_controls() {
+    // 顶部
+    ctl("STATIC", "", 0, 0, 10, 12, 620, 20, IDC_IPSUM);
+    apply_font(GetDlgItem(ui().hwnd, IDC_IPSUM), make_bold_font());
+    // 客户区宽 980（窗宽 996 含边框），右边距留 14px，避免「关于」贴边
+    button(980 - 14 - 60 - 10 - 74, 9, 74, "刷新", IDC_REFRESH);
+    button(980 - 14 - 60 - 10 - 74 - 10 - 64, 9, 64, "设置", IDC_SETTINGS);
+    button(980 - 14 - 60, 9, 60, "关于", IDC_ABOUT);
+
+    separator(8, 44, 980 - 16, 1);
+    ctl("STATIC", "", SS_ETCHEDVERT, 0, 310, 56, 1, 500, -1);
+
+    // ===== 左列：配置列表 =====
+    ctl("STATIC", "配置列表（双击应用 • 右键更多）", 0, 0, 10, 54, 288, 20, -1);
+    let search = ctl(
+        "EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 8, 78, 292, 25, IDC_SEARCH,
+    );
+    set_cue(search, "搜索配置名、分组、IP、备注");
+
+    let tree = ctl(
+        "SysTreeView32", "",
+        // TVS_HASBUTTONS：分组前显示 +/−，点击即可收起/展开（两者互斥由树控件自带）
+        TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT
+            | WS_TABSTOP,
+        WS_EX_CLIENTEDGE, 8, 110, 292, 480, IDC_TREE,
+    );
+    // 子类化：拖动分组时接管鼠标消息（树控件本身不支持拖放排序）
+    let old = SetWindowLongPtrW(tree, GWLP_WNDPROC, tree_proc as *const () as isize);
+    SetWindowLongPtrW(tree, GWLP_USERDATA, old);
+
+    button(8, 602, 92, "新建配置", IDC_NEW);
+    button(104, 602, 92, "重命名", IDC_RENAME);
+    button(200, 602, 100, "删除配置", IDC_DEL);
+
+    // ===== 右侧编辑区 =====
+    ctl("STATIC", "配置编辑", 0, 0, 322, 54, 300, 20, -1);
+
+    label(320, 78, 50, "分组");
+    // CBS_DROPDOWN（可编辑）：既能选已有分组，也能直接输入新分组名（与 C# 版一致）
+    ctl("COMBOBOX", "", CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32 | WS_TABSTOP, 0, 372, 74, 150, 200, IDC_GROUP);
+    label(540, 78, 40, "名称");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 582, 74, 390, 25, IDC_NAME);
+
+    label(320, 110, 50, "网卡");
+    // 下拉收窄 32px 给右侧刷新按钮让位；下拉展开宽度在 refresh_adapters 里用 CB_SETDROPPEDWIDTH 补回
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 372, 106, 568, 200, IDC_ADAPTER);
+    ctl("BUTTON", "↻", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, 944, 105, 26, 25, IDC_NICREF);
+    label(320, 142, 52, "获取方式");
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 0, 372, 138, 180, 200, IDC_MODE);
+    button(560, 138, 100, "禁用网卡", IDC_TOGGLE);
+
+    label(320, 174, 52, "IP 地址");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 372, 170, 266, 25, IDC_IPS);
+    label(646, 174, 52, "掩码");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 706, 170, 266, 25, IDC_MASK);
+    label(320, 206, 52, "网关");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 372, 202, 266, 25, IDC_GW);
+    label(646, 206, 52, "DNS");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 706, 202, 266, 25, IDC_DNS);
+    label(320, 238, 52, "备注");
+    ctl("EDIT", "", ES_MULTILINE as u32 | ES_WANTRETURN as u32 | WS_VSCROLL, WS_EX_CLIENTEDGE, 372, 234, 600, 46, IDC_NOTE);
+
+    button(320, 296, 86, "应用配置", IDC_APPLY);
+    button(410, 296, 86, "保存修改", IDC_SAVE);
+    button(500, 296, 96, "查 IP 占用", IDC_PROBE);
+    button(600, 296, 96, "撤销上次", IDC_UNDO);
+
+    // ===== 快捷工具 =====
+    separator(320, 336, 980 - 320 - 8, 1);
+    ctl("STATIC", "快捷工具", 0, 0, 322, 342, 300, 20, -1);
+    button(320, 366, 84, "掩码计算", IDC_MASKCALC);
+    button(408, 366, 84, "多 Ping", IDC_MULTIPING);
+    button(496, 366, 88, "Ping 网关", IDC_PINGGW);
+    button(588, 366, 88, "端口扫描", IDC_PORTSCAN);
+    button(680, 366, 100, "监控设备扫描", IDC_CAMFIND);
+
+    // ===== 系统位置 =====
+    ctl("STATIC", "系统位置", 0, 0, 322, 404, 300, 20, -1);
+    button(320, 426, 88, "网络连接", IDC_NCPA);
+    button(412, 426, 124, "网络和共享中心", IDC_SHARE);
+    button(540, 426, 88, "控制面板", IDC_CTRL);
+    button(632, 426, 88, "设备管理器", IDC_DEVMGR);
+
+    // ===== 运行日志 =====
+    ctl("STATIC", "运行日志", 0, 0, 322, 462, 300, 20, -1);
+    ctl(
+        "EDIT", "",
+        ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
+        WS_EX_CLIENTEDGE, 320, 484, 660, 116, IDC_LOG,
+    );
+
+    // 模式下拉
+    let mode = GetDlgItem(ui().hwnd, IDC_MODE);
+    SendMessageW(mode, CB_ADDSTRING, 0, w("手动指定（静态 IP）").as_ptr() as isize);
+    SendMessageW(mode, CB_ADDSTRING, 0, w("自动获取（DHCP）").as_ptr() as isize);
+    SendMessageW(mode, CB_SETCURSEL, 0, 0);
+}
+
+fn now() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + 8 * 3600;
+    let day = t % 86400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+/// "yyyy-MM-dd HH:mm"（东八区）
+pub fn now_full() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + 8 * 3600;
+    let days = (t / 86400) as i64;
+    let day = t % 86400;
+    // civil_from_days（Howard Hinnant 算法）
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y, m, d, day / 3600, (day % 3600) / 60
+    )
+}
+
+// ---------- 模块间访问器（settings / tray / 工具窗共用） ----------
+
+pub fn ui_font() -> HFONT {
+    unsafe { ui().font }
+}
+
+pub fn main_hwnd() -> HWND {
+    unsafe { ui().hwnd }
+}
+
+/// 共享 Store 的可变引用（单线程 UI 使用）
+pub fn store() -> &'static mut Store {
+    unsafe { &mut ui().store }
+}
+
+/// 导入前备份当前数据文件
+pub fn backup_current() -> Result<String, String> {
+    let src = store().data_file.clone();
+    let bak = std::path::PathBuf::from(format!(
+        "{}.bak-{}",
+        src.display(),
+        now_full().replace(['-', ' ', ':'], "")
+    ));
+    std::fs::copy(&src, &bak).map_err(|e| e.to_string())?;
+    Ok(bak.display().to_string())
+}
+
+/// 设置保存后：刷新托盘 tooltip
+pub fn on_settings_saved() {
+    unsafe {
+        crate::tray::set_tip(&netinfo::tray_tip());
+        log_append(&format!("[{}] 设置已保存。", now()));
+    }
+}
+
+/// 导入数据后：整体刷新界面
+pub fn on_data_imported() {
+    unsafe {
+        refresh_adapters();
+        refresh_tree("");
+        crate::tray::set_tip(&netinfo::tray_tip());
+        log_append(&format!("[{}] 配置数据已导入并刷新。", now()));
+    }
+}
+
+// ---------- 快照 / 撤销 ----------
+
+fn snap_file() -> std::path::PathBuf {
+    let f = store().data_file.clone();
+    match f.parent() {
+        Some(p) => p.join("last_snapshot.json"),
+        None => std::path::PathBuf::from("last_snapshot.json"),
+    }
+}
+
+/// 应用配置前对当前网卡状态做快照
+fn take_snapshot(adapter: &str) {
+    let nics = netinfo::get_nics();
+    let n = nics.iter().find(|n| n.name == adapter);
+    let mut s = serde_json::json!({
+        "time": now_full(),
+        "adapter": adapter,
+        "gateway": n.map(|x| x.gateway.clone()).unwrap_or_default(),
+        "dhcp": n.map(|x| x.dhcp).unwrap_or(false),
+        "ips": n.map(|x| x.ips.clone()).unwrap_or_default(),
+        "masks": n.map(|x| x.masks.clone()).unwrap_or_default(),
+        "dns": n.map(|x| vec![x.dns.clone()]).unwrap_or_default(),
+    });
+    if let Some(x) = n {
+        s["dhcp"] = serde_json::json!(x.dhcp);
+    }
+    let _ = std::fs::write(snap_file(), serde_json::to_string_pretty(&s).unwrap_or_default());
+}
+
+/// 撤销上次修改（读快照恢复）
+fn do_undo() {
+    unsafe {
+    let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+    {
+        Some(v) => v,
+        None => {
+            MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+            return;
+        }
+    };
+    let adapter = snap.get("adapter").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if adapter.is_empty() {
+        MessageBoxW(ui().hwnd, w("快照缺少网卡信息。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    let time = snap.get("time").and_then(|x| x.as_str()).unwrap_or("");
+    let ips: Vec<String> = snap
+        .get("ips")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let r = MessageBoxW(
+        ui().hwnd,
+        w(&format!("撤销网卡【{}】到 {} 的状态？\n\n网络会短暂中断几秒。", adapter, time)).as_ptr(),
+        w("撤销上次").as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if r != IDOK {
+        return;
+    }
+    log_append(&format!("[{}] 正在撤销到快照状态 ...", now()));
+    let mut p = Profile::default();
+    p.name = format!("撤销到 {}", time);
+    p.adapter = adapter.clone();
+    let result = if ips.is_empty() {
+        // 之前是 DHCP
+        let (ok1, o1) = netinfo::run_netsh(&["interface", "ip", "set", "address", &format!("name={}", adapter), "dhcp"]);
+        let (ok2, o2) = netinfo::run_netsh(&["interface", "ip", "set", "dns", &format!("name={}", adapter), "dhcp"]);
+        if ok1 && ok2 {
+            Ok("已恢复 DHCP。".into())
+        } else {
+            Err(format!("netsh: {}\n{}", o1.trim(), o2.trim()))
+        }
+    } else {
+        p.ips = ips.clone();
+        let masks: Vec<String> = snap
+            .get("masks")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
+        let mask0 = masks.first().cloned().unwrap_or_default();
+        p.mask = if crate::tools::mask_to_bits(&mask0) > 0 {
+            mask0
+        } else {
+            "255.255.255.0".into()
+        };
+        p.gateway = snap.get("gateway").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let dns: Vec<String> = snap
+            .get("dns")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        p.dns1 = dns.first().cloned().unwrap_or_default();
+        p.dns2 = dns.get(1).cloned().unwrap_or_default();
+        netinfo::apply_profile(&adapter, &p)
+    };
+    match result {
+        Ok(msg) => log_append(&format!("[{}] ✔ 撤销完成：{}", now(), msg)),
+        Err(e) => {
+            log_append(&format!("[{}] ✘ 撤销失败：{}", now(), e));
+            MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("撤销失败").as_ptr(), MB_ICONERROR);
+        }
+    }
+    }
+}
+
+unsafe fn log_append(s: &str) {
+    let log = GetDlgItem(ui().hwnd, IDC_LOG);
+    let t = w(s);
+    let len = SendMessageW(log, WM_GETTEXTLENGTH, 0, 0) as i32;
+    SendMessageW(log, EM_SETSEL, len as usize, len as isize);
+    SendMessageW(log, EM_REPLACESEL, 0, t.as_ptr() as isize);
+}
+
+/// 刷新网卡下拉。返回 true 表示网卡集合/状态相对上次确实发生了变化。
+/// 变化判定只比"名字+连接状态+禁用状态"，避免无意义的定时轮询造成下拉闪烁、选中项跳动。
+unsafe fn refresh_adapters() -> bool {
+    let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
+    SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
+    let nics = netinfo::get_nics();
+    let sig = nics
+        .iter()
+        .map(|n| format!("{}|{}|{}", n.name, n.up as u8, n.disabled as u8))
+        .collect::<Vec<_>>()
+        .join(";");
+    let changed = sig != LAST_NIC_SIG;
+    LAST_NIC_SIG = sig;
+    // 差异写日志（新增/移除），首次加载不记
+    if changed && !FIRST_NIC_REFRESH {
+        let names: Vec<String> = nics.iter().map(|n| n.name.clone()).collect();
+        let added: Vec<&String> = names.iter().filter(|n| !LAST_NIC_NAMES.contains(n)).collect();
+        let removed: Vec<&String> = LAST_NIC_NAMES.iter().filter(|n| !names.contains(n)).collect();
+        let mut msg = format!("[{}] 检测到网卡变化，已自动刷新", now());
+        if !added.is_empty() {
+            msg.push_str(&format!("；新增：{}", added.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+        }
+        if !removed.is_empty() {
+            msg.push_str(&format!("；移除：{}", removed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+        }
+        msg.push('。');
+        log_append(&msg);
+        LAST_NIC_NAMES = names;
+    } else if changed {
+        LAST_NIC_NAMES = nics.iter().map(|n| n.name.clone()).collect();
+    }
+    FIRST_NIC_REFRESH = false;
+    for n in &nics {
+        let mut text = n.name.clone();
+        if n.disabled {
+            text.push_str("  [已禁用]");
+        } else if !n.up {
+            text.push_str("  [未连接]");
+        }
+        SendMessageW(cbo, CB_ADDSTRING, 0, w(&text).as_ptr() as isize);
+    }
+    // 下拉列表按收窄后的控件宽度展开会被截断，这里把展开宽度补回 620
+    SendMessageW(cbo, 0x0160 /* CB_SETDROPPEDWIDTH */, 620, 0);
+    let last = ui().store.data.lastAdapter.clone();
+    if !last.is_empty() {
+        select_adapter(&last);
+    }
+    if SendMessageW(cbo, CB_GETCURSEL, 0, 0) == -1 && SendMessageW(cbo, CB_GETCOUNT, 0, 0) > 0 {
+        SendMessageW(cbo, CB_SETCURSEL, 0, 0);
+    }
+    // 顶部「当前网络」信息条（与 C# 版口径一致）
+    let mut parts: Vec<String> = Vec::new();
+    for n in &nics {
+        if !n.up || n.ips.is_empty() {
+            continue;
+        }
+        let mut s = format!("{}  {}", n.name, n.ips[0]);
+        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m)).unwrap_or(0);
+        if bits > 0 {
+            s.push_str(&format!("/{}", bits));
+        }
+        if !n.gateway.is_empty() {
+            s.push_str(&format!(" → {}", n.gateway));
+        }
+        parts.push(s);
+    }
+    let text = if parts.is_empty() {
+        "当前网络：无已连接的网络".to_string()
+    } else {
+        format!("当前网络:   {}", parts.join("    ｜    "))
+    };
+    set_text(GetDlgItem(ui().hwnd, IDC_IPSUM), &text);
+    changed
+}
+
+/// 去掉下拉里附加的状态后缀，得到裸连接名
+fn strip_nic_suffix(s: &str) -> String {
+    s.replace("  [未连接]", "").replace("  [已禁用]", "").trim().to_string()
+}
+
+/// 按裸连接名选中下拉项：项文本可能带 [未连接]/[已禁用] 后缀，
+/// 所以不能用 CB_FINDSTRINGEXACT（永远匹配不上，配置里的网卡会"丢"）
+unsafe fn select_adapter(name: &str) {
+    let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
+    let cnt = SendMessageW(cbo, CB_GETCOUNT, 0, 0);
+    for i in 0..cnt {
+        let len = SendMessageW(cbo, CB_GETLBTEXTLEN, i as usize, 0) as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 2];
+        SendMessageW(cbo, CB_GETLBTEXT, i as usize, buf.as_mut_ptr() as isize);
+        if strip_nic_suffix(&from_wide(buf.as_ptr())) == name {
+            SendMessageW(cbo, CB_SETCURSEL, i as usize, 0);
+            return;
+        }
+    }
+}
+
+unsafe fn adapter_name() -> String {
+    let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
+    let i = SendMessageW(cbo, CB_GETCURSEL, 0, 0);
+    if i == -1 {
+        return String::new();
+    }
+    let len = SendMessageW(cbo, CB_GETLBTEXTLEN, i as usize, 0) as usize;
+    if len == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len + 2];
+    SendMessageW(cbo, CB_GETLBTEXT, i as usize, buf.as_mut_ptr() as isize);
+    strip_nic_suffix(&from_wide(buf.as_ptr()))
+}
+
+/// 当前"已应用"的配置下标（实测比对结论，见 netinfo::is_profile_active）。
+/// 缓存下来供逐帧绘制用：NM_CUSTOMDRAW 每画一行都会问一次，
+/// 不能在那儿调 get_nics()（SetupAPI 枚举 + 前缀表），否则树一动就卡
+static mut ACTIVE_MARKS: Option<Vec<usize>> = None;
+
+/// 重算"激活"集合（每次刷新列表 / 应用配置后 / 8 秒兜底轮询时调用）
+unsafe fn compute_active_marks() -> Vec<usize> {
+    let nics = netinfo::get_nics();
+    let mut v: Vec<usize> = Vec::new();
+    for (i, p) in ui().store.data.profiles.iter().enumerate() {
+        if netinfo::is_profile_active(p, &nics) {
+            v.push(i);
+        }
+    }
+    v
+}
+
+fn is_marked_active(idx: usize) -> bool {
+    unsafe {
+        match &*std::ptr::addr_of!(ACTIVE_MARKS) {
+            Some(v) => v.iter().any(|x| *x == idx),
+            None => false,
+        }
+    }
+}
+
+/// 列表文字：激活的加「● 」前缀，与托盘菜单/悬停窗同一标记语义
+fn profile_text(p: &Profile, active: bool) -> String {
+    if active {
+        format!("● {}", p.name)
+    } else {
+        p.name.clone()
+    }
+}
+
+/// 就地改写树里所有配置行的文字（不重建树：分组展开状态与选中项都不动）
+unsafe fn apply_active_marks(tree: HWND, marks: &[usize]) {
+    let mut root = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    while !root.is_null() {
+        let p = item_param(tree, root as isize);
+        if p & GROUP_FLAG != 0 {
+            let mut c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD as usize, root as isize) as HWND;
+            while !c.is_null() {
+                set_node_mark(tree, c, marks);
+                c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, c as isize) as HWND;
+            }
+        } else {
+            set_node_mark(tree, root, marks);
+        }
+        root = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, root as isize) as HWND;
+    }
+}
+
+unsafe fn set_node_mark(tree: HWND, node: HWND, marks: &[usize]) {
+    let idx = item_param(tree, node as isize);
+    // 根级未分组配置与分组子项都是普通配置行，越界说明节点已被删掉，跳过
+    if idx >= ui().store.data.profiles.len() {
+        return;
+    }
+    let text = profile_text(&ui().store.data.profiles[idx], marks.contains(&idx));
+    let mut t = w(&text);
+    let mut item: TVITEMW = zeroed();
+    item.mask = TVIF_TEXT as u32;
+    item.hItem = node as isize;
+    item.pszText = t.as_mut_ptr();
+    item.cchTextMax = t.len() as i32;
+    SendMessageW(tree, TVM_SETITEMW, 0, &item as *const _ as isize);
+}
+
+/// 重新判定并刷新"激活"标记。用于应用配置之后、以及 8 秒兜底轮询
+/// （用户在 ncpa.cpl 里手改 IP 时，即使不动本程序，标记也会在一个轮询周期内跟上）
+pub unsafe fn refresh_active_marks() {
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    if tree.is_null() {
+        return;
+    }
+    let marks = compute_active_marks();
+    let changed = match &*std::ptr::addr_of!(ACTIVE_MARKS) {
+        Some(old) => *old != marks,
+        None => true,
+    };
+    if !changed {
+        return;
+    }
+    *std::ptr::addr_of_mut!(ACTIVE_MARKS) = Some(marks.clone());
+    apply_active_marks(tree, &marks);
+    InvalidateRect(tree, std::ptr::null(), 0);
+}
+
+/// 重建配置树（按搜索过滤）
+unsafe fn refresh_tree(filter: &str) {
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    // 重建前记下哪些分组是收起的，重建后原样恢复——
+    // 否则任何一次保存/刷新都会把用户手动收起的分组重新展开
+    let mut collapsed: Vec<String> = Vec::new();
+    let mut had_prev = false;
+    let mut prev = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    while !prev.is_null() {
+        // 根级现在既有分组也有未分组配置，只有分组节点才有展开状态
+        if item_param(tree, prev as isize) & GROUP_FLAG != 0 {
+            had_prev = true;
+            let st = SendMessageW(tree, TVM_GETITEMSTATE, prev as usize, TVIS_EXPANDED as isize);
+            if st & TVIS_EXPANDED as isize == 0 {
+                collapsed.push(tree_item_text(tree, prev));
+            }
+        }
+        prev = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, prev as isize) as HWND;
+    }
+
+    SendMessageW(tree, WM_SETREDRAW, 0, 0);
+    SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT as isize);
+    ui().current = None;
+
+    // 建树前先算一次"激活"集合：条目文字里的「● 」前缀与后面逐帧绘制的颜色都吃它
+    let marks = compute_active_marks();
+    *std::ptr::addr_of_mut!(ACTIVE_MARKS) = Some(marks.clone());
+
+    let f = filter.to_lowercase();
+    let groups = ui().store.groups();
+    for (gi, g) in groups.iter().enumerate() {
+        let kids: Vec<usize> = ui()
+            .store
+            .data
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.group == *g && profile_matches(p, &f))
+            .map(|(i, _)| i)
+            .collect();
+        let gmatch = !f.is_empty() && g.to_lowercase().contains(&f);
+        if !gmatch && kids.is_empty() {
+            continue;
+        }
+        let gnode = insert_item(tree, std::ptr::null_mut(), g, GROUP_FLAG | gi);
+        for ki in kids {
+            let p = &ui().store.data.profiles[ki];
+            let text = profile_text(p, marks.contains(&ki));
+            insert_item(tree, gnode, &text, ki);
+        }
+        // 首次构建：全部展开；之后沿用用户当前的收起/展开状态
+        let expand = !had_prev || !collapsed.iter().any(|x| x == g);
+        if expand {
+            SendMessageW(tree, TVM_EXPAND, TVE_EXPAND as usize, gnode as isize);
+        }
+    }
+    // 未分组的配置直接作为根级条目，不额外造"未分组"分组节点
+    for (ki, p) in ui().store.data.profiles.iter().enumerate() {
+        if !p.group.is_empty() || !profile_matches(p, &f) {
+            continue;
+        }
+        let text = profile_text(p, marks.contains(&ki));
+        insert_item(tree, std::ptr::null_mut(), &text, ki);
+    }
+    SendMessageW(tree, WM_SETREDRAW, 1, 0);
+    // 必须主动作废并立即重画：ValidateRect 是"声明已画完"（阻止重绘），
+    // 结果旧像素残留，新条目和别的分组文字叠在一起
+    InvalidateRect(tree, std::ptr::null(), 0);
+    UpdateWindow(tree);
+}
+
+/// 搜索过滤：名称/分组/IP/备注/网卡任一命中
+fn profile_matches(p: &Profile, f: &str) -> bool {
+    f.is_empty()
+        || p.name.to_lowercase().contains(f)
+        || p.group.to_lowercase().contains(f)
+        || p.ip_text().to_lowercase().contains(f)
+        || p.note.to_lowercase().contains(f)
+        || p.adapter.to_lowercase().contains(f)
+}
+
+/// 读树节点的显示文字（用于按名字记住分组的展开状态）
+unsafe fn tree_item_text(tree: HWND, h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let mut item: TVITEMW = zeroed();
+    item.hItem = h as isize;
+    item.mask = TVIF_TEXT as u32;
+    item.pszText = buf.as_mut_ptr();
+    item.cchTextMax = buf.len() as i32;
+    SendMessageW(tree, TVM_GETITEMW, 0, &mut item as *mut _ as isize);
+    from_wide(buf.as_ptr())
+}
+
+unsafe fn insert_item(tree: HWND, parent: HWND, text: &str, param: usize) -> HWND {
+    let mut t = w(text);
+    let mut item: TVITEMW = zeroed();
+    item.mask = (TVIF_TEXT | TVIF_PARAM) as u32;
+    item.pszText = t.as_mut_ptr();
+    item.cchTextMax = t.len() as i32;
+    item.lParam = param as isize;
+    let mut ins: TVINSERTSTRUCTW = zeroed();
+    ins.hParent = parent as isize;
+    ins.hInsertAfter = TVI_LAST;
+    ins.Anonymous.item = item;
+    SendMessageW(tree, TVM_INSERTITEMW, 0, &ins as *const _ as isize) as HWND
+}
+
+unsafe fn item_param(tree: HWND, h: isize) -> usize {
+    let mut item: TVITEMW = zeroed();
+    item.hItem = h;
+    item.mask = TVIF_PARAM as u32;
+    SendMessageW(tree, TVM_GETITEMW, 0, &mut item as *mut _ as isize);
+    item.lParam as usize
+}
+
+/// 当前选中的配置下标
+unsafe fn selected_cfg() -> Option<usize> {
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    let sel = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) as HWND;
+    if sel.is_null() {
+        return None;
+    }
+    let p = item_param(tree, sel as isize);
+    if p & GROUP_FLAG != 0 {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+// ---------- 树拖拽：分组调序 / 配置进出分组 / 配置同级调位 ----------
+// windows-sys 0.59 的 WindowsAndMessaging 模块不导出 WM_CAPTURECHANGED（0x0215），
+// 必须自定义：若直接写 `WM_CAPTURECHANGED =>` 会被当成变量绑定吞掉后续所有消息
+// （同 traytip.rs 里 WM_MOUSELEAVE 的坑）
+const WM_CAPTURECHANGED: u32 = 0x0215;
+static mut DRAG_SRC: isize = 0; // 正在拖动的节点 HTREEITEM
+static mut DRAG_IS_GROUP: bool = false; // 拖的是分组节点还是配置节点
+static mut DRAG_TGT: isize = 0; // 悬停目标节点（0 = 无）
+static mut DRAG_AFTER: bool = false; // 目标下半区 = 插到目标之后
+static mut DRAG_INTO: bool = false; // 配置拖到分组行上 = 移入该分组
+static mut DRAG_OUT: bool = false; // 配置拖到列表空白处 = 移出分组（到未分组末尾）
+
+unsafe fn drag_reset(tree: HWND) {
+    DRAG_SRC = 0;
+    DRAG_TGT = 0;
+    DRAG_IS_GROUP = false;
+    DRAG_INTO = false;
+    DRAG_OUT = false;
+    // 清掉拖动源高亮和插入线
+    SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+    SendMessageW(tree, TVM_SETINSERTMARK, 0, 0);
+    ReleaseCapture();
+}
+
+unsafe fn drag_cancel(tree: HWND) {
+    if DRAG_SRC != 0 {
+        drag_reset(tree);
+    }
+}
+
+/// 分组节点的插入线锚点：展开且有子项 → 最后一个子项下方；
+/// 收起或空组 → 分组行自身下方。配合 DRAG_INTO 表达"移入该分组"。
+unsafe fn drag_into_anchor(tree: HWND, g: HWND) -> HWND {
+    let expanded =
+        SendMessageW(tree, TVM_GETITEMSTATE, g as usize, TVIS_EXPANDED as isize) & TVIS_EXPANDED as isize != 0;
+    if !expanded {
+        return g;
+    }
+    let mut c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD as usize, g as isize) as HWND;
+    if c.is_null() {
+        return g;
+    }
+    let mut last = c;
+    loop {
+        c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, last as isize) as HWND;
+        if c.is_null() {
+            break;
+        }
+        last = c;
+    }
+    last
+}
+
+/// 目标行的竖直中点（客户端坐标）。TVM_GETITEMRECT 要求 rc.left 先置 1。
+unsafe fn item_mid_y(tree: HWND, h: HWND) -> i32 {
+    let mut rc: RECT = zeroed();
+    rc.left = 1;
+    SendMessageW(tree, TVM_GETITEMRECT, h as usize, &mut rc as *mut RECT as isize);
+    (rc.top + rc.bottom) / 2
+}
+
+unsafe fn drag_finish(tree: HWND) {
+    let (src, tgt, after) = (DRAG_SRC, DRAG_TGT, DRAG_AFTER);
+    let isg = DRAG_IS_GROUP;
+    let out = DRAG_OUT;
+    drag_reset(tree);
+    if src == 0 {
+        return;
+    }
+    let src_param = item_param(tree, src);
+    if isg {
+        // —— 分组间排序（拖到另一组上/下半区 = 插到它前/后）——
+        if tgt == 0 || src == tgt {
+            return;
+        }
+        let src_name = tree_item_text(tree, src as HWND);
+        let tgt_name = tree_item_text(tree, tgt as HWND);
+        let keep = ui().current;
+        let mut order = ui().store.groups();
+        let (Some(si), Some(mut ti)) = (
+            order.iter().position(|x| *x == src_name),
+            order.iter().position(|x| *x == tgt_name),
+        ) else {
+            return;
+        };
+        order.remove(si);
+        // 源在目标前面时，移除后目标下标左移一位
+        if ti > si {
+            ti -= 1;
+        }
+        let at = (if after { ti + 1 } else { ti }).min(order.len());
+        order.insert(at, src_name.clone());
+        ui().store.set_group_order(order);
+        let _ = ui().store.save();
+        refresh_tree("");
+        if let Some(i) = keep {
+            let n = find_cfg_node(tree, i);
+            if !n.is_null() {
+                SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, n as isize);
+            }
+        }
+        log_append(&format!(
+            "[{}] 已调整分组顺序：「{}」移到「{}」{}",
+            now(),
+            src_name,
+            tgt_name,
+            if after { "之后" } else { "之前" }
+        ));
+        return;
+    }
+    // —— 配置拖动 ——（数据操作抽成纯函数，/dragtest 调试参数直接复用同一条路径）
+    if src_param & GROUP_FLAG != 0 {
+        return; // 参数校验：必须是配置节点
+    }
+    let src_i = src_param;
+    let v = &mut ui().store.data.profiles;
+    if src_i >= v.len() {
+        return;
+    }
+    let src_name = v[src_i].name.clone();
+    let outcome: Option<usize>;
+    if out {
+        // 拖出分组 → 设为未分组，放到未分组段末尾（未分组按数组序显示在根级）
+        outcome = Some(profile_move_out(v, src_i));
+        log_append(&format!("[{}] 已把「{}」移出分组（未分组末尾）", now(), src_name));
+    } else if tgt != 0 {
+        let tp = item_param(tree, tgt);
+        if tp & GROUP_FLAG != 0 {
+            // 拖到分组行 = 移入该分组，追加到该组现有成员之后
+            let gname = tree_item_text(tree, tgt as HWND);
+            outcome = profile_move_into(v, src_i, &gname);
+            if outcome.is_none() {
+                return; // 已在该分组，就地不动（防误碰重排组内顺序）
+            }
+            log_append(&format!("[{}] 已把「{}」移入分组「{}」", now(), src_name, gname));
+        } else {
+            // 拖到某配置行 = 插到它前/后（归属跟随目标：拖到分组内配置旁自动进组，
+            // 拖到未分组配置旁自动出组）
+            let tg_group = v[tp].group.clone();
+            match profile_move_adjacent(v, src_i, tp, after) {
+                Some(at) => outcome = Some(at),
+                None => return,
+            }
+            let dest = if tg_group.is_empty() {
+                "未分组".to_string()
+            } else {
+                format!("分组「{}」", tg_group)
+            };
+            let neighbor = &ui().store.data.profiles[outcome.unwrap()];
+            log_append(&format!(
+                "[{}] 已把「{}」移到 {} 的{}「{}」",
+                now(),
+                src_name,
+                dest,
+                if after { "后面" } else { "前面" },
+                neighbor.name
+            ));
+        }
+    } else {
+        return; // 无有效落点
+    }
+    let new_idx = outcome.unwrap_or_else(|| ui().store.data.profiles.len() - 1);
+    let _ = ui().store.save();
+    refresh_tree("");
+    let n = find_cfg_node(tree, new_idx);
+    if !n.is_null() {
+        SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, n as isize);
+    }
+    ui().current = Some(new_idx);
+}
+
+// ---------- 拖拽数据操作（纯函数，drag_finish 与 /dragtest 共用） ----------
+
+/// 拖出分组：设为未分组并移到未分组段末尾。返回该配置的新下标。
+fn profile_move_out(v: &mut Vec<Profile>, src_i: usize) -> usize {
+    let mut p = v.remove(src_i);
+    p.group = String::new();
+    v.push(p);
+    v.len() - 1
+}
+
+/// 拖入分组：归属改为 g 并移到该组现有成员之后。返回新下标；
+/// 已在组内返回 None（无操作，防误碰重排组内顺序）。
+fn profile_move_into(v: &mut Vec<Profile>, src_i: usize, g: &str) -> Option<usize> {
+    if v[src_i].group == g {
+        return None;
+    }
+    let mut p = v.remove(src_i);
+    p.group = g.to_string();
+    let last = (0..v.len()).rev().find(|&i| v[i].group == p.group);
+    match last {
+        Some(i) => {
+            v.insert(i + 1, p);
+            Some(i + 1)
+        }
+        None => {
+            v.push(p);
+            Some(v.len() - 1)
+        }
+    }
+}
+
+/// 拖到某配置前/后：归属跟随目标（可跨组、可出组），插到目标相邻位置。
+/// 返回新下标；目标下标非法返回 None。
+fn profile_move_adjacent(v: &mut Vec<Profile>, src_i: usize, tgt_i: usize, after: bool) -> Option<usize> {
+    if tgt_i >= v.len() || tgt_i == src_i {
+        return None;
+    }
+    let tg = v[tgt_i].group.clone();
+    v[src_i].group = tg;
+    let mut t_i = tgt_i;
+    let p = v.remove(src_i);
+    if t_i > src_i {
+        t_i -= 1; // 源在目标前面时，移除后目标下标左移一位
+    }
+    let at = (t_i + if after { 1 } else { 0 }).min(v.len());
+    v.insert(at, p);
+    Some(at)
+}
+
+/// /dragtest=cmd 调试支持：无窗口环境下直接驱动拖拽数据操作并落盘，
+/// 结果写 dragtest_result.txt（与 /nicdump 同风格）。
+/// cmd 形如 out:1 / into:2:A / adj:0,3,1（src,tgt,after）
+pub fn drag_test(cmd: &str) {
+    let mut store = Store::load();
+    let (kind, rest) = cmd.split_once(':').unwrap_or(("", ""));
+    let v = &mut store.data.profiles;
+    let res: Result<String, String> = match kind {
+        "out" => rest.parse::<usize>().map_err(|e| e.to_string()).map(|i| {
+            let ni = profile_move_out(v, i);
+            format!("out {} -> new_idx={}", i, ni)
+        }),
+        "into" => match rest.split_once(':') {
+            None => Err("格式应为 into:源下标:分组名".to_string()),
+            Some((si, g)) => match si.parse::<usize>() {
+                Err(e) => Err(e.to_string()),
+                Ok(i) => match profile_move_into(v, i, g) {
+                    Some(ni) => Ok(format!("into {} -> {} new_idx={}", i, g, ni)),
+                    None => Ok(format!("into {} -> {} 已在组内，无操作", i, g)),
+                },
+            },
+        },
+        "adj" => {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() != 3 {
+                Err("格式应为 adj:源下标,目标下标,after(0/1)".to_string())
+            } else {
+                let parsed = (|| {
+                    let si = parts[0].parse::<usize>().map_err(|e| e.to_string())?;
+                    let ti = parts[1].parse::<usize>().map_err(|e| e.to_string())?;
+                    let af = parts[2].parse::<usize>().map_err(|e| e.to_string())? != 0;
+                    Ok((si, ti, af))
+                })();
+                match parsed {
+                    Err(e) => Err(e),
+                    Ok((si, ti, af)) => match profile_move_adjacent(v, si, ti, af) {
+                        Some(ni) => Ok(format!("adj {},{},{} -> new_idx={}", si, ti, af as u8, ni)),
+                        None => Ok(format!("adj {},{},{} -> 无操作", si, ti, af as u8)),
+                    },
+                }
+            }
+        }
+        _ => Err(format!("未知子命令：{}", kind)),
+    };
+    let mut out = match res {
+        Ok(msg) => match store.save() {
+            Ok(_) => msg,
+            Err(e) => format!("ERROR: 保存失败: {}", e),
+        },
+        Err(e) => format!("ERROR: {}", e),
+    };
+    out.push_str("\r\n\r\n当前顺序：\r\n");
+    for (i, p) in store.data.profiles.iter().enumerate() {
+        out.push_str(&format!(
+            "[{}] {} (group={})\r\n",
+            i,
+            p.name,
+            if p.group.is_empty() { "-" } else { &p.group }
+        ));
+    }
+    let dir = Store::resolve_data_file()
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let _ = std::fs::write(dir.join("dragtest_result.txt"), out);
+}
+
+/// 树控件子类化：拖动时接管鼠标消息，画插入线/高亮源节点并落位
+unsafe extern "system" fn tree_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if DRAG_SRC != 0 {
+        match msg {
+            WM_MOUSEMOVE => {
+                let pt = POINT { x: (lp as i16) as i32, y: ((lp >> 16) as i16) as i32 };
+                let mut hti: TVHITTESTINFO = zeroed();
+                hti.pt = pt;
+                SendMessageW(hwnd, TVM_HITTEST, 0, &mut hti as *mut TVHITTESTINFO as isize);
+                // TVHT_ONITEM = ICON|LABEL|STATEICON = 0x0046
+                // TVHT_NOWHERE = 0x0001（客户区但在最后一条之下）、TVHT_BELOW = 0x0200
+                let mut tgt: isize = 0;
+                let mut after = false;
+                let mut into = false;
+                let mut out = false;
+                let on_item = hti.hItem != 0 && hti.hItem != DRAG_SRC && (hti.flags & 0x0046) != 0;
+                if on_item {
+                    let tgt_is_group = item_param(hwnd, hti.hItem) & GROUP_FLAG != 0;
+                    if DRAG_IS_GROUP {
+                        // 分组只跟分组换序
+                        if tgt_is_group {
+                            tgt = hti.hItem;
+                            after = pt.y > item_mid_y(hwnd, hti.hItem as HWND);
+                        }
+                    } else if tgt_is_group {
+                        // 配置拖到分组行 = 移入该分组
+                        tgt = hti.hItem;
+                        into = true;
+                    } else {
+                        // 配置拖到配置行 = 插到它前/后（归属跟随目标）
+                        tgt = hti.hItem;
+                        after = pt.y > item_mid_y(hwnd, hti.hItem as HWND);
+                    }
+                } else if !DRAG_IS_GROUP && hti.hItem == 0 && (hti.flags & (0x0001 | 0x0200)) != 0 {
+                    // 配置拖到列表空白处 = 移出分组（未分组末尾）
+                    out = true;
+                }
+                DRAG_TGT = tgt;
+                DRAG_AFTER = after;
+                DRAG_INTO = into;
+                DRAG_OUT = out;
+                if into {
+                    let anchor = drag_into_anchor(hwnd, tgt as HWND);
+                    SendMessageW(hwnd, TVM_SETINSERTMARK, 1, anchor as isize);
+                } else if tgt != 0 {
+                    SendMessageW(hwnd, TVM_SETINSERTMARK, after as usize, tgt as isize);
+                } else if out {
+                    let last = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_LASTVISIBLE as usize, 0) as HWND;
+                    if !last.is_null() {
+                        SendMessageW(hwnd, TVM_SETINSERTMARK, 1, last as isize);
+                    } else {
+                        SendMessageW(hwnd, TVM_SETINSERTMARK, 0, 0);
+                    }
+                } else {
+                    SendMessageW(hwnd, TVM_SETINSERTMARK, 0, 0);
+                }
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                drag_finish(hwnd);
+                return 0;
+            }
+            WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+                drag_cancel(hwnd);
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                // 捕获被别的窗口抢走（lp=0 是自己 ReleaseCapture 触发的，此时标志已清）
+                if DRAG_SRC != 0 {
+                    drag_cancel(hwnd);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    CallWindowProcW(std::mem::transmute(old), hwnd, msg, wp, lp)
+}
+
+unsafe fn find_cfg_node(tree: HWND, cfg_index: usize) -> HWND {
+    let mut g = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    while !g.is_null() {
+        let gp = item_param(tree, g as isize);
+        // 根级也可能是未分组配置（不是分组节点）
+        if gp & GROUP_FLAG == 0 {
+            if gp == cfg_index {
+                return g;
+            }
+        } else {
+            let mut c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD as usize, g as isize) as HWND;
+            while !c.is_null() {
+                if item_param(tree, c as isize) == cfg_index {
+                    return c;
+                }
+                c = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, c as isize) as HWND;
+            }
+        }
+        g = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, g as isize) as HWND;
+    }
+    std::ptr::null_mut()
+}
+
+/// 配置 → 输入框
+unsafe fn load_profile(i: usize) {
+    if i >= ui().store.data.profiles.len() {
+        return;
+    }
+    ui().current = Some(i);
+    let p = ui().store.data.profiles[i].clone();
+    let cbo = GetDlgItem(ui().hwnd, IDC_GROUP);
+    SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
+    // 首项固定为"不分组"：可显式选择让配置不进入任何分组
+    SendMessageW(cbo, CB_ADDSTRING, 0, w(GROUP_NONE).as_ptr() as isize);
+    for g in ui().store.groups() {
+        SendMessageW(cbo, CB_ADDSTRING, 0, w(&g).as_ptr() as isize);
+    }
+    // 可编辑下拉：直接设文本（含已有分组与新输入都能显示）
+    set_text(cbo, if p.group.is_empty() { GROUP_NONE } else { &p.group });
+    set_text(GetDlgItem(ui().hwnd, IDC_NAME), &p.name);
+    if !p.adapter.is_empty() {
+        select_adapter(&p.adapter);
+    }
+    SendMessageW(GetDlgItem(ui().hwnd, IDC_MODE), CB_SETCURSEL, if p.dhcp { 1 } else { 0 }, 0);
+    set_text(GetDlgItem(ui().hwnd, IDC_IPS), &p.ip_text());
+    set_text(GetDlgItem(ui().hwnd, IDC_MASK), &p.mask);
+    set_text(GetDlgItem(ui().hwnd, IDC_GW), &p.gateway);
+    set_text(GetDlgItem(ui().hwnd, IDC_DNS), &p.dns1);
+    set_text(GetDlgItem(ui().hwnd, IDC_NOTE), &p.note);
+    update_toggle_text();
+}
+
+unsafe fn update_toggle_text() {
+    let btn = GetDlgItem(ui().hwnd, IDC_TOGGLE);
+    let name = adapter_name();
+    if name.is_empty() {
+        set_text(btn, "禁用网卡");
+        EnableWindow(btn, 0);
+        return;
+    }
+    // 用"是否被禁用"决定按钮，而不是"是否已连接"：
+    // 网线没插时 OperStatus 也是 down，拿它判断会永远显示"启用网卡"，
+    // 点了只是在启用一块已经启用的网卡 —— 用户看到的"启用/禁用不互斥"就是这么来的
+    let present = netinfo::adapter_present(&name);
+    let disabled = netinfo::adapter_disabled(&name);
+    set_text(
+        btn,
+        if !present {
+            "网卡未在位"
+        } else if disabled {
+            "启用网卡"
+        } else {
+            "禁用网卡"
+        },
+    );
+    // 设备都不在位（USB 网卡已拔）时按钮置灰，避免点了只弹一句"无法操作"
+    EnableWindow(btn, if present { 1 } else { 0 });
+}
+
+/// 输入框 → 配置
+/// 把编辑区内容收集进任意 Profile（不动 id / dns2）
+unsafe fn collect_editor(p: &mut Profile) {
+    let u = ui();
+    let g = get_text(GetDlgItem(u.hwnd, IDC_GROUP));
+    // 选中"（不分组）"就存空分组名；万一用户真建了同名分组则按原名保留
+    p.group = if g.trim() == GROUP_NONE && !ui().store.groups().iter().any(|x| x == GROUP_NONE) {
+        String::new()
+    } else {
+        g.trim().to_string()
+    };
+    p.name = get_text(GetDlgItem(u.hwnd, IDC_NAME));
+    p.adapter = adapter_name();
+    p.dhcp = SendMessageW(GetDlgItem(u.hwnd, IDC_MODE), CB_GETCURSEL, 0, 0) == 1;
+    let ip_text = get_text(GetDlgItem(u.hwnd, IDC_IPS));
+    p.ips = ip_text
+        .split([';', '；'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    p.mask = get_text(GetDlgItem(u.hwnd, IDC_MASK));
+    p.gateway = get_text(GetDlgItem(u.hwnd, IDC_GW));
+    p.dns1 = get_text(GetDlgItem(u.hwnd, IDC_DNS));
+    p.note = get_text(GetDlgItem(u.hwnd, IDC_NOTE));
+}
+
+unsafe fn read_profile(i: usize) {
+    let mut p = Profile::default();
+    collect_editor(&mut p);
+    // 保留原条目的 id 与 dns2（编辑区没有这两项）
+    p.id = ui().store.data.profiles[i].id.clone();
+    p.dns2 = ui().store.data.profiles[i].dns2.clone();
+    ui().store.data.profiles[i] = p;
+}
+
+unsafe fn save_current() -> Result<(), String> {
+    // 树里选中分组节点（或搜索刷新后）时，编辑区可能仍载着某条配置——
+    // 此时按当前编辑区内容保存那条配置，而不是死板地要求"必须选中叶子"
+    let i = match selected_cfg() {
+        Some(i) => i,
+        None => match ui().current {
+            Some(i) => i,
+            None => return Err("请先双击左侧一条配置，把内容载入右侧编辑区".into()),
+        },
+    };
+    // 名称改了 = 另存新配置（对齐 C# 版）：不覆盖原条目，
+    // 以编辑区内容新建一条，归入编辑区当前填的分组
+    let orig_name = ui().store.data.profiles[i].name.clone();
+    let new_name = get_text(GetDlgItem(ui().hwnd, IDC_NAME));
+    let (idx, as_new) = if !new_name.is_empty() && new_name != orig_name {
+        let mut p = Profile::default();
+        p.id = Profile::new_id();
+        collect_editor(&mut p);
+        ui().store.data.profiles.push(p);
+        (ui().store.data.profiles.len() - 1, true)
+    } else {
+        read_profile(i);
+        (i, false)
+    };
+    ui().store.save()?;
+    refresh_tree("");
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    let node = find_cfg_node(tree, idx);
+    if !node.is_null() {
+        SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, node as isize);
+    }
+    load_profile(idx);
+    if as_new {
+        log_append(&format!(
+            "[{}] 名称已改动，已另存为新配置「{}」（原「{}」保留）",
+            now(),
+            ui().store.data.profiles[idx].name,
+            orig_name
+        ));
+    } else {
+        log_append(&format!("[{}] 已保存「{}」", now(), ui().store.data.profiles[idx].name));
+    }
+    Ok(())
+}
+
+/// 完整应用流程（主界面双击/按钮与托盘菜单共用）：确认 → 快照 → netsh → 记录
+fn apply_profile_flow(idx: usize) {
+    unsafe {
+        if idx >= ui().store.data.profiles.len() {
+            return;
+        }
+        // 仅当主窗口当前选中的就是这条配置时才从编辑框回读。
+        // 无条件回读会把编辑框里"另一条配置"的内容写进本条并保存——
+        // 托盘应用配置 B 时编辑框里是配置 A，结果 A 的数据覆盖 B（已实测复现的严重 bug）。
+        if ui().current == Some(idx) {
+            read_profile(idx);
+        }
+        let p = ui().store.data.profiles[idx].clone();
+        let adapter = if p.adapter.is_empty() { adapter_name() } else { p.adapter.clone() };
+        if adapter.is_empty() {
+            MessageBoxW(ui().hwnd, w("这条配置没有指定网卡，请先在编辑区选择网卡。").as_ptr(), w("应用配置").as_ptr(), MB_ICONINFORMATION);
+            return;
+        }
+        // 应用前白名单校验全部字段：确认框显示什么就应用什么，畸形值一律挡在 netsh 之前
+        let mut errs: Vec<String> = Vec::new();
+        for ip in &p.ips {
+            if crate::tools::parse_ipv4(ip).is_none() {
+                errs.push(format!("IP 地址不合法: {}", ip));
+            }
+        }
+        if !p.dhcp && crate::tools::mask_to_bits(&p.mask) == 0 {
+            errs.push(format!("子网掩码不合法: {}", p.mask));
+        }
+        if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
+            errs.push(format!("网关不合法: {}", p.gateway));
+        }
+        for d in [&p.dns1, &p.dns2] {
+            for part in d.split([';', '；']) {
+                let part = part.trim();
+                if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
+                    errs.push(format!("DNS 不合法: {}", part));
+                }
+            }
+        }
+        if !errs.is_empty() {
+            MessageBoxW(
+                ui().hwnd,
+                w(&format!("配置内容有问题，已取消应用：\n\n{}", errs.join("\n"))).as_ptr(),
+                w("应用配置").as_ptr(),
+                MB_ICONERROR,
+            );
+            return;
+        }
+        // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
+        // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
+        let dns2 = p.dns2.split([';', '；']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+        let dns_show = if p.dns1.is_empty() {
+            "无".to_string()
+        } else if dns2.is_empty() {
+            p.dns1.clone()
+        } else {
+            format!("{} / {}", p.dns1, dns2)
+        };
+        let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
+        let detail = if p.dhcp {
+            format!("获取方式: 自动获取（DHCP）\nDNS: {}", dns_show)
+        } else {
+            format!(
+                "获取方式: 手动指定（静态）\nIP: {}\n掩码: {}\n网关: {}\nDNS: {}",
+                ip_sum,
+                p.mask,
+                if p.gateway.is_empty() { "无" } else { p.gateway.as_str() },
+                dns_show
+            )
+        };
+        let r = MessageBoxW(
+            ui().hwnd,
+            w(&format!(
+                "即将修改网卡【{}】\n\n{}\n\n网络会短暂中断几秒，确定继续？",
+                adapter, detail
+            ))
+            .as_ptr(),
+            w(&format!("应用配置 - {}", p.name)).as_ptr(),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        );
+        if r != IDOK {
+            return;
+        }
+        ui().store.data.lastAdapter = adapter.clone();
+        log_append(&format!("[{}] 正在应用「{}」到 {} ...", now(), p.name, adapter));
+        take_snapshot(&adapter);
+        let _ = ui().store.save();
+        match netinfo::apply_profile(&adapter, &p) {
+            Ok(msg) => log_append(&format!("[{}] ✔ {}", now(), msg)),
+            Err(e) => {
+                log_append(&format!("[{}] ✘ 失败：{}", now(), e));
+                MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("应用失败").as_ptr(), MB_ICONERROR);
+            }
+        }
+        ui().store.data.profiles[idx].lastUsed = now_full();
+        let _ = ui().store.save();
+        crate::tray::set_tip(&netinfo::tray_tip());
+        refresh_adapters();
+        // 应用后立即重算"激活"标记：不等 8 秒轮询，用户点完确认框就能看到条目变绿加 ●
+        refresh_active_marks();
+    }
+}
+
+unsafe fn apply_current() {
+    // 分组节点选中时回退到编辑区当前载入的配置（与所见即所改一致）
+    let i = match selected_cfg() {
+        Some(i) => i,
+        None => match ui().current {
+            Some(i) => i,
+            None => {
+                MessageBoxW(
+                    ui().hwnd,
+                    w("请先双击左侧一条配置，把内容载入右侧编辑区。").as_ptr(),
+                    w("应用配置").as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+                return;
+            }
+        },
+    };
+    apply_profile_flow(i);
+}
+
+/// 托盘菜单命令分派（配置应用 + 快捷入口）
+pub fn handle_tray_cmd(cmd: i32) {
+    unsafe {
+        let hwnd = ui().hwnd;
+        if cmd >= crate::tray::CMD_PROFILE_BASE && cmd < crate::tray::CMD_PROFILE_END {
+            apply_profile_flow((cmd - crate::tray::CMD_PROFILE_BASE) as usize);
+            return;
+        }
+        match cmd {
+            crate::tray::CMD_MAIN => {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            }
+            crate::tray::CMD_MULTIPING => crate::multiping::show(hwnd),
+            crate::tray::CMD_MASK => crate::maskcalc::show(hwnd),
+            crate::tray::CMD_PORTSCAN => crate::portscan::show(hwnd),
+            crate::tray::CMD_CAM => crate::cams::show(hwnd),
+            crate::tray::CMD_IPSCAN => crate::ipscan::show(hwnd),
+            crate::tray::CMD_NCPA => open_path("::{7007ACC7-3202-11D1-AAD2-00805FC1270E}"),
+            crate::tray::CMD_SHARE => open_control("/name Microsoft.NetworkAndSharingCenter"),
+            crate::tray::CMD_PANEL => open_control(""),
+            crate::tray::CMD_DEVMGR => open_path("devmgmt.msc"),
+            crate::tray::CMD_ABOUT => crate::about::show(hwnd),
+            crate::tray::CMD_EXIT => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe fn do_new() {
+    let mut p = Profile::default();
+    p.id = Profile::new_id();
+    p.name = "新配置".into();
+    p.group = (*std::ptr::addr_of_mut!(NEW_IN_GROUP)).take().unwrap_or_default();
+    p.adapter = adapter_name();
+    p.mask = "255.255.255.0".into();
+    ui().store.data.profiles.push(p);
+    if let Err(e) = ui().store.save() {
+        MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("提示").as_ptr(), MB_ICONERROR);
+        return;
+    }
+    refresh_tree("");
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    let idx = ui().store.data.profiles.len() - 1;
+    let node = find_cfg_node(tree, idx);
+    if !node.is_null() {
+        SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, node as isize);
+    }
+    load_profile(idx);
+    SetFocus(GetDlgItem(ui().hwnd, IDC_NAME));
+    log_append(&format!("[{}] 已新建配置，改名后点「保存修改」", now()));
+}
+
+unsafe fn do_delete() {
+    let Some(i) = selected_cfg() else {
+        MessageBoxW(ui().hwnd, w("先在左侧选中一条配置").as_ptr(), w("删除配置").as_ptr(), MB_ICONINFORMATION);
+        return;
+    };
+    let name = ui().store.data.profiles[i].name.clone();
+    let r = MessageBoxW(
+        ui().hwnd,
+        w(&format!("确定删除「{}」吗？", name)).as_ptr(),
+        w("删除配置").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if r != IDYES {
+        return;
+    }
+    ui().store.data.profiles.remove(i);
+    let _ = ui().store.save();
+    refresh_tree("");
+    log_append(&format!("[{}] 已删除「{}」", now(), name));
+}
+
+unsafe fn do_rename_focus() {
+    let name = GetDlgItem(ui().hwnd, IDC_NAME);
+    SetFocus(name);
+    let len = SendMessageW(name, WM_GETTEXTLENGTH, 0, 0);
+    SendMessageW(name, EM_SETSEL, 0, len as isize);
+}
+
+unsafe fn do_toggle_nic() {
+    let name = adapter_name();
+    if name.is_empty() {
+        return;
+    }
+    let disabled = netinfo::adapter_disabled(&name);
+    let enable = disabled;
+    log_append(&format!("[{}] 正在{} {} ...", now(), if enable { "启用" } else { "禁用" }, name));
+    match netinfo::set_adapter_enabled(&name, enable) {
+        Ok(_) => {
+            log_append(&format!("[{}] ✔ 已{}「{}」", now(), if enable { "启用" } else { "禁用" }, name));
+            // 立刻回读真实状态：设备状态切换有延迟，刷新一下按钮才能正确互斥
+            refresh_adapters();
+            select_adapter(&name);
+            update_toggle_text();
+        }
+        Err(e) => {
+            log_append(&format!("[{}] ✘ {}", now(), e));
+            MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("操作失败").as_ptr(), MB_ICONERROR);
+        }
+    }
+}
+
+unsafe fn do_ping_gw() {
+    let gw = get_text(GetDlgItem(ui().hwnd, IDC_GW));
+    if gw.is_empty() {
+        MessageBoxW(ui().hwnd, w("当前配置没有填网关").as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    let msg = match netinfo::ping(&gw) {
+        Some(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
+        None => format!("网关 {} 不可达", gw),
+    };
+    MessageBoxW(ui().hwnd, w(&msg).as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
+}
+
+unsafe fn do_probe() {
+    let ip = get_text(GetDlgItem(ui().hwnd, IDC_IPS));
+    let ip = ip.split([';', '；']).next().unwrap_or("").trim().to_string();
+    if crate::tools::parse_ipv4(&ip).is_none() {
+        MessageBoxW(ui().hwnd, w("IP 地址栏不是合法的 IPv4 地址").as_ptr(), w("查 IP 占用").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    let _ = netinfo::ping(&ip);
+    // arp 必须用绝对路径（防同名 exe 劫持）；匹配按第一列精确比对，
+    // 子串匹配会把 .1 命中到 .10/.1xx 行，还会命中"接口:"头部行
+    let out = std::process::Command::new(crate::netinfo::sys_exe("arp.exe"))
+        .args(["-a", &ip])
+        .creation_flags(0x0800_0000)
+        .output();
+    let mac = match out {
+        Ok(o) => {
+            let text = crate::util::os_bytes_to_string(&o.stdout);
+            text.lines()
+                .filter_map(|l| {
+                    let mut it = l.split_whitespace();
+                    let first = it.next()?;
+                    if first == ip {
+                        it.next().map(|m| m.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .next()
+                .unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    };
+    let msg = if mac.is_empty() {
+        format!("{} 未在 ARP 缓存中命中。\n\n注意：这只是缓存为空/刚 ping 过但未回应，\n不能证明该 IP 无人占用。", ip)
+    } else {
+        format!("{} 已被占用！MAC = {}", ip, mac)
+    };
+    MessageBoxW(ui().hwnd, w(&msg).as_ptr(), w("查 IP 占用").as_ptr(), MB_ICONINFORMATION);
+}
+
+unsafe fn open_path(path: &str) {
+    let p = w(path);
+    ShellExecuteW(ui().hwnd, null(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+/// control.exe 带参数打开（ShellExecuteW 需要拆开文件与参数）；用绝对路径防同名劫持
+unsafe fn open_control(args: &str) {
+    let f = w(&crate::netinfo::sys_exe("control.exe"));
+    let a = w(args);
+    ShellExecuteW(ui().hwnd, null(), f.as_ptr(), if args.is_empty() { null() } else { a.as_ptr() }, null(), SW_SHOWNORMAL);
+}
+
+pub unsafe fn init_after_show() {
+    ui().font = make_font();
+    build_controls();
+    refresh_adapters();
+    refresh_tree("");
+    // 启动即选中第一条配置：TVN_SELCHANGED 会触发 load_profile，
+    // 分组下拉/网卡/IP 全部就位，不用再手动点一下树
+    let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    let root = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    if !root.is_null() {
+        // 第一个根节点可能是未分组配置本身，也可能是有子项的分组
+        let target = if item_param(tree, root as isize) & GROUP_FLAG == 0 {
+            root
+        } else {
+            SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD as usize, root as isize) as HWND
+        };
+        if !target.is_null() {
+            SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, target as isize);
+        }
+    }
+    log_append("网络配置管理器已启动（Rust 原生版）。双击树里的配置即可应用；窗口关闭会缩到托盘。");
+    SetTimer(ui().hwnd, 1, 8000, None);
+    crate::tray::set_tip(&netinfo::tray_tip());
+}
+
+pub unsafe fn new_instance(hwnd: HWND) {
+    let store = Store::load();
+    let u = Box::new(MainUi { hwnd, store, font: std::ptr::null_mut(), current: None });
+    *std::ptr::addr_of_mut!(UI) = Some(Box::leak(u));
+}
+
+unsafe fn on_tree_notify(nm: *const NMTREEVIEWW) -> LRESULT {
+    let code = (*nm).hdr.code;
+    if code == TVN_BEGINDRAGW {
+        // 分组和配置都能拖：分组=组间调序；配置=进/出分组、同级调位
+        // （配置拖动时归属跟随落点：拖到分组行进组，拖到未分组旁出组）
+        let h = (*nm).itemNew.hItem;
+        let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+        let isg = item_param(tree, h) & GROUP_FLAG != 0;
+        if isg && ui().store.groups().len() <= 1 {
+            return 0; // 只有一个分组时调序无意义
+        }
+        *std::ptr::addr_of_mut!(DRAG_SRC) = h;
+        DRAG_IS_GROUP = isg;
+        DRAG_TGT = 0;
+        DRAG_INTO = false;
+        DRAG_OUT = false;
+        // 拖动源加高亮框，让"已经拖起来了"有可见反馈
+        SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, h as isize);
+        SetCapture(tree);
+        return 0;
+    }
+    if code == NM_CUSTOMDRAW {
+        // 分组行与配置行做视觉区分：分组加粗 + 蓝色
+        let cd = nm as *const NMCUSTOMDRAW;
+        return match (*cd).dwDrawStage {
+            CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+            CDDS_ITEMPREPAINT => {
+                // 树的 dwItemSpec 就是 HTREEITEM，lParam 里编码了分组标志
+                let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+                let param = item_param(tree, (*cd).dwItemSpec as isize);
+                if param & GROUP_FLAG != 0 {
+                    let bold = bold_font();
+                    if !bold.is_null() {
+                        SelectObject((*cd).hdc, bold);
+                    }
+                    SetTextColor((*cd).hdc, theme::CLR_ACCENT);
+                    CDRF_NEWFONT as LRESULT
+                } else if is_marked_active(param) {
+                    // 当前激活的配置：粗体 + 绿色，配合文字里的「● 」前缀。
+                    // 只靠颜色不行（色弱/高对比主题会把色差吃掉），只靠前缀又太细，
+                    // 两者叠在一起才能在列表里一眼扫到"现在生效的是哪条"
+                    let bold = bold_font();
+                    if !bold.is_null() {
+                        SelectObject((*cd).hdc, bold);
+                    }
+                    SetTextColor((*cd).hdc, theme::CLR_OK);
+                    CDRF_NEWFONT as LRESULT
+                } else {
+                    CDRF_DODEFAULT as LRESULT
+                }
+            }
+            _ => CDRF_DODEFAULT as LRESULT,
+        };
+    }
+    if code == TVN_SELCHANGEDW {
+        let param = (*nm).itemNew.lParam as usize;
+        if param & GROUP_FLAG == 0 {
+            load_profile(param);
+        }
+    } else if code == NM_DBLCLK {
+        apply_current();
+    }
+    0
+}
+
+/// 分组标题用的粗体（只创建一次，避免每次绘制泄漏 GDI 对象）
+static mut BOLD_FONT: HFONT = std::ptr::null_mut();
+
+unsafe fn bold_font() -> HFONT {
+    let f = BOLD_FONT;
+    if f.is_null() {
+        let nf = make_bold_font();
+        *std::ptr::addr_of_mut!(BOLD_FONT) = nf;
+        nf
+    } else {
+        f
+    }
+}
+
+/// "在此分组新建配置"时暂存的分组名（do_new 取走）
+static mut NEW_IN_GROUP: Option<String> = None;
+
+/// 树右键菜单：配置节点 / 分组节点 / 空白处 三种上下文（对齐 C# 版）
+unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
+    let tree = GetDlgItem(hwnd, IDC_TREE);
+    let mut hit_group: Option<String> = None;
+    let mut hit_cfg = false;
+    if x != -1 || y != -1 {
+        let mut pt = POINT { x, y };
+        ScreenToClient(tree, &mut pt);
+        let mut hti: TVHITTESTINFO = zeroed();
+        hti.pt = pt;
+        SendMessageW(tree, TVM_HITTEST, 0, &mut hti as *mut TVHITTESTINFO as isize);
+        // TVHT_ONITEM(ICON|LABEL|STATEICON) = 0x46
+        if hti.hItem != 0 && (hti.flags & 0x0046) != 0 {
+            SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, hti.hItem as isize);
+            let p = item_param(tree, hti.hItem);
+            if p & GROUP_FLAG != 0 {
+                let gi = p & !GROUP_FLAG;
+                // 树的节点顺序 = 真实分组 + 末尾可选的"未分组"伪节点；
+                // 超出真实分组数量时说明点的是未分组，真实分组名是空串
+                let gs = ui().store.groups();
+                hit_group = if gi < gs.len() {
+                    Some(gs[gi].clone())
+                } else {
+                    Some(String::new())
+                };
+            } else {
+                hit_cfg = true;
+            }
+        }
+    }
+    let menu = CreatePopupMenu();
+    if hit_cfg {
+        AppendMenuW(menu, MF_STRING as u32, IDC_APPLY as usize, w("应用配置").as_ptr());
+        AppendMenuW(menu, MF_STRING as u32, IDC_RENAME as usize, w("重命名").as_ptr());
+        AppendMenuW(menu, MF_STRING as u32, IDC_DEL as usize, w("删除配置").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR as u32, 0, null());
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("新建配置").as_ptr());
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEWGROUP as usize, w("新建分组…").as_ptr());
+    } else if let Some(g) = hit_group {
+        *std::ptr::addr_of_mut!(NEW_IN_GROUP) = Some(g);
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("在此分组新建配置").as_ptr());
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEWGROUP as usize, w("新建分组…").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR as u32, 0, null());
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("新建配置").as_ptr());
+    } else {
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("新建配置").as_ptr());
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEWGROUP as usize, w("新建分组…").as_ptr());
+    }
+    // 缺 SetForegroundWindow 时点菜单外部菜单不消失
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        x.max(0),
+        y.max(0),
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    if cmd != 0 {
+        SendMessageW(hwnd, WM_COMMAND, (cmd as usize) & 0xFFFF, 0);
+    }
+}
+
+pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            new_instance(hwnd);
+            init_after_show();
+            tray::add(hwnd);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            // 宽度锁 996（980 客户区 + 边框），高度可拉
+            let mmi = lp as *mut MINMAXINFO;
+            (*mmi).ptMinTrackSize.x = 996;
+            (*mmi).ptMinTrackSize.y = 619;
+            (*mmi).ptMaxTrackSize.x = 996;
+            (*mmi).ptMaxTrackSize.y = 4000;
+            0
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            let code = (wp >> 16) as i32;
+            // 搜索框实时过滤
+            if id == IDC_SEARCH && code == EN_CHANGE_CODE {
+                let f = get_text(GetDlgItem(hwnd, IDC_SEARCH));
+                refresh_tree(&f);
+                return 0;
+            }
+            // 托盘菜单命令区间（配置项 3001..4999，固定命令 5000+）
+            if id >= crate::tray::CMD_PROFILE_BASE && id < crate::tray::CMD_PROFILE_END {
+                handle_tray_cmd(id);
+                return 0;
+            }
+            match id {
+                IDC_REFRESH => {
+                    refresh_adapters();
+                    refresh_tree("");
+                    crate::tray::set_tip(&netinfo::tray_tip());
+                    log_append(&format!("[{}] 已刷新", now()));
+                }
+                IDC_NEW => do_new(),
+                IDC_NEWGROUP => {
+                    if let Some(g) = crate::dialog::prompt_input(ui().hwnd, "新建分组", "分组名称：", "") {
+                        if g.is_empty() {
+                            log_append(&format!("[{}] 分组名不能为空", now()));
+                        } else if ui().store.groups().iter().any(|x| *x == g) {
+                            MessageBoxW(ui().hwnd, w(&format!("分组【{}】已存在。", g)).as_ptr(), w("新建分组").as_ptr(), MB_ICONINFORMATION);
+                        } else {
+                            *std::ptr::addr_of_mut!(NEW_IN_GROUP) = Some(g.clone());
+                            do_new();
+                            log_append(&format!("[{}] 已新建分组【{}】及其第一条配置，请继续填写右侧信息。", now(), g));
+                        }
+                    }
+                }
+                IDC_RENAME => do_rename_focus(),
+                IDC_DEL => do_delete(),
+                IDC_SAVE => {
+                    if let Err(e) = save_current() {
+                        MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("保存").as_ptr(), MB_ICONINFORMATION);
+                    }
+                }
+                IDC_APPLY => apply_current(),
+                IDC_TOGGLE => do_toggle_nic(),
+                IDC_NICREF => {
+                    // 网卡下拉右侧的刷新按钮：只重读网卡列表，不动配置树
+                    refresh_adapters();
+                    crate::tray::set_tip(&netinfo::tray_tip());
+                }
+                IDC_PINGGW => do_ping_gw(),
+                IDC_PROBE => do_probe(),
+                IDC_UNDO => do_undo(),
+                IDC_SETTINGS => crate::settings::show(hwnd),
+                IDC_MASKCALC => crate::maskcalc::show(hwnd),
+                IDC_MULTIPING => crate::multiping::show(hwnd),
+                IDC_PORTSCAN => crate::portscan::show(hwnd),
+                IDC_CAMFIND => crate::cams::show(hwnd),
+                IDC_ABOUT => crate::about::show(hwnd),
+                IDC_NCPA => open_path("::{7007ACC7-3202-11D1-AAD2-00805FC1270E}"),
+                IDC_SHARE => open_control("/name Microsoft.NetworkAndSharingCenter"),
+                IDC_CTRL => open_control(""),
+                IDC_DEVMGR => open_path("devmgmt.msc"),
+                _ => {}
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            // 静态文字着色：顶部"当前网络"信息条用强调色，其余用主文字色，底色透明
+            let hdc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
+            let is_top = lp as HWND == GetDlgItem(hwnd, IDC_IPSUM);
+            theme::style_static(hdc, if is_top { theme::CLR_ACCENT } else { theme::CLR_TEXT });
+            theme::bg_brush() as LRESULT
+        }
+        WM_NOTIFY => {
+            let nm = lp as *const NMTREEVIEWW;
+            if !nm.is_null() && (*nm).hdr.idFrom == IDC_TREE as usize {
+                on_tree_notify(nm)
+            } else {
+                0
+            }
+        }
+        WM_TIMER => {
+            if wp == 1 {
+                crate::tray::set_tip(&netinfo::tray_tip());
+                // 兜底轮询：漏收 WM_DEVICECHANGE（休眠唤醒、驱动级热插拔）也能在 8 秒内同步。
+                // 下拉正在展开时不重填，否则会打断选择
+                if SendMessageW(GetDlgItem(hwnd, IDC_ADAPTER), CB_GETDROPPEDSTATE, 0, 0) == 0 {
+                    refresh_adapters();
+                    crate::tray::set_tip(&netinfo::tray_tip());
+                }
+                // 主界面隐藏时回收工作集（任务管理器读数下降）
+                if IsWindowVisible(hwnd) == 0 {
+                    trim_memory();
+                } else {
+                    // 窗口可见时同步"激活"标记：用户在 ncpa.cpl / 系统设置里手改了 IP，
+                    // 本程序没收到任何通知，靠这个周期把 ● 标记跟上真实网卡状态
+                    refresh_active_marks();
+                }
+            } else if wp == TIMER_NIC {
+                // 设备变化后的分阶段补刷：USB 网卡插入瞬间，"网络连接"条目往往还没建好
+                KillTimer(hwnd, TIMER_NIC);
+                if SendMessageW(GetDlgItem(hwnd, IDC_ADAPTER), CB_GETDROPPEDSTATE, 0, 0) == 0 {
+                    refresh_adapters();
+                }
+                let next: u32 = match NIC_STAGE {
+                    0 => 2500,
+                    1 => 6000,
+                    _ => 0,
+                };
+                if next > 0 {
+                    NIC_STAGE += 1;
+                    SetTimer(hwnd, TIMER_NIC, next, None);
+                } else {
+                    NIC_STAGE = 0;
+                }
+            }
+            0
+        }
+        WM_DEVICECHANGE_V => {
+            // 设备变化（含 USB 网卡热插拔）：去抖后分阶段刷新网卡列表
+            if wp == DBT_DEVNODES_CHANGED || wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE {
+                KillTimer(hwnd, TIMER_NIC);
+                NIC_STAGE = 0;
+                SetTimer(hwnd, TIMER_NIC, 800, None);
+            }
+            0
+        }
+        tray::WM_TRAY => crate::tray::handle(hwnd, msg, wp, lp),
+        WM_CONTEXTMENU => {
+            if wp as usize == GetDlgItem(hwnd, IDC_TREE) as usize {
+                // 屏幕坐标是有符号数：左侧显示器 x/y 为负，按 u16 截断会变成 6 万多
+                tree_menu(hwnd, (lp as i16) as i32, ((lp >> 16) as i16) as i32);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, 1);
+            tray::remove(hwnd);
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+use crate::tray;

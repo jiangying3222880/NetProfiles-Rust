@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>网络配置管理器 · 托盘交互原型</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:rgba(30,36,48,.82); --panel-solid:#1e2430;
+    --line:rgba(255,255,255,.08); --txt:#e6ebf2; --sub:#9aa7b8;
+    --blue:#3d8bff; --cyan:#37d6c3; --green:#3ad07a; --red:#ff5f6b; --amber:#ffb648;
+    --radius:12px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    min-height:100vh;background:
+      radial-gradient(1200px 600px at 80% -10%, rgba(61,139,255,.14), transparent 60%),
+      radial-gradient(900px 500px at 10% 110%, rgba(55,214,195,.10), transparent 60%),
+      var(--bg);
+    color:var(--txt);font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+    overflow-x:hidden;
+  }
+  .wrap{max-width:1100px;margin:0 auto;padding:28px 20px 120px}
+  h1{font-size:22px;font-weight:600;letter-spacing:.5px}
+  h1 em{font-style:normal;color:var(--blue)}
+  .desc{color:var(--sub);font-size:13px;margin-top:6px;line-height:1.7}
+  .note{display:inline-block;margin-top:10px;font-size:12px;color:var(--cyan);border:1px solid rgba(55,214,195,.35);
+    background:rgba(55,214,195,.08);padding:4px 10px;border-radius:99px}
+
+  /* ===== 桌面模拟区 ===== */
+  .desktop{
+    position:relative;margin-top:26px;height:560px;border-radius:18px;overflow:hidden;
+    border:1px solid var(--line);
+    background:
+      linear-gradient(rgba(13,17,23,.2),rgba(13,17,23,.55)),
+      repeating-conic-gradient(from 0deg at 70% 30%, #16202e 0deg 90deg, #131b26 90deg 180deg);
+    background-size:auto, 220px 220px;
+    box-shadow:0 20px 60px rgba(0,0,0,.45);
+  }
+  .hint{position:absolute;top:18px;left:50%;transform:translateX(-50%);
+    font-size:12.5px;color:var(--sub);background:rgba(30,36,48,.7);backdrop-filter:blur(8px);
+    border:1px solid var(--line);padding:7px 14px;border-radius:99px;white-space:nowrap;z-index:5}
+  .hint b{color:var(--cyan);font-weight:600}
+
+  /* 任务栏 */
+  .taskbar{
+    position:absolute;left:0;right:0;bottom:0;height:52px;z-index:40;
+    background:rgba(18,23,32,.86);backdrop-filter:blur(18px);
+    border-top:1px solid var(--line);
+    display:flex;align-items:center;justify-content:center;gap:10px;
+  }
+  .tb-icon{width:40px;height:40px;border-radius:9px;display:grid;place-items:center;
+    font-size:18px;color:#cfe0ff;background:rgba(255,255,255,.04);
+    transition:background .2s,transform .2s;cursor:default}
+  .tb-icon:hover{background:rgba(255,255,255,.09)}
+  .tray{
+    position:absolute;right:14px;top:0;bottom:0;display:flex;align-items:center;gap:8px;
+  }
+  .tray .chevron{width:26px;height:26px;border-radius:6px;display:grid;place-items:center;
+    color:var(--sub);font-size:10px;cursor:default}
+  .tray .chevron:hover{background:rgba(255,255,255,.08)}
+  .neticon{
+    position:relative;width:34px;height:34px;border-radius:8px;display:grid;place-items:center;cursor:pointer;
+    transition:background .18s,transform .18s;
+  }
+  .neticon:hover,.neticon.active{background:rgba(61,139,255,.18);transform:translateY(-1px)}
+  .neticon svg{width:20px;height:20px;display:block}
+  .neticon .dot{position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;
+    background:var(--green);box-shadow:0 0 6px var(--green)}
+  .clock{color:var(--sub);font-size:11.5px;text-align:center;line-height:1.5;cursor:default;margin-left:4px}
+
+  /* ===== 悬停信息窗 ===== */
+  .tipwin{
+    position:absolute;width:300px;z-index:60;pointer-events:auto;
+    background:var(--panel);backdrop-filter:blur(20px);
+    border:1px solid rgba(255,255,255,.12);border-radius:var(--radius);
+    box-shadow:0 12px 40px rgba(0,0,0,.5);
+    padding:14px 16px;font-size:12.5px;line-height:1.55;
+    opacity:0;transform:translateY(6px) scale(.98);visibility:hidden;
+    transition:opacity .22s ease,transform .22s ease,visibility .22s;
+  }
+  .tipwin.show{opacity:1;transform:none;visibility:visible}
+  .tipwin h4{font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .pill{font-size:10.5px;padding:1.5px 8px;border-radius:99px;font-weight:500}
+  .pill.up{background:rgba(58,208,122,.15);color:var(--green);border:1px solid rgba(58,208,122,.35)}
+  .pill.down{background:rgba(255,95,107,.12);color:var(--red);border:1px solid rgba(255,95,107,.3)}
+  .tipwin .row{display:flex;justify-content:space-between;color:var(--sub)}
+  .tipwin .row b{color:var(--txt);font-weight:500;font-variant-numeric:tabular-nums}
+  .tipwin .nic{padding:8px 0;border-top:1px dashed var(--line)}
+  .tipwin .nic:first-of-type{border-top:none;padding-top:2px}
+  .tipwin .nic.down{color:var(--sub)}
+
+  /* ===== 托盘菜单 ===== */
+  .ctxmenu{
+    position:absolute;z-index:70;min-width:230px;
+    background:var(--panel);backdrop-filter:blur(20px);
+    border:1px solid rgba(255,255,255,.12);border-radius:10px;
+    box-shadow:0 14px 44px rgba(0,0,0,.55);padding:5px;
+    opacity:0;visibility:hidden;transform:translateY(4px);
+    transition:opacity .16s ease,transform .16s ease,visibility .16s;
+  }
+  .ctxmenu.show{opacity:1;visibility:visible;transform:none}
+  .mi{
+    display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:7px;
+    font-size:12.5px;cursor:pointer;position:relative;user-select:none;
+    transition:background .15s;
+  }
+  .mi:hover{background:rgba(61,139,255,.16)}
+  .mi .ic{width:16px;text-align:center;color:var(--sub);font-size:12px}
+  .mi .arrow{margin-left:auto;color:var(--sub);font-size:10px}
+  .mi.bold{font-weight:600}
+  .mi .mark{color:var(--green);font-size:12px;width:14px}
+  .mi .ip{margin-left:auto;color:var(--sub);font-size:11px;font-variant-numeric:tabular-nums}
+  .sep{height:1px;background:var(--line);margin:5px 8px}
+  .submenu{
+    position:absolute;left:calc(100% + 4px);top:-5px;min-width:230px;
+    background:var(--panel-solid);border:1px solid rgba(255,255,255,.12);border-radius:10px;
+    box-shadow:0 14px 44px rgba(0,0,0,.55);padding:5px;
+    opacity:0;visibility:hidden;transform:translateX(4px);
+    transition:opacity .16s,transform .16s,visibility .16s;
+  }
+  .mi.has-sub:hover .submenu{opacity:1;visibility:visible;transform:none}
+
+  /* ===== toast ===== */
+  .toast{
+    position:absolute;left:50%;bottom:70px;transform:translateX(-50%) translateY(10px);
+    background:var(--panel-solid);border:1px solid rgba(58,208,122,.4);
+    color:var(--txt);font-size:12.5px;padding:10px 18px;border-radius:99px;z-index:80;
+    opacity:0;transition:opacity .25s,transform .25s;pointer-events:none;
+    box-shadow:0 10px 30px rgba(0,0,0,.4);
+  }
+  .toast.show{opacity:1;transform:translateX(-50%)}
+  .toast b{color:var(--green)}
+
+  /* ===== 主窗口 mock ===== */
+  .win{
+    position:absolute;left:120px;top:56px;width:620px;height:400px;z-index:50;
+    background:#f2f4f8;border-radius:12px;color:#243040;
+    box-shadow:0 24px 70px rgba(0,0,0,.55);overflow:hidden;
+    display:none;flex-direction:column;
+  }
+  .win.show{display:flex;animation:winIn .25s ease}
+  @keyframes winIn{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
+  .win .titlebar{height:38px;display:flex;align-items:center;gap:8px;padding:0 12px;
+    background:#e8ecf3;border-bottom:1px solid #dde3ec;font-size:12.5px;font-weight:600}
+  .win .titlebar .btns{margin-left:auto;display:flex;gap:6px}
+  .win .titlebar .btns i{width:11px;height:11px;border-radius:50%;display:block}
+  .win .body{flex:1;display:flex}
+  .win .side{width:190px;border-right:1px solid #e2e7ef;background:#f8fafc;padding:10px}
+  .win .searchbox{background:#fff;border:1px solid #d8dfe9;border-radius:7px;font-size:11.5px;
+    color:#8a97a8;padding:6px 9px;margin-bottom:8px}
+  .tree{font-size:12px}
+  .tree .grp{color:#7d8b9d;font-weight:600;padding:4px 2px}
+  .tree .item{padding:6px 8px;border-radius:7px;cursor:default;display:flex;justify-content:space-between}
+  .tree .item:hover{background:#e9f0fb}
+  .tree .item.active{background:#dbe9ff;color:#1c5dcc;font-weight:600}
+  .tree .item span{color:#9aa7b8;font-size:10.5px}
+  .win .main{flex:1;padding:14px 16px;position:relative}
+  .field{margin-bottom:9px}
+  .field label{display:block;font-size:11px;color:#7d8b9d;margin-bottom:3px}
+  .field input{width:100%;border:1px solid #d8dfe9;border-radius:7px;padding:7px 9px;font-size:12px;
+    background:#fff;outline:none;transition:border .2s,box-shadow .2s}
+  .field input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(61,139,255,.15)}
+  .btnrow{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .btn{border:none;border-radius:8px;padding:8px 14px;font-size:12px;cursor:pointer;font-family:inherit;
+    transition:transform .15s,box-shadow .15s,background .15s}
+  .btn:active{transform:scale(.96)}
+  .btn.primary{background:var(--blue);color:#fff;box-shadow:0 4px 14px rgba(61,139,255,.35)}
+  .btn.primary:hover{background:#2f7df2}
+  .btn.ghost{background:#eef2f8;color:#42506b}
+  .btn.ghost:hover{background:#e2e9f3}
+  .winlog{position:absolute;right:16px;bottom:12px;font-size:10.5px;color:#8a97a8}
+
+  /* ===== 设置面板 mock ===== */
+  .settings{
+    position:absolute;left:50%;top:50px;transform:translateX(-50%) translateY(8px);
+    width:430px;z-index:55;background:#f2f4f8;color:#243040;border-radius:14px;
+    box-shadow:0 24px 70px rgba(0,0,0,.55);padding:18px 20px;display:none;
+  }
+  .settings.show{display:block;animation:winIn .25s ease}
+  .settings h3{font-size:14px;margin-bottom:12px}
+  .sg{background:#fff;border:1px solid #e2e7ef;border-radius:10px;padding:12px 14px;margin-bottom:10px}
+  .sg h5{font-size:11.5px;color:#7d8b9d;margin-bottom:8px;font-weight:600}
+  .srow{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0}
+  .srow input[type=number]{width:56px;border:1px solid #d8dfe9;border-radius:6px;padding:3px 6px;font-size:12px}
+  .switch{margin-left:auto;position:relative;width:36px;height:20px;border-radius:99px;background:#cfd8e4;
+    cursor:pointer;transition:background .2s;flex:none}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+    background:#fff;transition:transform .2s;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+  .switch.on{background:var(--green)}
+  .switch.on::after{transform:translateX(16px)}
+
+  /* ===== 优化点清单 ===== */
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;margin-top:22px}
+  .card{background:rgba(30,36,48,.6);backdrop-filter:blur(10px);border:1px solid var(--line);
+    border-radius:var(--radius);padding:14px 16px;font-size:12.5px;line-height:1.7}
+  .card b{color:var(--cyan);display:flex;align-items:center;gap:7px;margin-bottom:4px;font-size:13px}
+  .card .no{width:18px;height:18px;border-radius:6px;background:rgba(61,139,255,.2);color:var(--blue);
+    display:grid;place-items:center;font-size:10.5px;font-weight:700}
+  .card p{color:var(--sub)}
+
+  @media (max-width:768px){
+    .win{left:4%;width:92%}
+    .settings{width:92%}
+    .desktop{height:600px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>网络配置管理器 <em>· 托盘交互原型</em></h1>
+  <p class="desc">在下方模拟桌面里操作：把鼠标移到右下角任务栏的 <b style="color:var(--blue)">🌐 图标</b>上试悬停，左键 / 右键分别弹不同菜单，点配置项体验切换反馈。</p>
+  <span class="note">假设：mock 3 块网卡（1 块未连接）+ 2 个分组 5 条配置；「●」表示当前生效的配置</span>
+
+  <div class="desktop" id="desktop">
+    <div class="hint">操作区：<b>悬停</b>右下角图标看详情 · <b>左键</b>快捷入口 · <b>右键</b>快速切换 · 双击开主界面</div>
+
+    <!-- 主窗口 -->
+    <div class="win" id="mainWin">
+      <div class="titlebar">网络配置管理器
+        <div class="btns"><i style="background:#f6c344"></i><i style="background:#35c759"></i><i style="background:#ff5f57"></i></div>
+      </div>
+      <div class="body">
+        <div class="side">
+          <div class="searchbox">🔍 搜索配置…</div>
+          <div class="tree">
+            <div class="grp">▼ 示例</div>
+            <div class="item active" data-name="办公区静态">办公区静态 <span>192.168.15.29</span></div>
+            <div class="item" data-name="办公区DHCP">办公区DHCP <span>自动</span></div>
+            <div class="grp">▼ 银行网点</div>
+            <div class="item" data-name="网点A-核心">网点A-核心 <span>10.10.1.11</span></div>
+            <div class="item" data-name="网点B-核心">网点B-核心 <span>10.10.2.11</span></div>
+            <div class="item" data-name="网点B-视频">网点B-视频 <span>10.10.2.31</span></div>
+          </div>
+        </div>
+        <div class="main">
+          <div class="field"><label>配置名称</label><input value="办公区静态"></div>
+          <div class="field"><label>IP 地址</label><input value="192.168.15.29"></div>
+          <div class="field"><label>掩码 / 网关</label><input value="255.255.255.0  ·  192.168.15.1"></div>
+          <div class="btnrow">
+            <button class="btn primary" onclick="toast('已应用 <b>办公区静态</b> 到 以太网')">应用配置</button>
+            <button class="btn ghost" onclick="openSettings()">设置</button>
+            <button class="btn ghost" onclick="closeWin()">收起</button>
+          </div>
+          <div class="winlog">双击树节点 = 快速应用 · 再点一次已选中项 = 重命名</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 设置面板 -->
+    <div class="settings" id="settingsPanel">
+      <h3>托盘显示设置</h3>
+      <div class="sg">
+        <h5>悬停内容</h5>
+        <div class="srow">网卡详情（IP / 掩码 / 网关 / DNS / MAC）<div class="switch on" onclick="tog(this)"></div></div>
+        <div class="srow">快速切换（最近使用的配置）<div class="switch" onclick="tog(this)"></div></div>
+        <div class="srow">只显示 IP<input type="number" value="6" min="0" max="99"><span style="color:#8a97a8;font-size:11px">最多网卡数</span></div>
+      </div>
+      <div class="sg">
+        <h5>右键菜单</h5>
+        <div class="srow">显示配置切换（按分组）<div class="switch on" onclick="tog(this)"></div></div>
+        <div class="srow">每组最多条数<input type="number" value="0" min="0" max="99"><span style="color:#8a97a8;font-size:11px">0 = 不限</span></div>
+      </div>
+      <div class="sg">
+        <h5>左键菜单</h5>
+        <div class="srow">打开主界面<div class="switch on" onclick="tog(this)"></div></div>
+        <div class="srow">快捷工具 / Windows 位置<div class="switch on" onclick="tog(this)"></div></div>
+        <div class="srow">网络状态<div class="switch" onclick="tog(this)"></div></div>
+      </div>
+      <div class="btnrow"><button class="btn primary" onclick="saveSettings()">保存</button>
+        <button class="btn ghost" onclick="closeSettings()">取消</button></div>
+    </div>
+
+    <!-- 悬停详情窗 -->
+    <div class="tipwin" id="tipwin">
+      <div class="nic">
+        <h4>以太网 <span class="pill up">已连接 · 静态</span></h4>
+        <div class="row"><span>IP</span><b>192.168.15.29 / 255.255.255.0</b></div>
+        <div class="row"><span>网关</span><b>192.168.15.1</b></div>
+        <div class="row"><span>DNS</span><b>223.5.5.5</b></div>
+        <div class="row"><span>MAC</span><b>A1-B2-C3-D4-E5-F6</b></div>
+      </div>
+      <div class="nic">
+        <h4>WLAN <span class="pill down">未连接</span></h4>
+      </div>
+      <div class="nic">
+        <h4>Tailscale <span class="pill up">已连接 · DHCP</span></h4>
+        <div class="row"><span>IP</span><b>100.111.17.98 / 255.255.255.255</b></div>
+      </div>
+    </div>
+
+    <!-- 左键菜单 -->
+    <div class="ctxmenu" id="leftMenu" style="right:90px;bottom:60px">
+      <div class="mi bold" onclick="openWin();hideMenus()"><span class="ic">🪟</span>打开主界面</div>
+      <div class="mi has-sub"><span class="ic">🧰</span>快捷工具<span class="arrow">▶</span>
+        <div class="submenu">
+          <div class="mi" onclick="toast('打开 <b>多 Ping 网段扫描</b>');hideMenus()"><span class="ic">📡</span>多 Ping（网段扫描）</div>
+          <div class="mi" onclick="toast('打开 <b>子网掩码计算器</b>');hideMenus()"><span class="ic">🧮</span>子网掩码计算器</div>
+        </div>
+      </div>
+      <div class="mi has-sub"><span class="ic">🪟</span>Windows 位置<span class="arrow">▶</span>
+        <div class="submenu">
+          <div class="mi" onclick="toast('打开 <b>网络连接 ncpa.cpl</b>');hideMenus()"><span class="ic">🔌</span>网络连接</div>
+          <div class="mi" onclick="hideMenus()"><span class="ic">🌐</span>网络和共享中心</div>
+          <div class="mi" onclick="hideMenus()"><span class="ic">⚙️</span>控制面板</div>
+          <div class="mi" onclick="hideMenus()"><span class="ic">🖥️</span>设备管理器</div>
+        </div>
+      </div>
+      <div class="sep"></div>
+      <div class="mi" onclick="hideMenus()"><span class="ic">⏻</span>退出</div>
+    </div>
+
+    <!-- 右键菜单：配置切换 -->
+    <div class="ctxmenu" id="rightMenu" style="right:90px;bottom:60px;min-width:290px">
+      <div class="mi has-sub"><span class="mark"></span><span class="ic">📁</span>示例<span class="arrow">▶</span>
+        <div class="submenu">
+          <div class="mi" onclick="switchTo('办公区静态')"><span class="mark">●</span>办公区静态<span class="ip">192.168.15.29</span></div>
+          <div class="mi" onclick="switchTo('办公区DHCP')"><span class="mark"></span>办公区DHCP<span class="ip">自动</span></div>
+        </div>
+      </div>
+      <div class="mi has-sub"><span class="mark"></span><span class="ic">📁</span>银行网点<span class="arrow">▶</span>
+        <div class="submenu">
+          <div class="mi" onclick="switchTo('网点A-核心')"><span class="mark"></span>网点A-核心<span class="ip">10.10.1.11</span></div>
+          <div class="mi" onclick="switchTo('网点B-核心')"><span class="mark"></span>网点B-核心<span class="ip">10.10.2.11</span></div>
+          <div class="mi" onclick="switchTo('网点B-视频')"><span class="mark"></span>网点B-视频<span class="ip">10.10.2.31</span></div>
+        </div>
+      </div>
+      <div class="sep"></div>
+      <div class="mi" onclick="hideMenus()"><span class="ic">⏻</span>退出</div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <!-- 任务栏 -->
+    <div class="taskbar">
+      <div class="tb-icon">🗔</div><div class="tb-icon">📁</div><div class="tb-icon">🌐</div>
+      <div class="tray">
+        <div class="chevron">▲</div>
+        <div class="neticon" id="neticon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#7fb3ff" stroke-width="1.8" stroke-linecap="round">
+            <path d="M2 9c6-5.5 14-5.5 20 0"/><path d="M5.5 12.5c4-3.5 9-3.5 13 0"/>
+            <path d="M9 16c1.8-1.5 4.2-1.5 6 0"/><circle cx="12" cy="19.5" r="1.4" fill="#7fb3ff" stroke="none"/>
+          </svg>
+          <span class="dot"></span>
+        </div>
+        <div class="clock">23:53<br>2026/11/02</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="cards">
+    <div class="card"><b><span class="no">1</span>悬停防闪三件套</b><p>200ms 延迟显示（扫过不弹）→ 淡入淡出过渡 → 光标离开「图标 ±32px + 窗体」才收起。菜单打开期间悬停窗完全让位。</p></div>
+    <div class="card"><b><span class="no">2</span>菜单互斥让位</b><p>左/右键点击瞬间：悬停窗立即消失；菜单存续期禁止悬停窗弹出；关菜单后 500ms 缓冲，杜绝盖菜单。</p></div>
+    <div class="card"><b><span class="no">3</span>状态可视</b><p>当前生效配置带绿色 ●，网卡用「已连接/未连接」胶囊区分，未连接不显示 IP 行，数字等宽对齐。</p></div>
+    <div class="card"><b><span class="no">4</span>操作即时反馈</b><p>应用配置后 toast 提示 + ● 标记迁移；子菜单 hover 即展开不点击；双击图标开主界面、Esc 关闭。</p></div>
+  </div>
+</div>
+
+<script>
+  const tip = document.getElementById('tipwin');
+  const icon = document.getElementById('neticon');
+  const leftMenu = document.getElementById('leftMenu');
+  const rightMenu = document.getElementById('rightMenu');
+  const mainWin = document.getElementById('mainWin');
+  const settingsPanel = document.getElementById('settingsPanel');
+  let hoverTimer = null, suppressTip = false;
+
+  // —— 优化点1：200ms 延迟显示悬停窗（扫过不闪）——
+  icon.addEventListener('mouseenter', () => {
+    if (suppressTip) return;
+    hoverTimer = setTimeout(() => { if (!suppressTip) tip.classList.add('show'); }, 200);
+  });
+  icon.addEventListener('mouseleave', () => {
+    clearTimeout(hoverTimer);
+    // 优化点1：300ms 缓冲淡出，鼠标小幅抖动不闪
+    setTimeout(() => { if (!leftMenu.classList.contains('show') && !rightMenu.classList.contains('show')) tip.classList.remove('show'); }, 300);
+  });
+
+  // —— 优化点2：点击即关悬停窗 + 菜单期间禁止悬停 ——
+  icon.addEventListener('mouseup', (e) => {
+    clearTimeout(hoverTimer);
+    tip.classList.remove('show');
+    suppressTip = true;
+    hideMenus();
+    if (e.button === 2) rightMenu.classList.add('show');
+    else leftMenu.classList.add('show');
+  });
+  icon.addEventListener('contextmenu', e => e.preventDefault());
+  icon.addEventListener('dblclick', () => { hideMenus(); openWin(); });
+
+  function hideMenus(){ leftMenu.classList.remove('show'); rightMenu.classList.remove('show'); }
+  function openWin(){ mainWin.classList.add('show'); }
+  function closeWin(){ mainWin.classList.remove('show'); }
+  function openSettings(){ settingsPanel.classList.add('show'); }
+  function closeSettings(){ settingsPanel.classList.remove('show'); }
+  function saveSettings(){ settingsPanel.classList.remove('show'); toast('设置已保存，<b>托盘即时生效</b>'); }
+
+  function switchTo(name){
+    hideMenus(); closeWin();
+    toast('已切换到 <b>' + name + '</b> · ● 标记已迁移');
+    document.querySelectorAll('.tree .item').forEach(i => i.classList.remove('active'));
+    document.querySelectorAll('.tree .item').forEach(i => { if(i.dataset.name === name) i.classList.add('active'); });
+    // ● 迁移到右键菜单对应项
+    document.querySelectorAll('#rightMenu .mi').forEach(mi => {
+      const mk = mi.querySelector('.mark');
+      if (mk) mk.textContent = mi.textContent.includes(name) ? '●' : '';
+    });
+  }
+
+  let toastTimer;
+  function toast(html){
+    const t = document.getElementById('toast');
+    t.innerHTML = html; t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  function tog(el){ el.classList.toggle('on'); }
+
+  // 点击空白处关闭一切
+  document.getElementById('desktop').addEventListener('mousedown', (e) => {
+    if (!e.target.closest('.ctxmenu') && !e.target.closest('.neticon')) { hideMenus(); }
+    if (!e.target.closest('.settings') && !e.target.closest('.btn')) settingsPanel.classList.remove('show');
+  });
+  // Esc 关闭
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { hideMenus(); closeWin(); closeSettings(); tip.classList.remove('show'); suppressTip = false; }
+  });
+  // 菜单关闭 500ms 后恢复悬停（优化点2）
+  [leftMenu, rightMenu].forEach(m => {
+    new MutationObserver(() => {
+      if (!m.classList.contains('show')) setTimeout(() => { suppressTip = false; }, 500);
+    }).observe(m, { attributes: true, attributeFilter: ['class'] });
+  });
+</script>
+</body>
+</html>

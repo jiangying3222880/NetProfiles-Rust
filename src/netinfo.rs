@@ -1,0 +1,1003 @@
+//! 网络层：网卡枚举（IP Helper API）+ 应用/撤销配置（netsh）
+
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_INCLUDE_GATEWAYS,
+    IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+use std::os::windows::process::CommandExt;
+
+/// 排除 ncpa.cpl（网络连接文件夹）不显示的虚拟项：WFP 过滤器、QoS、隧道、虚拟交换机等
+fn is_virtual_junk(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains('*')
+        || n.contains("wfp ")
+        || n.contains("lightweight filter")
+        || n.contains("qos packet scheduler")
+        || n.contains("filter driver")
+        || n.contains("microsoft wi-fi direct")
+        || n.contains("kernel debug")
+        || n.contains("内核调试")
+        || n.contains("虚拟交换机")
+        || n.contains("vethernet")
+        || n.contains("伪接口")
+        || n.contains("pseudo-interface")
+        || n.contains("tunneling")
+}
+
+/// 只保留 ncpa.cpl 会出现的主要类型：以太网(6)、Wi-Fi(71)、propVirtual(53, Tailscale)、USB(231)
+fn type_allowed(t: u32) -> bool {
+    matches!(t, 6 | 71 | 53 | 231)
+}
+
+// ---------- 注册表精确枚举（ncpa.cpl 自己的数据源，PnP 实时维护、无缓存） ----------
+// 规则：{4D36E972} 网卡类的 Connection 键 → 排除
+//   ① Characteristics 带 NCF_HIDDEN(0x8)：WAN Miniport / Wi-Fi Direct / 内核调试等
+//   ② 无 PnpInstanceID 的伪接口：Teredo / 6to4 / IP-HTTPS
+// Tailscale、蓝牙、USB 手机网卡等正常显示；GAA 兜底仅在注册表失败时启用。
+
+fn u16z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn reg_get_string(h: windows_sys::Win32::System::Registry::HKEY, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    let vname = u16z(value);
+    let mut ty: u32 = 0;
+    let mut size: u32 = 0;
+    let rc = RegQueryValueExW(h, vname.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut size);
+    if rc != 0 || (ty != 1 && ty != 2) || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize + 2];
+    let mut sz = size;
+    let rc = RegQueryValueExW(h, vname.as_ptr(), std::ptr::null(), std::ptr::null_mut(), buf.as_mut_ptr(), &mut sz);
+    if rc != 0 {
+        return None;
+    }
+    let u16s: Vec<u16> = buf[..sz as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let mut s = String::from_utf16_lossy(&u16s);
+    while s.ends_with('\0') {
+        s.pop();
+    }
+    Some(s)
+}
+
+unsafe fn reg_get_dword(h: windows_sys::Win32::System::Registry::HKEY, value: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    let vname = u16z(value);
+    let mut ty: u32 = 0;
+    let mut data: u32 = 0;
+    let mut sz: u32 = 4;
+    let rc = RegQueryValueExW(h, vname.as_ptr(), std::ptr::null(), &mut ty, &mut data as *mut u32 as *mut u8, &mut sz);
+    if rc != 0 || ty != 4 {
+        None
+    } else {
+        Some(data)
+    }
+}
+
+/// 返回 ncpa.cpl 会显示的连接名集合；注册表失败返回空 Vec（调用方走 GAA 兜底）
+pub fn registry_adapter_names() -> Vec<String> {
+    registry_adapters().into_iter().map(|(n, _)| n).collect()
+}
+
+/// 连接名 → PnP 设备实例 ID（例：`USB\VID_2717&PID_FF80&MI_00\6&10a8e15f&0&0000`）。
+/// 启用/禁用网卡走设备实例，必须靠这张表把界面上的名字翻译成设备。
+pub fn adapter_pnp_id(name: &str) -> Option<String> {
+    registry_adapters()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, id)| id)
+}
+
+/// ncpa.cpl 口径的 (连接名, PnP 实例 ID) 列表
+pub fn registry_adapters() -> Vec<(String, String)> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    unsafe {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let net_base = "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+        let cls_base = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+
+        // 1) Characteristics 表：Class\{4D36E972}\<nnnn>\NetCfgInstanceId → Characteristics
+        let mut chars: Vec<(String, u32)> = Vec::new();
+        let mut hcls: HKEY = std::mem::zeroed();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(cls_base).as_ptr(), 0, KEY_READ, &mut hcls) == 0 {
+            let mut idx = 0u32;
+            loop {
+                let mut kb = [0u16; 64];
+                let mut kl = 64u32;
+                if RegEnumKeyExW(hcls, idx, kb.as_mut_ptr(), &mut kl, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                    break;
+                }
+                idx += 1;
+                let sub = String::from_utf16_lossy(&kb[..kl as usize]);
+                let mut hk: HKEY = std::mem::zeroed();
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(&format!("{}\\{}", cls_base, sub)).as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+                    continue;
+                }
+                let guid = reg_get_string(hk, "NetCfgInstanceId");
+                let c = reg_get_dword(hk, "Characteristics");
+                RegCloseKey(hk);
+                if let (Some(g), Some(cc)) = (guid, c) {
+                    chars.push((g, cc));
+                }
+            }
+            RegCloseKey(hcls);
+        }
+
+        // 2) Network\{guid}\Connection：Name + PnpInstanceID，按隐藏位过滤
+        let mut hroot: HKEY = std::mem::zeroed();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(net_base).as_ptr(), 0, KEY_READ, &mut hroot) != 0 {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut kb = [0u16; 64];
+            let mut kl = 64u32;
+            if RegEnumKeyExW(hroot, idx, kb.as_mut_ptr(), &mut kl, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            idx += 1;
+            let guid = String::from_utf16_lossy(&kb[..kl as usize]);
+            if guid.len() != 38 || !guid.starts_with('{') {
+                continue;
+            }
+            let mut hc: HKEY = std::mem::zeroed();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(&format!("{}\\{}\\Connection", net_base, guid)).as_ptr(), 0, KEY_READ, &mut hc) != 0 {
+                continue;
+            }
+            let name = reg_get_string(hc, "Name");
+            let pnp = reg_get_string(hc, "PnpInstanceID");
+            RegCloseKey(hc);
+            let name = match name {
+                Some(n) if !n.is_empty() => n,
+                _ => continue,
+            };
+            let pnp = match pnp {
+                Some(p) if !p.is_empty() => p,
+                _ => continue, // 伪接口
+            };
+            // 幽灵设备过滤：注册表条目还在但设备已不在位（如拔掉的 USB 网卡）。
+            // ncpa.cpl 只显示在位设备，这里保持同一口径，否则下拉会多出"以太网 2"之类的条目
+            if !crate::devctl::dev_state(&pnp).present {
+                continue;
+            }
+            let hidden = chars.iter().any(|(g, c)| g.eq_ignore_ascii_case(&guid) && (c & 0x8) != 0);
+            if hidden {
+                continue;
+            }
+            if !out.iter().any(|(n, _)| n == &name) {
+                out.push((name, pnp));
+            }
+        }
+        RegCloseKey(hroot);
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NicInfo {
+    /// 连接名（与 ncpa.cpl 一致）
+    pub name: String,
+    pub ips: Vec<String>,
+    /// 与 ips 一一对应的点分掩码（仅 IPv4）
+    pub masks: Vec<String>,
+    pub gateway: String,
+    pub dns: String,
+    pub mac: String,
+    pub up: bool,
+    pub dhcp: bool,
+    /// 被用户禁用（设备管理器红叉）。注意与"未插网线"区分：禁用时按钮应变成"启用网卡"
+    pub disabled: bool,
+}
+
+pub fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}
+
+/// (网卡 IfIndex, IPv4) → 前缀长度（GetUnicastIpAddressTable，字段定义可靠）
+pub fn prefix_table() -> std::collections::HashMap<(u32, String), u8> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let mut tbl: *mut MIB_UNICASTIPADDRESS_TABLE = null_mut();
+        if GetUnicastIpAddressTable(AF_INET as u16, &mut tbl) == 0 && !tbl.is_null() {
+            let n = (*tbl).NumEntries as usize;
+            // Table 声明为 [ROW; 1]（ANY_SIZE），只能指针偏移访问
+            let base = (*tbl).Table.as_ptr();
+            for i in 0..n {
+                let row = &*base.add(i);
+                // SOCKADDR_INET: si_family @0, IPv4 字节 @4..8
+                let raw = std::slice::from_raw_parts(&row.Address as *const _ as *const u8, 8);
+                if raw[0] == 2 {
+                    let ip = format!("{}.{}.{}.{}", raw[4], raw[5], raw[6], raw[7]);
+                    map.insert((row.InterfaceIndex, ip), row.OnLinkPrefixLength);
+                }
+            }
+            FreeMibTable(tbl as *const core::ffi::c_void);
+        }
+    }
+    map
+}
+
+/// 枚举网卡（过滤回环与带 * 的虚拟适配器，口径接近 ncpa.cpl）
+pub fn get_nics() -> Vec<NicInfo> {
+    let ptab = prefix_table();
+    unsafe {
+        let mut size: u32 = 15 * 1024;
+        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        // INCLUDE_GATEWAYS：不带此 flag FirstGatewayAddress 永远为空
+        let flags = (GAA_FLAG_INCLUDE_ALL_INTERFACES | GAA_FLAG_INCLUDE_GATEWAYS) as u32;
+        let mut rc = GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            null_mut(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf = vec![0u8; size as usize];
+            rc = GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        let mut out: Vec<NicInfo> = Vec::new();
+        if rc != 0 {
+            return out;
+        }
+        // 注册表精确名单（ncpa.cpl 数据源）优先；为空才走 GAA 启发式过滤
+        let reg = registry_adapters();
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a: &IP_ADAPTER_ADDRESSES_LH = &*cur;
+            let name = wide_to_string(a.FriendlyName);
+            let desc = wide_to_string(a.Description);
+            let skip = name.is_empty()
+                || if reg.is_empty() {
+                    !type_allowed(a.IfType) || is_virtual_junk(&name) || is_virtual_junk(&desc)
+                } else {
+                    !reg.iter().any(|(x, _)| x == &name)
+                };
+            if !skip {
+                let mut n = NicInfo {
+                    name: name.clone(),
+                    up: a.OperStatus == 1,
+                    // Dhcpv4Server 在静态网卡上指针也常非空（填 0.0.0.0），不能用指针判；
+                    // 正确口径是 Flags 的 DHCP 位（windows-sys 0.59 里 Flags 在 Anonymous2 联合体）
+                    dhcp: (a.Anonymous2.Flags & 0x4 /* IP_ADAPTER_DHCP_ENABLED */) != 0,
+                    disabled: reg
+                        .iter()
+                        .find(|(x, _)| x == &name)
+                        .map(|(_, id)| crate::devctl::dev_state(id).disabled)
+                        .unwrap_or(false),
+                    ..Default::default()
+                };
+                // PhysicalAddressLength 异常驱动可能给出 >8 的值，钳制防越界 panic
+                let mac = &a.PhysicalAddress[..a.PhysicalAddressLength.min(8) as usize];
+                n.mac = mac.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join("-");
+                let mut ua = a.FirstUnicastAddress;
+                while !ua.is_null() {
+                    let sa = (*ua).Address.lpSockaddr;
+                    // 仅收 IPv4（与 C# 版口径一致）
+                    let is_v4 = !sa.is_null() && {
+                        let b = std::slice::from_raw_parts(sa as *const u8, 2);
+                        b[0] == 2 && b[1] == 0
+                    };
+                    if is_v4 {
+                        let ip = sockaddr_to_string(sa);
+                        if !ip.is_empty() {
+                            // 前缀走 GetUnicastIpAddressTable（windows-sys 的
+                            // OnLinkPrefixLength 字段偏移与真实布局不符，不可信）
+                            let pfx = ptab.get(&(a.Anonymous1.Anonymous.IfIndex, ip.clone())).copied().unwrap_or(0);
+                            let mask = if pfx > 0 && pfx <= 32 { crate::tools::bits_to_mask(pfx as u32) } else { String::new() };
+                            n.ips.push(ip);
+                            n.masks.push(mask);
+                        }
+                    }
+                    ua = (*ua).Next;
+                }
+                let mut ga = a.FirstGatewayAddress;
+                while !ga.is_null() {
+                    let gsa = (*ga).Address.lpSockaddr;
+                    let is_v4 = !gsa.is_null() && {
+                        let b = std::slice::from_raw_parts(gsa as *const u8, 2);
+                        b[0] == 2 // 仅 IPv4，跳过 fe80:: 链路本地网关
+                    };
+                    if is_v4 {
+                        let ip = sockaddr_to_string(gsa);
+                        if !ip.is_empty() {
+                            n.gateway = ip;
+                            break;
+                        }
+                    }
+                    ga = (*ga).Next;
+                }
+                // DNS 只收第一个 IPv4（与 C# 版口径一致，跳过 v6/fec0:: 站点本地地址）
+                let mut dsa = a.FirstDnsServerAddress;
+                while !dsa.is_null() {
+                    let sa2 = (*dsa).Address.lpSockaddr;
+                    let is_v4 = !sa2.is_null() && {
+                        let b = std::slice::from_raw_parts(sa2 as *const u8, 2);
+                        b[0] == 2
+                    };
+                    if is_v4 {
+                        let ip = sockaddr_to_string(sa2);
+                        if !ip.is_empty() {
+                            n.dns = ip;
+                            break;
+                        }
+                    }
+                    dsa = (*dsa).Next;
+                }
+                out.push(n);
+            }
+            cur = a.Next;
+        }
+        out
+    }
+}
+
+/// 直接按字节读 SOCKADDR（避免 union 字段访问差异）：family + 地址
+/// 注意：SOCKADDR_IN 只有 16 字节，必须按 family 分支读取，不能固定读 28（堆越界读）
+unsafe fn sockaddr_to_string(sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR) -> String {
+    if sa.is_null() {
+        return String::new();
+    }
+    let fam = {
+        let f = std::slice::from_raw_parts(sa as *const u8, 2);
+        f[0] as u16 | ((f[1] as u16) << 8)
+    };
+    match fam {
+        2 /* AF_INET */ => {
+            let b = std::slice::from_raw_parts(sa as *const u8, 16);
+            format!("{}.{}.{}.{}", b[4], b[5], b[6], b[7])
+        }
+        23 /* AF_INET6 */ => {
+            let b = std::slice::from_raw_parts(sa as *const u8, 28);
+            let mut parts = Vec::new();
+            let mut i = 8;
+            while i < 24 {
+                parts.push(format!("{:x}", u16::from_be_bytes([b[i], b[i + 1]])));
+                i += 2;
+            }
+            parts.join(":")
+        }
+        _ => String::new(),
+    }
+}
+
+/// System32 下系统工具的绝对路径。
+/// 子进程一律用绝对路径启动：CreateProcess 会先搜"程序目录/当前目录"再搜 System32，
+/// 绿色版放在可写目录（桌面/下载）时，攻击者放一个同名 exe 就能借管理员权限执行（CWE-426/427）。
+pub fn sys_exe(name: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    format!("{}\\System32\\{}", root, name)
+}
+
+/// netsh 执行（CREATE_NO_WINDOW）
+pub fn run_netsh(args: &[&str]) -> (bool, String) {
+    match std::process::Command::new(sys_exe("netsh.exe"))
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(o) => {
+            let ok = o.status.success();
+            let mut text = crate::util::os_bytes_to_string(&o.stdout);
+            if text.trim().is_empty() {
+                text = crate::util::os_bytes_to_string(&o.stderr);
+            }
+            (ok, text)
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+/// 把配置应用到网卡（手动 IP 或 DHCP）
+pub fn apply_profile(adapter: &str, p: &crate::store::Profile) -> Result<String, String> {
+    let a = format!("name={}", adapter);
+    if p.dhcp {
+        let (ok1, o1) = run_netsh(&["interface", "ip", "set", "address", &a, "dhcp"]);
+        let (ok2, o2) = run_netsh(&["interface", "ip", "set", "dns", &a, "dhcp"]);
+        if ok1 && ok2 {
+            Ok("已改为自动获取（DHCP）。".into())
+        } else {
+            Err(format!("netsh: {}\n{}", o1.trim(), o2.trim()))
+        }
+    } else {
+        let mask = normalize_mask(&p.mask);
+        let ip = p.first_ip();
+        if ip.is_empty() {
+            return Err("没有可用的 IP 地址".into());
+        }
+        let mut args: Vec<String> = vec![
+            "interface".into(), "ip".into(), "set".into(), "address".into(),
+            a.clone(), "static".into(), ip.clone(), mask.clone(),
+        ];
+        if !p.gateway.is_empty() {
+            args.push(p.gateway.clone());
+            args.push("1".into());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let (ok1, o1) = run_netsh(&arg_refs);
+        // 多 IP：第 1 个走 set address，其余逐个 add address 追加
+        //（此前只应用第一个 IP，与 C# 版多 IP 行为回退不一致）
+        let mut extra_err = String::new();
+        for extra in p.ips.iter().skip(1) {
+            if crate::tools::parse_ipv4(extra).is_none() {
+                continue;
+            }
+            let (ok, o) = run_netsh(&["interface", "ip", "add", "address", &a, extra, &mask]);
+            if !ok {
+                extra_err.push_str(&format!("\n追加 {} 失败: {}", extra, o.trim()));
+            }
+        }
+        let (mut ok2, mut o2) = (true, String::new());
+        if !p.dns1.is_empty() {
+            let (k, o) = run_netsh(&["interface", "ip", "set", "dns", &a, "static", &p.dns1]);
+            ok2 = k;
+            o2 = o;
+            let dns2 = p
+                .dns2
+                .split([';', '；'])
+                .map(|s| s.trim().to_string())
+                .find(|s| !s.is_empty());
+            if let Some(d2) = dns2 {
+                let _ = run_netsh(&["interface", "ip", "add", "dns", &a, &d2, "index=2"]);
+            }
+        }
+        if ok1 && ok2 {
+            if extra_err.is_empty() {
+                Ok(format!(
+                    "已应用：{} {} / {}（共 {} 个 IP）",
+                    ip,
+                    mask,
+                    if p.gateway.is_empty() { "无网关".to_string() } else { p.gateway.clone() },
+                    p.ips.len()
+                ))
+            } else {
+                Err(format!("主 IP 已应用，但{}{}", extra_err, ""))
+            }
+        } else {
+            Err(format!("netsh: {}{}{}", o1.trim(), o2.trim(), extra_err))
+        }
+    }
+}
+
+/// "24" -> "255.255.255.0"；已点分则原样
+pub fn normalize_mask(m: &str) -> String {
+    let m = m.trim();
+    if let Ok(bits) = m.parse::<u32>() {
+        if bits <= 32 {
+            let v = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            return format!(
+                "{}.{}.{}.{}",
+                (v >> 24) & 0xFF,
+                (v >> 16) & 0xFF,
+                (v >> 8) & 0xFF,
+                v & 0xFF
+            );
+        }
+    }
+    m.to_string()
+}
+
+/// 网卡是否被用户"禁用"（设备管理器里的红叉），注意和"没插网线"不是一回事
+pub fn adapter_disabled(adapter: &str) -> bool {
+    match adapter_pnp_id(adapter) {
+        Some(id) => crate::devctl::dev_state(&id).disabled,
+        None => false,
+    }
+}
+
+/// 网卡设备是否在位（USB 网卡拔掉、设备已移除时为 false）
+pub fn adapter_present(adapter: &str) -> bool {
+    match adapter_pnp_id(adapter) {
+        Some(id) => crate::devctl::dev_state(&id).present,
+        None => true, // 拿不到 PnP 实例时不做判断，交给启停动作自己报错
+    }
+}
+
+/// 禁用/启用网卡。
+///
+/// 主路径走 SetupAPI 设备实例（等同设备管理器），能处理 netsh 根本不认识的
+/// USB 共享网卡 / 蓝牙 PAN；只有拿不到 PnP 实例 ID 时才退回 netsh。
+pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
+    if let Some(id) = adapter_pnp_id(adapter) {
+        return crate::devctl::set_enabled(&id, enable);
+    }
+    // 兜底：netsh。值里带空格时必须加引号，否则 netsh 会把 "以太网 2" 拆成两个词
+    let a = format!("name=\"{}\"", adapter);
+    let verb = if enable { "enable" } else { "disable" };
+    let (ok, o) = run_netsh(&["interface", "set", "interface", &a, "admin", verb]);
+    if ok {
+        Ok(())
+    } else {
+        Err(o.trim().to_string())
+    }
+}
+
+/// Ping（返回毫秒，失败 None）
+pub fn ping(host: &str) -> Option<u32> {
+    // 防参数注入：目标不允许以 "-" 开头（否则可被解析成 ping 的选项，如 -t 导致无限运行）
+    if host.trim().starts_with('-') {
+        return None;
+    }
+    let out = std::process::Command::new(sys_exe("ping.exe"))
+        .args(["-n", "1", "-w", "1000", host])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let text = crate::util::os_bytes_to_string(&out.stdout);
+    if text.contains("TTL=") {
+        // "时间=12ms" 或 "time<1ms" 或 "time=12ms"
+        for seg in text.split(['=', '<', ' ']) {
+            if let Ok(v) = seg.trim_end_matches("ms").parse::<u32>() {
+                if seg.ends_with("ms") {
+                    return Some(v);
+                }
+            }
+        }
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// ICMP 快速 Ping（IcmpSendEcho，多 Ping 网段扫描用，免起子进程）
+pub fn icmp_ping(ip: &str, timeout_ms: u32) -> Option<u32> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let addr = match crate::tools::parse_ipv4(ip) {
+        Some(a) => a,
+        None => return None,
+    };
+    unsafe {
+        let h = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCreateFile();
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let payload = [0u8; 8];
+        let reply_size = 0x400usize;
+        let mut reply = vec![0u8; reply_size];
+        let rc = windows_sys::Win32::NetworkManagement::IpHelper::IcmpSendEcho(
+            h,
+            addr,
+            payload.as_ptr() as *const c_void,
+            payload.len() as u16,
+            std::ptr::null_mut(),
+            reply.as_mut_ptr() as *mut c_void,
+            reply_size as u32,
+            timeout_ms.max(100),
+        );
+        let _ = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCloseHandle(h);
+        if rc == 0 {
+            return None;
+        }
+        // ICMP_ECHO_REPLY: Address@0 Status@4 RoundTripTime@8
+        let status = u32::from_le_bytes(reply[4..8].try_into().unwrap());
+        if status == 0 {
+            let rtt = u32::from_le_bytes(reply[8..12].try_into().unwrap());
+            Some(rtt)
+        } else {
+            None
+        }
+    }
+}
+
+/// 单块网卡的一行摘要："192.168.1.5/24"
+pub fn nic_summary(n: &NicInfo) -> String {
+    if n.ips.is_empty() {
+        return "无 IP".into();
+    }
+    let mut s = n.ips[0].clone();
+    if let Some(m) = n.masks.first() {
+        let bits = crate::tools::mask_to_bits(m);
+        if bits > 0 {
+            s = format!("{}/{}", s, bits);
+        }
+    }
+    s
+}
+
+/// 托盘 tooltip 文本（与 C# TrayTip 相同规则：已连接网卡逐行列出，截到 63 字符）
+pub fn debug_list() -> String {
+    let ptab = prefix_table();
+    let mut sb = String::new();
+    sb.push_str(&format!("[prefix_table] {} 项\n", ptab.len()));
+    let mut ks: Vec<_> = ptab.iter().collect();
+    ks.sort();
+    for (k, v) in ks {
+        sb.push_str(&format!("  ifidx={} {} /{}\n", k.0, k.1, v));
+    }
+    for n in get_nics() {
+        let dev = adapter_pnp_id(&n.name)
+            .map(|id| {
+                let s = crate::devctl::dev_state(&id);
+                format!("present={} disabled={} id={}", s.present, s.disabled, id)
+            })
+            .unwrap_or_else(|| "无 PnP 实例（走 netsh 兜底）".to_string());
+        sb.push_str(&format!(
+            "  NIC {} up={} ips={:?} masks={:?} gw={} dns={}\n      dev: {}\n",
+            n.name, n.up, n.ips, n.masks, n.gateway, n.dns, dev
+        ));
+    }
+    sb
+}
+
+pub fn tray_tip() -> String {
+    let mut sb = String::new();
+    for n in get_nics() {
+        if !n.up {
+            continue;
+        }
+        let mut line = format!("{}: {}", n.name, nic_summary(&n));
+        if n.dhcp {
+            line.push_str(" (DHCP)");
+        }
+        if !sb.is_empty() {
+            sb.push('\n');
+        }
+        if sb.chars().count() + line.chars().count() > 59 {
+            sb.push('…');
+            break;
+        }
+        sb.push_str(&line);
+    }
+    if sb.is_empty() {
+        return "网络配置管理器\n（当前无已连接网络）".into();
+    }
+    sb.chars().take(63).collect()
+}
+
+/// 网卡详情文本（与 C# NetUtil.NicDetailText 同规则，\r\n 分行）
+pub fn nic_detail_text(cs: &crate::store::ContentCfg, hidden: &[String]) -> String {
+    let mut sb = String::new();
+    for n in get_nics() {
+        if hidden.iter().any(|h| h == &n.name) {
+            continue;
+        }
+        if !cs.show_down && !n.up {
+            continue;
+        }
+        if !sb.is_empty() {
+            sb.push_str("\r\n");
+        }
+        if !n.up {
+            sb.push_str(&format!("{}   【未连接】", n.name));
+            continue;
+        }
+        sb.push_str(&format!(
+            "{}   【已连接{}】",
+            n.name,
+            if n.dhcp { " · DHCP" } else { " · 静态" }
+        ));
+        for (i, ip) in n.ips.iter().enumerate() {
+            let m = n.masks.get(i).map(|s| s.as_str()).unwrap_or("");
+            if cs.show_ip {
+                sb.push_str(&format!("\r\n    IP:   {}", ip));
+                if cs.show_mask && !m.is_empty() {
+                    sb.push_str(&format!(" / {}", m));
+                }
+            } else if cs.show_mask && !m.is_empty() {
+                sb.push_str(&format!("\r\n    掩码: {}", m));
+            }
+        }
+        if cs.show_gw && !n.gateway.is_empty() {
+            sb.push_str(&format!("\r\n    网关: {}", n.gateway));
+        }
+        if cs.show_dns && !n.dns.is_empty() {
+            sb.push_str(&format!("\r\n    DNS:  {}", n.dns));
+        }
+        if cs.show_mac && !n.mac.is_empty() {
+            sb.push_str(&format!("\r\n    MAC:  {}", n.mac));
+        }
+    }
+    if sb.is_empty() {
+        sb.push_str("没有需要显示的网卡信息");
+    }
+    sb
+}
+
+/// 判定某条配置是否"当前激活"（已经应用到网卡上）。
+///
+/// 口径 = 实测比对：把 get_nics() 采到的在位网卡真实参数（IP / 掩码 / 网关）
+/// 与配置里存的值逐项比，全部命中才算激活。
+///
+/// 为什么不用"上次应用了哪条"的记录：用户随后在 ncpa.cpl / 系统设置里手改 IP、
+/// DHCP 续约换了地址、拔插网卡之后，记录下来的"激活项"会长期骗人；
+/// 实测比对永远反映网卡此刻的真实状态，也不需要往 profiles.json 里加新字段。
+pub fn is_profile_active(p: &crate::store::Profile, nics: &[NicInfo]) -> bool {
+    // 配置里记了网卡就优先只认这块：同一个 IP 出现在多块网卡上时（多网口设备很常见）
+    // 靠网卡名区分，避免两条配置同时亮"激活"
+    if !p.adapter.is_empty() && nics.iter().any(|n| n.name == p.adapter && nic_matches_profile(p, n)) {
+        return true;
+    }
+    // 网卡在系统里改了名 / 换了网口：参数全等仍然算激活。
+    // 否则刚应用完、只把网卡名改了一下标记就消失，比不标更误导。
+    // 这条兜底路径要求链路是通的：不然 DHCP 配置会同时命中蓝牙/APIPA 那些未连接的网卡
+    nics.iter().any(|n| n.up && nic_matches_profile(p, n))
+}
+
+/// 单块网卡与配置的参数比对。
+/// 注意这里不看链路状态（up）：网线拔掉时 IP 仍然配置在网卡上，
+/// "配置已应用"这件事没变（实测：以太网断线时静态 IP 与网关照样在，只是 OperStatus=down），
+/// 拿链路状态参与判断会让用户一拔网线标记就消失
+fn nic_matches_profile(p: &crate::store::Profile, n: &NicInfo) -> bool {
+    if p.dhcp {
+        // DHCP 配置：网卡确实是自动获取就算激活，静态参数不参与比对
+        return n.dhcp;
+    }
+    if p.ips.is_empty() {
+        return false;
+    }
+    // 多 IP 配置：每个 IP 都必须落在同一块网卡上。
+    // 掩码必须按"该 IP 对应的那一项"比：一块网卡常同时挂着静态 IP（/24）
+    // 和 APIPA 169.254.x.x（/16），而 GAA 枚举顺序不保证，拿 masks[0] 去比
+    // 会时对时错（实测：以太网 ips=[169.254.92.61, 192.168.1.13] 时激活标记丢失）
+    let want = normalize_mask(&p.mask);
+    for ip in &p.ips {
+        let Some(pos) = n.ips.iter().position(|x| x == ip) else {
+            return false;
+        };
+        // 归一化后再比；任一侧没取到就不比，免得前缀表读取失败把激活误判成没激活
+        let got = n.masks.get(pos).cloned().unwrap_or_default();
+        if !want.is_empty() && !got.is_empty() && want != got {
+            return false;
+        }
+    }
+    // 网关：配置没填网关就不参与比对（DHCP 网关、无网关网段都属正常）
+    if !p.gateway.is_empty() && n.gateway != p.gateway {
+        return false;
+    }
+    true
+}
+
+// ---------- 开机自启（计划任务） ----------
+
+pub const AUTOSTART_TASK: &str = "NetProfiles_AutoStart";
+
+fn run_exe(name: &str, args: &[&str]) -> (bool, String) {
+    match std::process::Command::new(sys_exe(name))
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(o) => {
+            let ok = o.status.success();
+            let mut text = crate::util::os_bytes_to_string(&o.stdout);
+            if text.trim().is_empty() {
+                text = crate::util::os_bytes_to_string(&o.stderr);
+            }
+            (ok, text)
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+/// schtasks /XML 的输出是 UTF-16LE（带 BOM），按 UTF-8/GBK 解码会得到乱码，
+/// 这里单独取原始字节并按 BOM 判断编码。
+fn run_exe_bytes(name: &str, args: &[&str]) -> (bool, Vec<u8>) {
+    match std::process::Command::new(sys_exe(name))
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(o) => (o.status.success(), if o.stdout.is_empty() { o.stderr } else { o.stdout }),
+        Err(_) => (false, Vec::new()),
+    }
+}
+
+fn decode_console(b: &[u8]) -> String {
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+        let mut w = Vec::with_capacity(b.len() / 2);
+        let mut i = 2;
+        while i + 1 < b.len() {
+            w.push(u16::from_le_bytes([b[i], b[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16_lossy(&w)
+    } else if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+        let mut w = Vec::with_capacity(b.len() / 2);
+        let mut i = 2;
+        while i + 1 < b.len() {
+            w.push(u16::from_be_bytes([b[i], b[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16_lossy(&w)
+    } else {
+        crate::util::os_bytes_to_string(b)
+    }
+}
+
+fn extract_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let s = xml.find(&open)? + open.len();
+    let e = xml[s..].find(&close)? + s;
+    Some(xml[s..e].trim().trim_matches('"').trim().to_string())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub struct AutoStartInfo {
+    /// 任务实际启动的 exe 路径
+    pub command: String,
+    /// 是否为新版任务定义（无电池限制、无 72 小时时限、带失败重启）
+    pub modern: bool,
+}
+
+/// 查询自启任务。返回 None = 未开启（或查询失败）。
+pub fn auto_start_info() -> Option<AutoStartInfo> {
+    let (ok, raw) = run_exe_bytes("schtasks.exe", &["/Query", "/TN", AUTOSTART_TASK, "/XML"]);
+    if !ok {
+        return None;
+    }
+    let xml = decode_console(&raw);
+    let command = extract_tag(&xml, "Command")?;
+    let modern = xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>")
+        && xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")
+        && xml.contains("<RestartOnFailure>");
+    Some(AutoStartInfo { command, modern })
+}
+
+pub fn is_auto_start() -> bool {
+    auto_start_info().is_some()
+}
+
+fn auto_start_xml(exe: &str) -> String {
+    let dir = std::path::Path::new(exe)
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let user = format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    );
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>网络配置管理器：登录时自动启动（最小化到托盘）</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+      <Delay>PT5S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user = xml_escape(&user),
+        exe = xml_escape(exe),
+        dir = xml_escape(&dir)
+    )
+}
+
+fn write_utf16(path: &std::path::Path, s: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(&[0xFF, 0xFE])?;
+    let mut buf = Vec::with_capacity(s.len() * 2);
+    for u in s.encode_utf16() {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    f.write_all(&buf)
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+pub fn set_auto_start(on: bool) -> String {
+    if on {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let xml = auto_start_xml(&exe);
+        let tmp = std::env::temp_dir().join("np_autostart_task.xml");
+        if write_utf16(&tmp, &xml).is_err() {
+            return "写入任务定义失败（临时目录不可写）".into();
+        }
+        let tmp_s = tmp.display().to_string();
+        let (ok, o) = run_exe(
+            "schtasks.exe",
+            &["/Create", "/F", "/TN", AUTOSTART_TASK, "/XML", &tmp_s],
+        );
+        let _ = std::fs::remove_file(&tmp);
+        if ok {
+            return "开机自启已开启".into();
+        }
+        // 回退：极少数环境（旧系统/组策略）拒绝 XML 定义时才走命令行创建。
+        // 代价是会出现默认的 72 小时执行时限与电池限制。
+        let tr = format!("\"{}\"", exe);
+        let (ok2, o2) = run_exe(
+            "schtasks.exe",
+            &["/Create", "/F", "/RL", "HIGHEST", "/SC", "ONLOGON", "/TN", AUTOSTART_TASK, "/TR", &tr],
+        );
+        if ok2 {
+            format!("开机自启已开启（兼容模式：{}）", first_line(&o))
+        } else {
+            format!("创建计划任务失败: {}", first_line(&o2))
+        }
+    } else {
+        let (ok, o) = run_exe("schtasks.exe", &["/Delete", "/F", "/TN", AUTOSTART_TASK]);
+        if ok || o.contains("不存在") || o.contains("does not exist") {
+            "开机自启已关闭".into()
+        } else {
+            format!("关闭失败: {}", first_line(&o))
+        }
+    }
+}
+
+/// 启动时自检：exe 被移动/改名，或任务还是旧版定义（有 72 小时时限、电池限制），
+/// 就按当前路径重建任务。绿色软件换目录后自启失效是最常见的"静默失败"。
+pub fn repair_auto_start_if_needed() {
+    if let Some(info) = auto_start_info() {
+        let cur = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if !cur.is_empty() && (!info.command.eq_ignore_ascii_case(&cur) || !info.modern) {
+            let _ = set_auto_start(true);
+        }
+    }
+}
