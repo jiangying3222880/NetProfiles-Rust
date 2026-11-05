@@ -498,6 +498,91 @@ fn exe_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+// ---------- 子进程树清理（Windows Job Object） ----------
+
+/// 子进程用的 Job Object 句柄。
+///
+/// 解决的问题（P0-7b）：用户 Ctrl+C 或用任务管理器强杀主进程时，
+/// 已经拉起来的 `netsh` 子进程**会活下来**，继续改网卡配置。
+/// 用户看到的现象是"我明明把程序关了，网卡却还在被改动"——
+/// 对一个改网络配置的工具来说这是很糟糕的。
+///
+/// 解法：把子进程放进一个 Job Object，并设 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。
+/// 主进程一旦死亡（无论正常退出还是被强杀），内核会关闭该 Job 的最后一个句柄，
+/// 于是**整棵子进程树被系统结束**。
+///
+/// 已知局限：`std::process::Command` 不是用 `CREATE_SUSPENDED` 起的，
+/// 子进程可能在 `AssignProcessToJobObject` 落地之前就已经派生了孙进程，
+/// 存在极小的竞态窗口（理论上是毫秒级）。
+/// 对 netsh 无实际影响 —— netsh 不派生孙进程。
+///
+/// 另一个已知限制：Job Object 是**进程级**的，一个 Job 只能关联一棵进程树，
+/// 所以每次 spawn 都新建一个 Job（netsh 调用频率低，成本可接受）。
+struct ChildJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ChildJob {
+    /// 新建一个"主进程一死就带走整棵树"的 Job。
+    /// 失败返回 None（调用方降级为"不用 Job 也能跑"，不能因此让 netsh 跑不起来）。
+    fn create() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                // 设不了 KILL_ON_JOB_CLOSE 的 Job 没有意义，直接扔掉
+                CloseHandle(h);
+                return None;
+            }
+            Some(ChildJob { handle: h })
+        }
+    }
+
+    /// 把一个已经跑起来的进程挂进这个 Job。
+    ///
+    /// 失败（例如本进程自己就在一个不允许嵌套的 Job 里）返回 false：
+    /// 这时只是失去"主进程死了自动收尸"的能力，**不影响 netsh 正常执行**。
+    fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe { AssignProcessToJobObject(self.handle, process) != 0 }
+    }
+
+    /// 结束 Job 里的整棵进程树（超时中止用）。
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        // 关句柄即触发 KILL_ON_JOB_CLOSE：
+        //   - 正常路径：子进程已退出，这里只是回收句柄
+        //   - 异常/超时路径：子进程还活着，关句柄顺手把它带走
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
 /// 启动子进程并带超时执行，返回 (退出码是否成功, 原始输出字节)。
 ///
 /// 超时后强制 kill 子进程并回收管道线程。
@@ -505,8 +590,11 @@ fn exe_name(path: &str) -> &str {
 /// 关键点：stdout / stderr 必须由两个独立线程读干净 —— 子进程输出超过管道缓冲
 /// （Windows 默认 4KB）后会阻塞在 write()，主线程此时再 `try_wait()` 永远等不到退出，
 /// 这是"加了超时反而更糟"的经典管道死锁。绝不能用 `wait_with_output()`（它同样没有超时）。
+///
+/// P0-7b：子进程会被挂进一个 Job Object，主进程被杀时整棵子进程树跟着结束。
 fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u8>), RunError> {
     use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -514,6 +602,19 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
     cmd.args(args).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| RunError::Failed(format!("启动 {} 失败: {}", exe_name(exe), e)))?;
     let pid = child.id();
+
+    // P0-7b：把子进程收进 Job Object，主进程一死整棵树跟着结束。
+    // Job 建不起来 / 挂不上去都只降级为"没有兜底"，不能因此让 netsh 跑不起来。
+    let job = ChildJob::create();
+    if let Some(j) = &job {
+        if !j.assign(child.as_raw_handle()) {
+            crate::util::log_line(&format!(
+                "[{}] 子进程未能挂入 Job Object（{} 将失去「主进程被杀时自动收尸」的兜底）",
+                crate::util::now_stamp(),
+                exe_name(exe)
+            ));
+        }
+    }
 
     // 两个管道各起一个读线程，避免写满管道后子进程阻塞在 write()
     let mut so = child.stdout.take();
@@ -540,7 +641,14 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
             Ok(None) => {
                 let elapsed = start.elapsed().as_millis() as u64;
                 if elapsed >= timeout_ms {
-                    let _ = child.kill();
+                    // 有 Job 时整棵树一起结束（子进程可能派生了孙进程）；
+                    // 没有 Job 才退回只杀直接子进程。
+                    match &job {
+                        Some(j) => j.terminate(),
+                        None => {
+                            let _ = child.kill();
+                        }
+                    }
                     let _ = child.wait();
                     // 管道线程最多再等 300ms 收尾；不无限等（孙进程持有管道时可能收不干净）
                     let deadline = Instant::now() + Duration::from_millis(300);
