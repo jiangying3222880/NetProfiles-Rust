@@ -26,6 +26,9 @@ const CH: i32 = 600;
 const IDC_AUTOSTART: i32 = 10;
 const IDC_IMPORT: i32 = 11;
 const IDC_EXPORT: i32 = 12;
+/// CSV 导入/导出（P1-13：CSV 功能此前是死代码，这里接到界面上）
+const IDC_IMPORT_CSV: i32 = 16;
+const IDC_EXPORT_CSV: i32 = 17;
 /// 快捷入口页的装饰控件（分隔线/组标题），随面板一起显隐
 const IDC_MENU_DECOR: i32 = 60;
 const IDC_PAGE: i32 = 13;
@@ -412,13 +415,29 @@ unsafe fn save() {
     let cur = netinfo::is_auto_start();
     if want != cur {
         let msg = netinfo::set_auto_start(want);
-        log_any(&msg);
+        // 结果必须让用户看见：原来 log_any 是空函数 → 提示被静默丢弃，
+        // 用户以为开成功了，下次开机发现没自启，只能理解为"这软件的开关坏了"。
+        // 尤其在有组策略/安全软件的环境里 schtasks /Create 被拦是常见情况，
+        // 那正是**最需要提示**的场景。
+        let ok = netinfo::is_auto_start() == want;
+        log_any(&msg, ok);
     }
     crate::ui_main::on_settings_saved();
     DestroyWindow(h());
 }
 
-unsafe fn log_any(_s: &str) {}
+/// 把一条结果提示弹给用户（成功也提示一句，失败必须把原因给用户）
+unsafe fn log_any(s: &str, ok: bool) {
+    if s.trim().is_empty() {
+        return;
+    }
+    MessageBoxW(
+        h(),
+        w(s).as_ptr(),
+        w("开机自启").as_ptr(),
+        if ok { MB_OK | MB_ICONINFORMATION } else { MB_OK | MB_ICONERROR },
+    );
+}
 
 unsafe fn do_import() {
     let path = match open_file_dialog(
@@ -487,13 +506,21 @@ unsafe fn do_import() {
             store.data.settings = map.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
         }
     }
+    // 分组显示顺序：备份里带着就得一起还原（否则"导出备份→导入备份"会丢分组顺序）
+    if let Some(go) = v.get("groupOrder") {
+        if let Some(arr) = go.as_array() {
+            store.data.groupOrder =
+                arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect();
+        }
+    }
     if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
-        // 导入校验：内容非法（IP/掩码/网关/DNS 不合法）的配置整条拒绝并汇总提示，
-        // 此前只做字段级过滤、零内容校验，恶意 .ini 可静默把 DNS 指向任意解析器
+        // 导入校验（P1-4）：内容非法（IP/掩码/网关/DNS 不合法）的配置整条拒绝并汇总提示，
+        // **不让一份坏文件导致整批导入失败**。
+        // 此前只做字段级过滤、零内容校验，恶意 .ini 可静默把 DNS 指向任意解析器。
         let mut bad = 0usize;
         let mut ps: Vec<crate::store::Profile> = Vec::new();
-        for p in arr.iter().filter_map(|x| serde_json::from_value::<crate::store::Profile>(x.clone()).ok()) {
-            if profile_content_valid(&p) {
+        for p in arr.iter().filter_map(crate::store::Profile::from_json_value) {
+            if crate::store::profile_content_valid(&p) {
                 ps.push(p);
             } else {
                 bad += 1;
@@ -503,7 +530,7 @@ unsafe fn do_import() {
         if bad > 0 {
             MessageBoxW(
                 h(),
-                w(&format!("有 {} 条配置内容非法（IP/掩码/网关/DNS 不合法），已拒绝导入。", bad)).as_ptr(),
+                w(&format!("有 {} 条配置内容非法（IP/掩码/网关/DNS 不合法），已跳过未导入。", bad)).as_ptr(),
                 w("导入配置").as_ptr(),
                 0x30,
             );
@@ -531,31 +558,6 @@ unsafe fn do_import() {
     DestroyWindow(h());
 }
 
-/// 导入校验：配置内容里出现的 IP/网关/DNS 必须是合法 IPv4，静态掩码必须是合法掩码
-fn profile_content_valid(p: &crate::store::Profile) -> bool {
-    for ip in &p.ips {
-        if crate::tools::parse_ipv4(ip).is_none() {
-            return false;
-        }
-    }
-    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
-        return false;
-    }
-    if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
-        return false;
-    }
-    for d in [&p.dns1, &p.dns2] {
-        for part in d.split([';', '；']) {
-            let part = part.trim();
-            if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[allow(dead_code)]
 /// 导入 CSV 配置（列格式与 C# 版 IP配置模板.csv 一致，追加导入，重名跳过）
 unsafe fn do_import_csv() {
     let path =
@@ -586,27 +588,8 @@ unsafe fn do_import_csv() {
         }
         match crate::csvio::row_to_profile(r) {
             Some(p) => {
-                let mut ok = true;
-                for ip in &p.ips {
-                    if crate::tools::parse_ipv4(ip).is_none() {
-                        ok = false;
-                    }
-                }
-                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
-                    ok = false;
-                }
-                if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
-                    ok = false;
-                }
-                for d in [&p.dns1, &p.dns2] {
-                    for part in d.split([';', '；']) {
-                        let part = part.trim();
-                        if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
-                            ok = false;
-                        }
-                    }
-                }
-                if ok {
+                // 校验复用数据层的公共函数（与 JSON 导入同一套规则，P1-4）
+                if crate::store::profile_content_valid(&p) {
                     ps.push(p);
                 } else {
                     bad += 1;
@@ -650,13 +633,26 @@ unsafe fn do_import_csv() {
     if bad > 0 {
         msg.push_str(&format!("\n内容非法跳过 {} 条。", bad));
     }
+    msg.push_str("\n\n说明：CSV 只承载配置条目本身，导入的配置是新记录（不含原 ID、分组顺序与托盘设置）。");
     MessageBoxW(h(), w(&msg).as_ptr(), w("导入 CSV").as_ptr(), 0x40);
 }
 
-#[allow(dead_code)]
 /// 导出 CSV 配置（Excel 可直接打开；列格式与 C# 版模板一致）
 unsafe fn do_export_csv() {
-    let path = match save_file_dialog(h(), "导出 CSV 配置", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "配置.csv")
+    // CSV 是**有损投影**：丢 ID / lastUsed / 分组顺序 / 托盘设置，
+    // 且 DHCP 配置的 IP 会被清空（IP 列留空 = 自动获取）。
+    // 必须提前说清楚，否则用户会拿它当"完整备份"用。
+    let r = MessageBoxW(
+        h(),
+        w("CSV 仅包含配置条目，不含 ID、分组顺序与托盘设置；DHCP 配置的 IP 会留空。\r\n\r\n完整迁移请用「导出备份…」。\r\n\r\n继续导出 CSV？")
+            .as_ptr(),
+        w("导出 CSV 配置").as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if r != IDOK {
+        return;
+    }
+    let path = match save_file_dialog(h(), "导出 CSV 配置（仅配置条目）", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "配置.csv")
     {
         Some(p) => p,
         None => return,
@@ -669,7 +665,11 @@ unsafe fn do_export_csv() {
     match std::fs::write(&path, bytes) {
         Ok(_) => MessageBoxW(
             h(),
-            w(&format!("已导出 {} 条配置到\r\n{}", count, path)).as_ptr(),
+            w(&format!(
+                "已导出 {} 条配置到\r\n{}\r\n\r\nCSV 仅包含配置条目，不含 ID、分组顺序与托盘设置；完整迁移请用「导出备份…」。",
+                count, path
+            ))
+            .as_ptr(),
             w("导出 CSV").as_ptr(),
             0x40,
         ),
@@ -688,7 +688,9 @@ unsafe fn do_export() {
         None => return,
     };
     let store = crate::ui_main::store();
-    let json = serde_json::to_string(&store.data).unwrap_or_default();
+    // 用数据层的规范化导出（version=1、schema_version=当前、groupOrder 双写），
+    // 备份文件与磁盘上的 profiles.json 保持同一套格式
+    let json = crate::store::store_data_json(&store.data).unwrap_or_default();
     let count = store.data.profiles.len();
     let content = format!(
         "[NetProfiles Backup]\r\nformat=1\r\nexported={}\r\ncount={}\r\n\r\n[Data]\r\njson={}\r\n",
@@ -727,6 +729,22 @@ unsafe fn build() {
     set_check(IDC_AUTOSTART, netinfo::is_auto_start());
     ctl("BUTTON", "导入备份…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 258, 34, 96, 28, IDC_IMPORT);
     ctl("BUTTON", "导出备份…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 358, 34, 96, 28, IDC_EXPORT);
+    // CSV 导入导出（P1-13）：此前 do_import_csv / do_export_csv 是死代码，这里接到界面上。
+    // CSV 是**有损投影**（丢 ID / lastUsed / 分组顺序 / 托盘设置，DHCP 的 IP 留空），
+    // 完整迁移请用上面的「导入备份…/导出备份…」。
+    ctl("BUTTON", "导入 CSV 配置…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 14, 68, 130, 26, IDC_IMPORT_CSV);
+    ctl("BUTTON", "导出 CSV 配置…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 154, 68, 130, 26, IDC_EXPORT_CSV);
+    let csv_tip = ctl(
+        "STATIC",
+        "CSV 只含配置条目，\r\n不含 ID / 分组顺序 / 托盘设置",
+        0,
+        292,
+        68,
+        170,
+        32,
+        -1,
+    );
+    let _ = csv_tip;
 
     // ===== 设置对象 =====
     let l = ctl("STATIC", "设置对象:", 0, 14, 120, 64, 18, -1);
@@ -876,6 +894,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 IDC_IMPORT => do_import(),
                 IDC_EXPORT => do_export(),
+                IDC_IMPORT_CSV => do_import_csv(),
+                IDC_EXPORT_CSV => do_export_csv(),
                 _ => {}
             }
             0
