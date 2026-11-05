@@ -10,16 +10,13 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    InvalidateRect, SetBkMode, SetTextColor, HDC, TRANSPARENT,
-};
+use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, SetBkMode, SetTextColor, HDC, TRANSPARENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVM_SETITEMCOUNT,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK, NMHDR,
-    PBM_SETRANGE32, PBM_SETPOS,
+    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEM, LVM_SETITEMCOUNT, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK,
+    NMHDR, PBM_SETRANGE32, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::Controls::{LVS_SHOWSELALWAYS, LVS_SINGLESEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -140,8 +137,14 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x, y, wd, ht,
-        h(), id as *mut c_void, hinst, null() as *const c_void,
+        x,
+        y,
+        wd,
+        ht,
+        h(),
+        id as *mut c_void,
+        hinst,
+        null() as *const c_void,
     );
     apply_font(c, crate::ui_main::ui_font());
     c
@@ -159,17 +162,18 @@ unsafe fn build() {
     ctl(
         "STATIC",
         "支持：192.168.1.0/24　|　192.168.1.1-254　|　192.168.1.*　|　单个 IP；多个用逗号分隔（最多 4096 个）",
-        0, 16, 46, 728, 20, IDC_HINT,
+        0,
+        16,
+        46,
+        728,
+        20,
+        IDC_HINT,
     );
 
     ctl("BUTTON", "开始扫描", BS_PUSHBUTTON as u32 | WS_TABSTOP, 16, 72, 96, 30, IDC_START);
     ctl("BUTTON", "停止", BS_PUSHBUTTON as u32 | WS_TABSTOP, 120, 72, 84, 30, IDC_STOP);
     ctl("BUTTON", "导出结果", BS_PUSHBUTTON as u32 | WS_TABSTOP, 212, 72, 96, 30, IDC_CSV);
-    ctl(
-        "BUTTON", "只显示在线",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        320, 76, 110, 24, IDC_ONLYALIVE,
-    );
+    ctl("BUTTON", "只显示在线", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 320, 76, 110, 24, IDC_ONLYALIVE);
 
     let bar = ctl("msctls_progress32", "", 0, 16, 112, 728, 16, IDC_PROG);
     SendMessageW(bar, PBM_SETRANGE32, 0, 100);
@@ -181,8 +185,14 @@ unsafe fn build() {
         w("SysListView32").as_ptr(),
         w("").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
-        16, 160, 728, 420,
-        h(), IDC_LIST as *mut c_void, GetModuleHandleW(null()), null() as *const c_void,
+        16,
+        160,
+        728,
+        420,
+        h(),
+        IDC_LIST as *mut c_void,
+        GetModuleHandleW(null()),
+        null() as *const c_void,
     );
     apply_font(lv, crate::ui_main::ui_font());
     let cols = [("IP 地址", 300), ("状态", 260), ("延迟 (ms)", 160)];
@@ -212,7 +222,9 @@ unsafe fn subclass_enter(edit: HWND) {
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_KEYDOWN && wp as i32 == 0x0D /* VK_RETURN */ {
+    if msg == WM_KEYDOWN && wp as i32 == 0x0D
+    /* VK_RETURN */
+    {
         start();
         return 0;
     }
@@ -371,11 +383,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DONE += 1;
             SendMessageW(GetDlgItem(hwnd, IDC_PROG), PBM_SETPOS, DONE as usize, 0);
-            let (d, t, on) = (
-                *std::ptr::addr_of!(DONE),
-                *std::ptr::addr_of!(TOTAL),
-                *std::ptr::addr_of!(ONLINE),
-            );
+            let (d, t, on) = (*std::ptr::addr_of!(DONE), *std::ptr::addr_of!(TOTAL), *std::ptr::addr_of!(ONLINE));
             if d % 20 == 0 || d == t {
                 set_stat(&format!("正在扫描… 已完成 {}/{}，在线 {}", d, t, on));
             }
@@ -383,11 +391,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         m if m == WM_PING_DONE => {
             set_busy(false);
-            let (d, t, on) = (
-                *std::ptr::addr_of!(DONE),
-                *std::ptr::addr_of!(TOTAL),
-                *std::ptr::addr_of!(ONLINE),
-            );
+            let (d, t, on) = (*std::ptr::addr_of!(DONE), *std::ptr::addr_of!(TOTAL), *std::ptr::addr_of!(ONLINE));
             if CANCEL.load(Ordering::SeqCst) {
                 set_stat(&format!("已停止。完成 {}/{}，在线 {}", d, t, on));
             } else {
@@ -443,15 +447,12 @@ unsafe fn export_csv() {
     if rows().is_empty() {
         return;
     }
-    let path = match save_file_dialog(
-        h(),
-        "导出扫描结果",
-        "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*",
-        "multiping.csv",
-    ) {
-        Some(p) => p,
-        None => return,
-    };
+    let path =
+        match save_file_dialog(h(), "导出扫描结果", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "multiping.csv")
+        {
+            Some(p) => p,
+            None => return,
+        };
     let mut out = String::from("地址,状态,耗时ms\r\n");
     for r in rows().iter() {
         if r.alive {
@@ -465,4 +466,3 @@ unsafe fn export_csv() {
         Err(e) => MessageBoxW(h(), w(&format!("导出失败: {}", e)).as_ptr(), w("导出结果").as_ptr(), 0x10),
     };
 }
-

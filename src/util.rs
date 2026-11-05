@@ -41,11 +41,18 @@ pub fn make_font() -> HFONT {
     unsafe {
         CreateFontW(
             -12,
-            0, 0, 0,
+            0,
+            0,
+            0,
             FW_NORMAL as i32,
-            0, 0, 0,
-            1 /* DEFAULT_CHARSET */,
-            0, 0, 5 /* CLEARTYPE_QUALITY */, 0,
+            0,
+            0,
+            0,
+            1, /* DEFAULT_CHARSET */
+            0,
+            0,
+            5, /* CLEARTYPE_QUALITY */
+            0,
             w("Microsoft YaHei UI").as_ptr(),
         )
     }
@@ -54,15 +61,7 @@ pub fn make_font() -> HFONT {
 /// 微软雅黑 UI 9pt 粗体
 pub fn make_bold_font() -> HFONT {
     unsafe {
-        CreateFontW(
-            -12,
-            0, 0, 0,
-            700 /* FW_BOLD */,
-            0, 0, 0,
-            1,
-            0, 0, 5, 0,
-            w("Microsoft YaHei UI").as_ptr(),
-        )
+        CreateFontW(-12, 0, 0, 0, 700 /* FW_BOLD */, 0, 0, 0, 1, 0, 0, 5, 0, w("Microsoft YaHei UI").as_ptr())
     }
 }
 
@@ -71,11 +70,18 @@ pub fn make_font_px(px: i32, bold: bool) -> HFONT {
     unsafe {
         CreateFontW(
             -px,
-            0, 0, 0,
+            0,
+            0,
+            0,
             if bold { 700 } else { FW_NORMAL as i32 },
-            0, 0, 0,
-            1 /* DEFAULT_CHARSET */,
-            0, 0, 5 /* CLEARTYPE_QUALITY */, 0,
+            0,
+            0,
+            0,
+            1, /* DEFAULT_CHARSET */
+            0,
+            0,
+            5, /* CLEARTYPE_QUALITY */
+            0,
             w("Microsoft YaHei UI").as_ptr(),
         )
     }
@@ -87,9 +93,7 @@ pub unsafe fn apply_font(hwnd: windows_sys::Win32::Foundation::HWND, f: HFONT) {
 
 /// 复制文本到剪贴板（失败静默：复制是辅助动作，不该打断用户）
 pub unsafe fn set_clipboard(owner: windows_sys::Win32::Foundation::HWND, s: &str) {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
     if OpenClipboard(owner) == 0 {
@@ -120,9 +124,7 @@ pub unsafe fn set_cue(hwnd: windows_sys::Win32::Foundation::HWND, s: &str) {
 // ---------- 文件对话框 ----------
 
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_OVERWRITEPROMPT,
-};
+use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_OVERWRITEPROMPT};
 
 /// 双 NUL 结尾的过滤器转换
 fn filter_u16(filter: &str) -> Vec<u16> {
@@ -355,13 +357,7 @@ fn decode_utf16_plausible(b: &[u8]) -> Option<String> {
     let le = odd_cjk > even_cjk;
     let units: Vec<u16> = b
         .chunks_exact(2)
-        .map(|c| {
-            if le {
-                u16::from_le_bytes([c[0], c[1]])
-            } else {
-                u16::from_be_bytes([c[0], c[1]])
-            }
-        })
+        .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
         .collect();
     // ②③ 合理性检查
     let mut has_cjk = false;
@@ -423,11 +419,7 @@ fn decode_utf16(b: &[u8], skip: usize, le: bool) -> String {
     let mut w = Vec::with_capacity(b.len() / 2);
     let mut i = skip;
     while i + 1 < b.len() {
-        w.push(if le {
-            u16::from_le_bytes([b[i], b[i + 1]])
-        } else {
-            u16::from_be_bytes([b[i], b[i + 1]])
-        });
+        w.push(if le { u16::from_le_bytes([b[i], b[i + 1]]) } else { u16::from_be_bytes([b[i], b[i + 1]]) });
         i += 2;
     }
     String::from_utf16_lossy(&w)
@@ -460,10 +452,7 @@ pub fn decode_console_bytes(b: &[u8]) -> String {
 
 /// 当前时间分解：(年, 月, 日, 时, 分, 秒)，东八区
 fn now_parts() -> (i64, i64, i64, i64, i64, i64) {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
         + 8 * 3600;
     let days = t.div_euclid(86400);
     let day = t.rem_euclid(86400);
@@ -683,10 +672,7 @@ mod tests {
         // 回归护栏：合法 GBK 文本即便"看起来也像 UTF-16"，
         // 也必须走 ANSI 路径（判据：符合 DBCS 结构）。
         let b = [0xD6u8, 0xB8, 0xD5, 0xE2];
-        assert!(
-            looks_like_dbcs_ansi(&b),
-            "合法 GBK 必须符合 DBCS 结构，否则会被误判成 UTF-16"
-        );
+        assert!(looks_like_dbcs_ansi(&b), "合法 GBK 必须符合 DBCS 结构，否则会被误判成 UTF-16");
         if system_acp() == 936 {
             assert_eq!(os_bytes_to_string(&b), "指这");
         }
@@ -741,10 +727,7 @@ mod tests {
     fn dbcs_structure_check_rejects_utf16_chinese() {
         // UTF-16LE 的汉字序列不符合 DBCS 结构（ASCII 后紧跟高位 lead byte）
         let b = utf16le("指定端口", false);
-        assert!(
-            !looks_like_dbcs_ansi(&b),
-            "UTF-16LE 中文不符合 DBCS 结构，必须被判为非 ANSI 文本"
-        );
+        assert!(!looks_like_dbcs_ansi(&b), "UTF-16LE 中文不符合 DBCS 结构，必须被判为非 ANSI 文本");
         // 纯 ASCII 符合 DBCS 结构（单字节）
         assert!(looks_like_dbcs_ansi(b"Error"));
     }

@@ -2,7 +2,6 @@
 //! 单 exe 零依赖、低内存、常驻托盘
 
 #![windows_subsystem = "windows"]
-
 // ---------- clippy 存量告警基线 ----------
 //
 // 背景：CI 的门禁是 `cargo clippy --all-targets -- -D warnings`，
@@ -120,8 +119,7 @@ use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE}
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, IsDialogMessageW, MessageBoxW, TranslateMessage,
-    MB_ICONINFORMATION, MSG,
+    DispatchMessageW, GetMessageW, IsDialogMessageW, MessageBoxW, TranslateMessage, MB_ICONINFORMATION, MSG,
 };
 
 /// 粗略把 unix 秒转 (h, m, s)（不处理闰秒，够日志用）
@@ -219,8 +217,7 @@ fn main() {
                 || a.starts_with("/iptarget")
         });
         if !dev_shot {
-            let mutex_name = std::env::var("NP_MUTEX")
-                .unwrap_or_else(|_| "NetProfiles_Rust_DevMutex".to_string());
+            let mutex_name = std::env::var("NP_MUTEX").unwrap_or_else(|_| "NetProfiles_Rust_DevMutex".to_string());
             let name = w(&mutex_name);
             let mutex: HANDLE = CreateMutexW(std::ptr::null(), 0i32, name.as_ptr());
             if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -300,7 +297,11 @@ fn main() {
                     .enumerate()
                     .map(|(i, ip)| {
                         let m = n.masks.get(i).cloned().unwrap_or_default();
-                        if m.is_empty() { ip.clone() } else { format!("{}/{}", ip, m) }
+                        if m.is_empty() {
+                            ip.clone()
+                        } else {
+                            format!("{}/{}", ip, m)
+                        }
                     })
                     .collect();
                 s.push_str(&format!(

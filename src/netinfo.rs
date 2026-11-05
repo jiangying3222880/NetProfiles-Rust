@@ -3,8 +3,7 @@
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_INCLUDE_GATEWAYS,
-    IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use std::os::windows::process::CommandExt;
@@ -57,10 +56,7 @@ unsafe fn reg_get_string(h: windows_sys::Win32::System::Registry::HKEY, value: &
     if rc != 0 {
         return None;
     }
-    let u16s: Vec<u16> = buf[..sz as usize]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let u16s: Vec<u16> = buf[..sz as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let mut s = String::from_utf16_lossy(&u16s);
     while s.ends_with('\0') {
         s.pop();
@@ -90,10 +86,7 @@ pub fn registry_adapter_names() -> Vec<String> {
 /// 连接名 → PnP 设备实例 ID（例：`USB\VID_2717&PID_FF80&MI_00\6&10a8e15f&0&0000`）。
 /// 启用/禁用网卡走设备实例，必须靠这张表把界面上的名字翻译成设备。
 pub fn adapter_pnp_id(name: &str) -> Option<String> {
-    registry_adapters()
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, id)| id)
+    registry_adapters().into_iter().find(|(n, _)| n == name).map(|(_, id)| id)
 }
 
 /// ncpa.cpl 口径的 (连接名, PnP 实例 ID) 列表
@@ -114,13 +107,30 @@ pub fn registry_adapters() -> Vec<(String, String)> {
             loop {
                 let mut kb = [0u16; 64];
                 let mut kl = 64u32;
-                if RegEnumKeyExW(hcls, idx, kb.as_mut_ptr(), &mut kl, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                if RegEnumKeyExW(
+                    hcls,
+                    idx,
+                    kb.as_mut_ptr(),
+                    &mut kl,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
                     break;
                 }
                 idx += 1;
                 let sub = String::from_utf16_lossy(&kb[..kl as usize]);
                 let mut hk: HKEY = std::mem::zeroed();
-                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(&format!("{}\\{}", cls_base, sub)).as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+                if RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    u16z(&format!("{}\\{}", cls_base, sub)).as_ptr(),
+                    0,
+                    KEY_READ,
+                    &mut hk,
+                ) != 0
+                {
                     continue;
                 }
                 let guid = reg_get_string(hk, "NetCfgInstanceId");
@@ -142,7 +152,17 @@ pub fn registry_adapters() -> Vec<(String, String)> {
         loop {
             let mut kb = [0u16; 64];
             let mut kl = 64u32;
-            if RegEnumKeyExW(hroot, idx, kb.as_mut_ptr(), &mut kl, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+            if RegEnumKeyExW(
+                hroot,
+                idx,
+                kb.as_mut_ptr(),
+                &mut kl,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
                 break;
             }
             idx += 1;
@@ -151,7 +171,14 @@ pub fn registry_adapters() -> Vec<(String, String)> {
                 continue;
             }
             let mut hc: HKEY = std::mem::zeroed();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, u16z(&format!("{}\\{}\\Connection", net_base, guid)).as_ptr(), 0, KEY_READ, &mut hc) != 0 {
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                u16z(&format!("{}\\{}\\Connection", net_base, guid)).as_ptr(),
+                0,
+                KEY_READ,
+                &mut hc,
+            ) != 0
+            {
                 continue;
             }
             let name = reg_get_string(hc, "Name");
@@ -291,7 +318,7 @@ pub fn get_nics() -> Vec<NicInfo> {
                     up: a.OperStatus == 1,
                     // Dhcpv4Server 在静态网卡上指针也常非空（填 0.0.0.0），不能用指针判；
                     // 正确口径是 Flags 的 DHCP 位（windows-sys 0.59 里 Flags 在 Anonymous2 联合体）
-                    dhcp: (a.Anonymous2.Flags & 0x4 /* IP_ADAPTER_DHCP_ENABLED */) != 0,
+                    dhcp: (a.Anonymous2.Flags & 0x4/* IP_ADAPTER_DHCP_ENABLED */) != 0,
                     disabled: reg
                         .iter()
                         .find(|(x, _)| x == &name)
@@ -316,7 +343,11 @@ pub fn get_nics() -> Vec<NicInfo> {
                             // 前缀走 GetUnicastIpAddressTable（windows-sys 的
                             // OnLinkPrefixLength 字段偏移与真实布局不符，不可信）
                             let pfx = ptab.get(&(a.Anonymous1.Anonymous.IfIndex, ip.clone())).copied().unwrap_or(0);
-                            let mask = if pfx > 0 && pfx <= 32 { crate::tools::bits_to_mask(pfx as u32) } else { String::new() };
+                            let mask = if pfx > 0 && pfx <= 32 {
+                                crate::tools::bits_to_mask(pfx as u32)
+                            } else {
+                                String::new()
+                            };
                             n.ips.push(ip);
                             n.masks.push(mask);
                         }
@@ -461,14 +492,8 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
     use std::time::{Duration, Instant};
 
     let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .creation_flags(0x0800_0000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RunError::Failed(format!("启动 {} 失败: {}", exe_name(exe), e)))?;
+    cmd.args(args).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| RunError::Failed(format!("启动 {} 失败: {}", exe_name(exe), e)))?;
     let pid = child.id();
 
     // 两个管道各起一个读线程，避免写满管道后子进程阻塞在 write()
@@ -518,11 +543,7 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
                 std::thread::sleep(Duration::from_millis(40));
             }
             Err(e) => {
-                return Err(RunError::Failed(format!(
-                    "等待 {} 退出失败: {}",
-                    exe_name(exe),
-                    e
-                )));
+                return Err(RunError::Failed(format!("等待 {} 退出失败: {}", exe_name(exe), e)));
             }
         }
     };
@@ -620,35 +641,18 @@ impl ApplyOutcome {
             let mut s = String::from("部分成功 —— 网络配置只生效了一部分。\n\n已生效：\n");
             s.push_str(&self.applied.join("\n"));
             s.push_str("\n\n未生效：\n");
-            s.push_str(
-                &self
-                    .failed
-                    .iter()
-                    .map(|(k, v)| format!("{}：{}", k, v))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            s.push_str(&self.failed.iter().map(|(k, v)| format!("{}：{}", k, v)).collect::<Vec<_>>().join("\n"));
             s.push_str("\n\n（未生效项可稍后单独重试；当前网卡状态以上述已生效项为准）");
             return s;
         }
         // 完全失败
         let mut s = String::from("应用失败，未生效：\n");
-        s.push_str(
-            &self
-                .failed
-                .iter()
-                .map(|(k, v)| format!("{}：{}", k, v))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        s.push_str(&self.failed.iter().map(|(k, v)| format!("{}：{}", k, v)).collect::<Vec<_>>().join("\n"));
         s.push('\n');
         if self.rolled_back {
             s.push_str("\n已回滚到应用前的配置。");
         } else if let Some(e) = &self.rollback_error {
-            s.push_str(&format!(
-                "\n⚠ 回滚未完全成功：{}\n网卡可能处于中间状态，请手动核对 IP / 网关 / DNS。",
-                e
-            ));
+            s.push_str(&format!("\n⚠ 回滚未完全成功：{}\n网卡可能处于中间状态，请手动核对 IP / 网关 / DNS。", e));
         } else {
             s.push_str("\n未执行回滚（应用前状态无需还原）。");
         }
@@ -662,10 +666,7 @@ impl ApplyOutcome {
 /// 旧实现校验层按 `;` 逐段验、执行层却把整串原样传给 netsh（dns2 还只取第一段），
 /// 结果"8.8.8.8;8.8.4.4"校验通过但 netsh 收到带分号的非法参数 —— 校验形同虚设。
 pub fn split_dns_list(s: &str) -> Vec<String> {
-    s.split([';', '；'])
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty())
-        .collect()
+    s.split([';', '；']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
 /// 抓取网卡的当前状态（应用前快照 / 回滚目标）
@@ -689,10 +690,7 @@ pub fn capture_state(adapter: &str) -> NicState {
                 n.dns_all.clone()
             },
         },
-        None => NicState {
-            adapter: adapter.to_string(),
-            ..Default::default()
-        },
+        None => NicState { adapter: adapter.to_string(), ..Default::default() },
     }
 }
 
@@ -839,10 +837,7 @@ fn run_steps(
     // 第 3 步：DNS
     // dns1 + dns2 合并成一个有序列表：第一个用 set dns（整表替换），
     // 其余用 add dns 且 index 从 2 开始**递增**（旧实现固定 index=2，多值会撞号）
-    let dns_list: Vec<String> = split_dns_list(&p.dns1)
-        .into_iter()
-        .chain(split_dns_list(&p.dns2))
-        .collect();
+    let dns_list: Vec<String> = split_dns_list(&p.dns1).into_iter().chain(split_dns_list(&p.dns2)).collect();
     if dns_list.is_empty() {
         // C# NetUtil.cs:448-452 的 else 分支：DNS 为空 → 还原为 DHCP
         match runner.run(&["interface", "ip", "set", "dns", &a, "dhcp"]) {
@@ -883,25 +878,13 @@ fn run_steps(
                     break;
                 }
                 let idx = (i + 2).to_string();
-                match runner.run(&[
-                    "interface",
-                    "ip",
-                    "add",
-                    "dns",
-                    &a,
-                    d,
-                    &format!("index={}", idx),
-                    "validate=no",
-                ]) {
+                match runner.run(&["interface", "ip", "add", "dns", &a, d, &format!("index={}", idx), "validate=no"]) {
                     Ok(_) => applied.push(format!("DNS {}（第 {} 个）", d, i + 2)),
                     Err(e) => failed.push((format!("DNS{} {}", i + 2, d), e.to_string())),
                 }
             }
         } else {
-            failed.push((
-                "DNS2 及后续".into(),
-                "DNS1 未生效，已跳过（否则会写到一张空的 DNS 表上）".into(),
-            ));
+            failed.push(("DNS2 及后续".into(), "DNS1 未生效，已跳过（否则会写到一张空的 DNS 表上）".into()));
         }
     }
 
@@ -917,11 +900,7 @@ pub fn apply_profile(adapter: &str, p: &crate::store::Profile) -> ApplyOutcome {
 }
 
 /// 同 `apply_profile`，但可注入执行器（测试用）
-pub fn apply_profile_with(
-    adapter: &str,
-    p: &crate::store::Profile,
-    runner: &dyn NetshRunner,
-) -> ApplyOutcome {
+pub fn apply_profile_with(adapter: &str, p: &crate::store::Profile, runner: &dyn NetshRunner) -> ApplyOutcome {
     // 应用前先抓状态：既是回滚目标，也是"撤销上次"要落的快照
     let pre = capture_state(adapter);
     apply_profile_from(adapter, p, runner, &pre)
@@ -935,13 +914,7 @@ pub fn apply_profile_from(
     pre: &NicState,
 ) -> ApplyOutcome {
     let (applied, failed, ran_any) = run_steps(adapter, p, runner);
-    let mut out = ApplyOutcome {
-        applied,
-        failed,
-        rolled_back: false,
-        rollback_error: None,
-        pre_state: pre.clone(),
-    };
+    let mut out = ApplyOutcome { applied, failed, rolled_back: false, rollback_error: None, pre_state: pre.clone() };
     // 只有"一条都没生效"且"确实动过网卡"才回滚：
     // 部分成功时回滚会把用户已经要到的 IP 也撤掉，是倒退而不是保护。
     if out.applied.is_empty() && !out.failed.is_empty() && ran_any {
@@ -954,11 +927,7 @@ pub fn apply_profile_from(
             let detail = if r_failed.is_empty() {
                 "回滚命令全部成功，但没有可恢复的内容".to_string()
             } else {
-                r_failed
-                    .iter()
-                    .map(|(k, v)| format!("{}：{}", k, v))
-                    .collect::<Vec<_>>()
-                    .join("；")
+                r_failed.iter().map(|(k, v)| format!("{}：{}", k, v)).collect::<Vec<_>>().join("；")
             };
             out.rollback_error = Some(detail);
         }
@@ -972,13 +941,7 @@ pub fn normalize_mask(m: &str) -> String {
     if let Ok(bits) = m.parse::<u32>() {
         if bits <= 32 {
             let v = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
-            return format!(
-                "{}.{}.{}.{}",
-                (v >> 24) & 0xFF,
-                (v >> 16) & 0xFF,
-                (v >> 8) & 0xFF,
-                v & 0xFF
-            );
+            return format!("{}.{}.{}.{}", (v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
         }
     }
     m.to_string()
@@ -1171,11 +1134,7 @@ pub fn nic_detail_text(cs: &crate::store::ContentCfg, hidden: &[String]) -> Stri
             sb.push_str(&format!("{}   【未连接】", n.name));
             continue;
         }
-        sb.push_str(&format!(
-            "{}   【已连接{}】",
-            n.name,
-            if n.dhcp { " · DHCP" } else { " · 静态" }
-        ));
+        sb.push_str(&format!("{}   【已连接{}】", n.name, if n.dhcp { " · DHCP" } else { " · 静态" }));
         for (i, ip) in n.ips.iter().enumerate() {
             let m = n.masks.get(i).map(|s| s.as_str()).unwrap_or("");
             if cs.show_ip {
@@ -1316,10 +1275,7 @@ pub fn is_auto_start() -> bool {
 }
 
 fn auto_start_xml(exe: &str) -> String {
-    let dir = std::path::Path::new(exe)
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let dir = std::path::Path::new(exe).parent().map(|p| p.display().to_string()).unwrap_or_default();
     let user = format!(
         "{}\\{}",
         std::env::var("USERDOMAIN").unwrap_or_default(),
@@ -1394,19 +1350,14 @@ fn first_line(s: &str) -> String {
 
 pub fn set_auto_start(on: bool) -> String {
     if on {
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         let xml = auto_start_xml(&exe);
         let tmp = std::env::temp_dir().join("np_autostart_task.xml");
         if write_utf16(&tmp, &xml).is_err() {
             return "写入任务定义失败（临时目录不可写）".into();
         }
         let tmp_s = tmp.display().to_string();
-        let first = run_exe(
-            "schtasks.exe",
-            &["/Create", "/F", "/TN", AUTOSTART_TASK, "/XML", &tmp_s],
-        );
+        let first = run_exe("schtasks.exe", &["/Create", "/F", "/TN", AUTOSTART_TASK, "/XML", &tmp_s]);
         let _ = std::fs::remove_file(&tmp);
         let o = match first {
             Ok(_) => return "开机自启已开启".into(),
@@ -1420,11 +1371,9 @@ pub fn set_auto_start(on: bool) -> String {
             &["/Create", "/F", "/RL", "HIGHEST", "/SC", "ONLOGON", "/TN", AUTOSTART_TASK, "/TR", &tr],
         ) {
             Ok(o2) => format!("开机自启已开启（兼容模式：{}）", first_line(&o2)),
-            Err(e2) => format!(
-                "创建计划任务失败: {}（XML 方式失败原因：{}）",
-                first_line(&e2.to_string()),
-                first_line(&o)
-            ),
+            Err(e2) => {
+                format!("创建计划任务失败: {}（XML 方式失败原因：{}）", first_line(&e2.to_string()), first_line(&o))
+            }
         }
     } else {
         match run_exe("schtasks.exe", &["/Delete", "/F", "/TN", AUTOSTART_TASK]) {
@@ -1445,9 +1394,7 @@ pub fn set_auto_start(on: bool) -> String {
 /// 就按当前路径重建任务。绿色软件换目录后自启失效是最常见的"静默失败"。
 pub fn repair_auto_start_if_needed() {
     if let Some(info) = auto_start_info() {
-        let cur = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let cur = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         if !cur.is_empty() && (!info.command.eq_ignore_ascii_case(&cur) || !info.modern) {
             let _ = set_auto_start(true);
         }
@@ -1524,9 +1471,7 @@ mod tests {
 
     impl NetshRunner for FakeNetsh {
         fn run(&self, args: &[&str]) -> Result<String, RunError> {
-            self.calls
-                .borrow_mut()
-                .push(args.iter().map(|s| s.to_string()).collect());
+            self.calls.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
             let mut script = self.script.borrow_mut();
             if script.is_empty() {
                 return self.default_reply.clone();
@@ -1588,10 +1533,7 @@ mod tests {
 
     /// 找到 failed 里原因匹配的那一条
     fn failed_reason(out: &ApplyOutcome, key: &str) -> Option<String> {
-        out.failed
-            .iter()
-            .find(|(k, _)| k.contains(key))
-            .map(|(_, v)| v.clone())
+        out.failed.iter().find(|(k, _)| k.contains(key)).map(|(_, v)| v.clone())
     }
 
     fn applied_contains(out: &ApplyOutcome, needle: &str) -> bool {
@@ -1622,10 +1564,7 @@ mod tests {
         // 命令序列：先清残留 → 设静态 IP+网关 → 设 DNS
         let calls = fake.calls();
         assert_eq!(calls.len(), 3, "命令序列：{:?}", calls);
-        assert_eq!(
-            calls[0],
-            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
-        );
+        assert_eq!(calls[0], vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]);
         assert_eq!(
             calls[1],
             vec![
@@ -1671,11 +1610,7 @@ mod tests {
         // 主 IP 与 DNS1 生效，DNS2 没生效
         assert!(applied_contains(&out, "IP 192.168.1.10/24"), "生效项：{:?}", out.applied);
         assert!(applied_contains(&out, "DNS 8.8.8.8"), "生效项：{:?}", out.applied);
-        assert!(
-            !applied_contains(&out, "8.8.4.4"),
-            "DNS2 不该出现在生效项里：{:?}",
-            out.applied
-        );
+        assert!(!applied_contains(&out, "8.8.4.4"), "DNS2 不该出现在生效项里：{:?}", out.applied);
 
         // 失败项带上原因
         let reason = failed_reason(&out, "DNS2").expect("应有 DNS2 失败项");
@@ -1694,10 +1629,7 @@ mod tests {
         // 换句话说：DNS2 失败但 IP 已生效 → **不回滚**（这是有意的设计决策）。
         // 本测试锁定当前实现行为；若产品口径要改成"任何失败都回滚"，
         // 需同步改 run_steps 的回滚条件，本用例也要跟着改。
-        assert!(
-            !out.rolled_back,
-            "部分成功按当前设计不回滚；若口径变了请同步改本用例"
-        );
+        assert!(!out.rolled_back, "部分成功按当前设计不回滚；若口径变了请同步改本用例");
         assert!(out.rollback_error.is_none());
 
         // 没有额外的回滚命令被发出（回滚也是走同一套 netsh 命令，这里断言"一条都没多发"）
@@ -1710,12 +1642,7 @@ mod tests {
     fn apply_main_ip_fails_rolls_back() {
         // 0 清残留（成功）/ 1 设静态 IP（失败）/ 2~3 回滚（成功）
         let p = static_profile();
-        let fake = FakeNetsh::with_script(vec![
-            ok(),
-            err("拒绝访问"),
-            ok(),
-            ok(),
-        ]);
+        let fake = FakeNetsh::with_script(vec![ok(), err("拒绝访问"), ok(), ok()]);
         let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
 
         // 没有任何一项生效
@@ -1735,16 +1662,8 @@ mod tests {
         // **回滚用的也是同一套 netsh 命令**：目标状态是 DHCP → 两条 dhcp 命令
         let calls = fake.calls();
         assert_eq!(calls.len(), 4, "命令序列：{:?}", calls);
-        assert_eq!(
-            calls[2],
-            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"],
-            "回滚的第 1 条命令"
-        );
-        assert_eq!(
-            calls[3],
-            vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"],
-            "回滚的第 2 条命令"
-        );
+        assert_eq!(calls[2], vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"], "回滚的第 1 条命令");
+        assert_eq!(calls[3], vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"], "回滚的第 2 条命令");
     }
 
     #[test]
@@ -1752,11 +1671,11 @@ mod tests {
         // 应用前是静态 IP → 回滚要走完整静态流程（清残留 → 设静态 → 设 DNS）
         let p = static_profile();
         let fake = FakeNetsh::with_script(vec![
-            ok(),      // 0 清残留
+            ok(),            // 0 清残留
             err("拒绝访问"), // 1 设静态 IP 失败
-            ok(),      // 2 回滚：清残留
-            ok(),      // 3 回滚：设静态 10.0.0.5
-            ok(),      // 4 回滚：设 DNS 9.9.9.9
+            ok(),            // 2 回滚：清残留
+            ok(),            // 3 回滚：设静态 10.0.0.5
+            ok(),            // 4 回滚：设 DNS 9.9.9.9
         ]);
         let out = apply_profile_from(ADAPTER, &p, &fake, &pre_static());
 
@@ -1812,11 +1731,7 @@ mod tests {
 
         // 主 IP 生效、追加 IP 没生效
         assert!(applied_contains(&out, "IP 192.168.1.10/24"), "生效项：{:?}", out.applied);
-        assert!(
-            !applied_contains(&out, "192.168.1.11"),
-            "追加 IP 不该生效：{:?}",
-            out.applied
-        );
+        assert!(!applied_contains(&out, "192.168.1.11"), "追加 IP 不该生效：{:?}", out.applied);
         let reason = failed_reason(&out, "追加 IP 192.168.1.11").expect("应有追加 IP 失败项");
         assert!(reason.contains("地址已存在"), "失败原因：{}", reason);
 
@@ -1826,18 +1741,7 @@ mod tests {
 
         // 追加 IP 的命令形状：add address（不是 set）
         let calls = fake.calls();
-        assert_eq!(
-            calls[2],
-            vec![
-                "interface",
-                "ip",
-                "add",
-                "address",
-                "name=以太网",
-                "192.168.1.11",
-                "255.255.255.0"
-            ]
-        );
+        assert_eq!(calls[2], vec!["interface", "ip", "add", "address", "name=以太网", "192.168.1.11", "255.255.255.0"]);
     }
 
     // ---------- 用例 5：DNS 多值拆分 ----------
@@ -1871,19 +1775,7 @@ mod tests {
             ]
         );
         // 第 2 条 DNS：add + index=2
-        assert_eq!(
-            calls[3],
-            vec![
-                "interface",
-                "ip",
-                "add",
-                "dns",
-                "name=以太网",
-                "8.8.4.4",
-                "index=2",
-                "validate=no"
-            ]
-        );
+        assert_eq!(calls[3], vec!["interface", "ip", "add", "dns", "name=以太网", "8.8.4.4", "index=2", "validate=no"]);
     }
 
     #[test]
@@ -1925,16 +1817,9 @@ mod tests {
             calls[0]
         );
         // 第 2 步才是设静态
-        assert!(
-            calls[1].contains(&"static".to_string()),
-            "第二步才是 set static，实际：{:?}",
-            calls[1]
-        );
+        assert!(calls[1].contains(&"static".to_string()), "第二步才是 set static，实际：{:?}", calls[1]);
         // 顺序不能反：set static 之前不能出现别的 set address
-        let first_static = calls
-            .iter()
-            .position(|c| c.contains(&"static".to_string()))
-            .expect("应有 set static");
+        let first_static = calls.iter().position(|c| c.contains(&"static".to_string())).expect("应有 set static");
         assert!(first_static >= 1, "set static 之前必须先清残留");
     }
 
@@ -1952,10 +1837,7 @@ mod tests {
         assert!(applied_contains(&out, "DNS"), "生效项：{:?}", out.applied);
 
         let calls = fake.calls();
-        let dns_cmds: Vec<&Vec<String>> = calls
-            .iter()
-            .filter(|c| c.iter().any(|x| x == "dns"))
-            .collect();
+        let dns_cmds: Vec<&Vec<String>> = calls.iter().filter(|c| c.iter().any(|x| x == "dns")).collect();
         assert_eq!(dns_cmds.len(), 1, "应有且只有一条 DNS 命令：{:?}", calls);
         assert_eq!(
             dns_cmds[0],
@@ -1980,10 +1862,7 @@ mod tests {
         apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
 
         let calls = fake.calls();
-        let dns_cmds: Vec<&Vec<String>> = calls
-            .iter()
-            .filter(|c| c.iter().any(|x| x == "dns"))
-            .collect();
+        let dns_cmds: Vec<&Vec<String>> = calls.iter().filter(|c| c.iter().any(|x| x == "dns")).collect();
         assert_eq!(dns_cmds.len(), 2, "DNS 命令数：{:?}", calls);
         for c in &dns_cmds {
             assert!(
@@ -2009,24 +1888,11 @@ mod tests {
         let calls = fake.calls();
         assert_eq!(
             calls[1],
-            vec![
-                "interface",
-                "ip",
-                "set",
-                "address",
-                "name=以太网",
-                "static",
-                "192.168.1.10",
-                "255.255.255.0"
-            ],
+            vec!["interface", "ip", "set", "address", "name=以太网", "static", "192.168.1.10", "255.255.255.0"],
             "网关为空时命令末尾不能有跳数 \"1\"：{:?}",
             calls[1]
         );
-        assert!(
-            !calls[1].contains(&"1".to_string()),
-            "命令里不应出现跳数 1：{:?}",
-            calls[1]
-        );
+        assert!(!calls[1].contains(&"1".to_string()), "命令里不应出现跳数 1：{:?}", calls[1]);
     }
 
     // ---------- 用例 10：超时与普通失败可区分 ----------
@@ -2039,27 +1905,15 @@ mod tests {
         let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
 
         let reason = failed_reason(&out, "设置主 IP").expect("应有主 IP 失败项");
-        assert!(
-            reason.contains("超时"),
-            "超时的提示文案必须能区分出来，实际：{}",
-            reason
-        );
-        assert!(
-            reason.contains("15000"),
-            "超时文案应带上耗时，实际：{}",
-            reason
-        );
+        assert!(reason.contains("超时"), "超时的提示文案必须能区分出来，实际：{}", reason);
+        assert!(reason.contains("15000"), "超时文案应带上耗时，实际：{}", reason);
 
         // 普通失败的文案里不能出现"超时"
         let fake2 = FakeNetsh::with_script(vec![ok(), err("拒绝访问"), ok(), ok()]);
         let out2 = apply_profile_from(ADAPTER, &p, &fake2, &pre_dhcp());
         let reason2 = failed_reason(&out2, "设置主 IP").expect("应有主 IP 失败项");
         assert_eq!(reason2, "拒绝访问");
-        assert!(
-            !reason2.contains("超时"),
-            "普通失败不该被渲染成超时：{}",
-            reason2
-        );
+        assert!(!reason2.contains("超时"), "普通失败不该被渲染成超时：{}", reason2);
 
         // 两种失败的界面文案不同
         assert_ne!(out.summary(), out2.summary());
@@ -2081,14 +1935,8 @@ mod tests {
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "命令序列：{:?}", calls);
-        assert_eq!(
-            calls[0],
-            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
-        );
-        assert_eq!(
-            calls[1],
-            vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"]
-        );
+        assert_eq!(calls[0], vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]);
+        assert_eq!(calls[1], vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"]);
     }
 
     #[test]
@@ -2107,10 +1955,7 @@ mod tests {
 
         let calls = fake.calls();
         assert_eq!(calls.len(), 4, "命令序列：{:?}", calls);
-        assert_eq!(
-            calls[0],
-            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
-        );
+        assert_eq!(calls[0], vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]);
         // 回滚必须还原到应用前的静态配置，而不是"随便回个 DHCP"
         assert_eq!(
             calls[2],
@@ -2158,15 +2003,8 @@ mod tests {
 
         assert!(out.applied.is_empty());
         assert!(!out.rolled_back, "回滚没成功就不能说回滚了");
-        let e = out
-            .rollback_error
-            .clone()
-            .expect("回滚失败必须如实上报，不能静默");
-        assert!(
-            e.contains("回滚也失败"),
-            "回滚错误原因：{}",
-            e
-        );
+        let e = out.rollback_error.clone().expect("回滚失败必须如实上报，不能静默");
+        assert!(e.contains("回滚也失败"), "回滚错误原因：{}", e);
         // 界面文案必须警告用户网卡可能处于中间状态
         let s = out.summary();
         assert!(s.contains("回滚未完全成功"), "界面文案：{}", s);
@@ -2227,10 +2065,7 @@ mod tests {
         assert_eq!(split_dns_list("8.8.8.8"), vec!["8.8.8.8"]);
         assert_eq!(split_dns_list("8.8.8.8;8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
         assert_eq!(split_dns_list("8.8.8.8；8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
-        assert_eq!(
-            split_dns_list(" 8.8.8.8 ; 8.8.4.4 ; 1.1.1.1 "),
-            vec!["8.8.8.8", "8.8.4.4", "1.1.1.1"]
-        );
+        assert_eq!(split_dns_list(" 8.8.8.8 ; 8.8.4.4 ; 1.1.1.1 "), vec!["8.8.8.8", "8.8.4.4", "1.1.1.1"]);
         // 空段必须丢掉，否则 netsh 会收到空参数
         assert_eq!(split_dns_list("8.8.8.8;;8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
         assert!(split_dns_list("").is_empty());
@@ -2262,10 +2097,7 @@ mod tests {
     #[test]
     fn state_to_profile_falls_back_to_dhcp_when_snapshot_is_empty() {
         // 快照里既没有 DHCP 标记也没有 IP → 无从还原 → 退回 DHCP（最接近"什么都没配"）
-        let st = NicState {
-            adapter: ADAPTER.into(),
-            ..Default::default()
-        };
+        let st = NicState { adapter: ADAPTER.into(), ..Default::default() };
         let p = state_to_profile(&st);
         assert!(p.dhcp, "空快照必须退回 DHCP");
         assert!(p.ips.is_empty());
@@ -2288,10 +2120,6 @@ mod tests {
         let r: &dyn NetshRunner = &fake;
         assert!(r.run(&["interface", "ip", "show", "config"]).is_ok());
         assert_eq!(fake.call_count(), 1);
-        assert_eq!(
-            fake.calls()[0],
-            vec!["interface", "ip", "show", "config"],
-            "参数必须原样保留，不能被拼接或截断"
-        );
+        assert_eq!(fake.calls()[0], vec!["interface", "ip", "show", "config"], "参数必须原样保留，不能被拼接或截断");
     }
 }

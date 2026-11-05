@@ -37,18 +37,18 @@ impl UdpState {
 /// 未知端口退回单字节 0x00（与旧行为一致，尽量少惹麻烦）。
 pub fn payload_for(port: u16) -> Vec<u8> {
     match port {
-        7 => b"\r\n\r\n".to_vec(),                 // echo：任意可回车换行串
-        53 => dns_version_query(),                 // DNS：CH TXT version.bind
-        69 => tftp_rrq(),                          // TFTP：读一个不存在的文件，正常会回 ERROR 包
-        111 => rpcbind_null(),                     // rpcbind：NULL 过程调用
-        123 => ntp_client(),                       // NTP：标准客户端请求（48 字节）
-        137 => netbios_nbstat(),                   // NetBIOS：节点状态查询
-        161 => snmp_get_sysdescr(),                // SNMP：v1 GetRequest(sysDescr.0)
-        1900 => ssdp_msearch(),                    // SSDP：M-SEARCH
-        3702 => ws_discovery_probe(),              // WS-Discovery：ONVIF 摄像头/录像机
-        5060 => sip_options(),                     // SIP：OPTIONS（视频会议终端）
-        5353 => mdns_query(),                      // mDNS：_services._dns-sd._udp.local
-        1434 => vec![0x02],                        // MSSQL 浏览器：实例枚举
+        7 => b"\r\n\r\n".to_vec(),    // echo：任意可回车换行串
+        53 => dns_version_query(),    // DNS：CH TXT version.bind
+        69 => tftp_rrq(),             // TFTP：读一个不存在的文件，正常会回 ERROR 包
+        111 => rpcbind_null(),        // rpcbind：NULL 过程调用
+        123 => ntp_client(),          // NTP：标准客户端请求（48 字节）
+        137 => netbios_nbstat(),      // NetBIOS：节点状态查询
+        161 => snmp_get_sysdescr(),   // SNMP：v1 GetRequest(sysDescr.0)
+        1900 => ssdp_msearch(),       // SSDP：M-SEARCH
+        3702 => ws_discovery_probe(), // WS-Discovery：ONVIF 摄像头/录像机
+        5060 => sip_options(),        // SIP：OPTIONS（视频会议终端）
+        5353 => mdns_query(),         // mDNS：_services._dns-sd._udp.local
+        1434 => vec![0x02],           // MSSQL 浏览器：实例枚举
         _ => vec![0x00],
     }
 }

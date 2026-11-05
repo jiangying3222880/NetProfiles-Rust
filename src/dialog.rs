@@ -105,22 +105,20 @@ pub fn prompt_input(parent: HWND, title: &str, label: &str, initial: &str) -> Op
                 w(cls).as_ptr(),
                 w(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | st,
-                x, y, wd2, ht2,
-                hwnd, id as *mut c_void, hinst2, null() as *const c_void,
+                x,
+                y,
+                wd2,
+                ht2,
+                hwnd,
+                id as *mut c_void,
+                hinst2,
+                null() as *const c_void,
             )
         };
         mk("STATIC", label, 0, 18, 20, 120, 18, -1);
-        let edit = mk(
-            "EDIT", initial,
-            ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-            18, 46, CW - 36, 25, IDC_EDIT,
-        );
+        let edit = mk("EDIT", initial, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 18, 46, CW - 36, 25, IDC_EDIT);
         apply_font(edit, crate::ui_main::ui_font());
-        mk(
-            "BUTTON", "确定",
-            BS_PUSHBUTTON as u32 | BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-            CW - 190, 96, 80, 30, IDC_OK,
-        );
+        mk("BUTTON", "确定", BS_PUSHBUTTON as u32 | BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, CW - 190, 96, 80, 30, IDC_OK);
         mk("BUTTON", "取消", BS_PUSHBUTTON as u32 | WS_TABSTOP, CW - 102, 96, 80, 30, IDC_CANCEL);
 
         EnableWindow(parent, 0);

@@ -65,7 +65,6 @@ pub fn bits_to_mask(bits: u32) -> String {
     u32_to_ip(u32::MAX << (32 - bits.min(32)))
 }
 
-
 /// 展开扫描目标：CIDR（192.168.1.0/24）、范围（a.b.c.1-254）、通配（192.168.1.*）、单 IP
 pub fn expand_targets(input: &str, max: usize) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();

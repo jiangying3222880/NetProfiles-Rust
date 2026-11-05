@@ -10,8 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,10 +37,7 @@ pub const CMD_IPSCAN: i32 = 5011;
 static mut SUPPRESS_UNTIL: u64 = 0;
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -54,11 +50,7 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         nid.uCallbackMessage = WM_TRAY;
         let hinst = GetModuleHandleW(null());
         let hicon = LoadIconW(hinst, 1 as *const u16);
-        nid.hIcon = if hicon.is_null() {
-            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
-        } else {
-            hicon
-        };
+        nid.hIcon = if hicon.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { hicon };
         let tip = w("网络配置管理器  v1.2.0");
         for (i, c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = *c;
@@ -110,7 +102,11 @@ unsafe fn switch_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
     let nics = crate::netinfo::get_nics();
     let max_total = cs.sw_max as usize;
     let mut shown = 0usize;
-    let push = |items: &mut Vec<TipItem>, idx: usize, p: &crate::store::Profile, nics: &[crate::netinfo::NicInfo], shown: &mut usize| {
+    let push = |items: &mut Vec<TipItem>,
+                idx: usize,
+                p: &crate::store::Profile,
+                nics: &[crate::netinfo::NicInfo],
+                shown: &mut usize| {
         // 配置命令 ID 有上限，超出部分不进悬停窗（避免溢进固定命令区）
         if (CMD_PROFILE_BASE + idx as i32) >= CMD_PROFILE_END {
             return;
@@ -159,7 +155,12 @@ unsafe fn switch_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
                 push(&mut items, i, &profiles[i], &nics, &mut shown);
             }
             if take < ps.len() {
-                items.push(TipItem { text: format!("… 其余 {} 条在主界面查看", ps.len() - take), disabled: true, cmd: None, bold: false });
+                items.push(TipItem {
+                    text: format!("… 其余 {} 条在主界面查看", ps.len() - take),
+                    disabled: true,
+                    cmd: None,
+                    bold: false,
+                });
             }
         }
     } else {
@@ -169,7 +170,12 @@ unsafe fn switch_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
         }
     }
     if shown < profiles.len() {
-        items.push(TipItem { text: format!("… 其余 {} 条在主界面查看", profiles.len() - shown), disabled: true, cmd: None, bold: false });
+        items.push(TipItem {
+            text: format!("… 其余 {} 条在主界面查看", profiles.len() - shown),
+            disabled: true,
+            cmd: None,
+            bold: false,
+        });
     }
     items
 }
@@ -189,44 +195,87 @@ unsafe fn entry_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
     if show_tools {
         items.push(TipItem { text: "▸ 快捷工具".into(), disabled: true, cmd: None, bold: false });
         if cs.menu_multiping {
-            items.push(TipItem { text: "     · 多 Ping（网段扫描）".into(), disabled: false, cmd: Some(CMD_MULTIPING), bold: false });
+            items.push(TipItem {
+                text: "     · 多 Ping（网段扫描）".into(),
+                disabled: false,
+                cmd: Some(CMD_MULTIPING),
+                bold: false,
+            });
         }
         if cs.menu_mask {
-            items.push(TipItem { text: "     · 子网掩码计算器".into(), disabled: false, cmd: Some(CMD_MASK), bold: false });
+            items.push(TipItem {
+                text: "     · 子网掩码计算器".into(),
+                disabled: false,
+                cmd: Some(CMD_MASK),
+                bold: false,
+            });
         }
         if cs.menu_portscan {
-            items.push(TipItem { text: "     · TCP / UDP 端口扫描".into(), disabled: false, cmd: Some(CMD_PORTSCAN), bold: false });
+            items.push(TipItem {
+                text: "     · TCP / UDP 端口扫描".into(),
+                disabled: false,
+                cmd: Some(CMD_PORTSCAN),
+                bold: false,
+            });
         }
         if cs.menu_cam {
-            items.push(TipItem { text: "     · 摄像头 / 设备发现".into(), disabled: false, cmd: Some(CMD_CAM), bold: false });
+            items.push(TipItem {
+                text: "     · 摄像头 / 设备发现".into(),
+                disabled: false,
+                cmd: Some(CMD_CAM),
+                bold: false,
+            });
         }
         if cs.menu_ipscan {
-            items.push(TipItem { text: "     · 现场找 IP（ARP 扫描）".into(), disabled: false, cmd: Some(CMD_IPSCAN), bold: false });
+            items.push(TipItem {
+                text: "     · 现场找 IP（ARP 扫描）".into(),
+                disabled: false,
+                cmd: Some(CMD_IPSCAN),
+                bold: false,
+            });
         }
     }
     if show_win {
         items.push(TipItem { text: "▸ Windows 位置".into(), disabled: true, cmd: None, bold: false });
         if cs.menu_ncpa {
-            items.push(TipItem { text: "     · 网络连接".into(), disabled: false, cmd: Some(CMD_NCPA), bold: false });
+            items.push(TipItem {
+                text: "     · 网络连接".into(), disabled: false, cmd: Some(CMD_NCPA), bold: false
+            });
         }
         if cs.menu_netsharing {
-            items.push(TipItem { text: "     · 网络和共享中心".into(), disabled: false, cmd: Some(CMD_SHARE), bold: false });
+            items.push(TipItem {
+                text: "     · 网络和共享中心".into(),
+                disabled: false,
+                cmd: Some(CMD_SHARE),
+                bold: false,
+            });
         }
         if cs.menu_panel {
-            items.push(TipItem { text: "     · 控制面板".into(), disabled: false, cmd: Some(CMD_PANEL), bold: false });
+            items.push(TipItem {
+                text: "     · 控制面板".into(), disabled: false, cmd: Some(CMD_PANEL), bold: false
+            });
         }
         if cs.menu_devmgr {
-            items.push(TipItem { text: "     · 设备管理器".into(), disabled: false, cmd: Some(CMD_DEVMGR), bold: false });
+            items.push(TipItem {
+                text: "     · 设备管理器".into(),
+                disabled: false,
+                cmd: Some(CMD_DEVMGR),
+                bold: false,
+            });
         }
     }
     if cs.menu_about {
-        items.push(TipItem { text: "▸ 关于（v1.2.0）".into(), disabled: false, cmd: Some(CMD_ABOUT), bold: false });
+        items.push(TipItem {
+            text: "▸ 关于（v1.2.0）".into(), disabled: false, cmd: Some(CMD_ABOUT), bold: false
+        });
     }
     if cs.menu_exit {
         items.push(TipItem { text: "▸ 退出".into(), disabled: false, cmd: Some(CMD_EXIT), bold: false });
     }
     if items.is_empty() {
-        items.push(TipItem { text: "（快捷入口已在设置中全部关闭）".into(), disabled: true, cmd: None, bold: false });
+        items.push(TipItem {
+            text: "（快捷入口已在设置中全部关闭）".into(), disabled: true, cmd: None, bold: false
+        });
     }
     items
 }
@@ -316,8 +365,7 @@ unsafe fn add_profiles_to_menu(
                 break;
             }
             // 未分组：不造"未分组"子菜单，条目直接挂主菜单
-            let sub: *mut c_void =
-                if g.is_empty() { std::ptr::null_mut() } else { popup_menu() };
+            let sub: *mut c_void = if g.is_empty() { std::ptr::null_mut() } else { popup_menu() };
             let target = if sub.is_null() { menu } else { sub };
             let ps = &groups[gi];
             let cap = cs.sw_per as usize;
@@ -331,8 +379,14 @@ unsafe fn add_profiles_to_menu(
                 }
                 let active = crate::netinfo::is_profile_active(&profiles[i], nics);
                 let mark = if active { "● " } else { "  " };
-                let ip = if profiles[i].ips.is_empty() { "未设置 IP".to_string() } else { profiles[i].ips.join(", ") };
-                add_item(target, &format!("{}{}    {}", mark, profiles[i].name, ip), CMD_PROFILE_BASE + i as i32, active);
+                let ip =
+                    if profiles[i].ips.is_empty() { "未设置 IP".to_string() } else { profiles[i].ips.join(", ") };
+                add_item(
+                    target,
+                    &format!("{}{}    {}", mark, profiles[i].name, ip),
+                    CMD_PROFILE_BASE + i as i32,
+                    active,
+                );
                 *shown += 1;
             }
             if take < ps.len() {
@@ -505,11 +559,7 @@ unsafe fn dump_menu(menu: *mut c_void, depth: usize) -> String {
         }
         let mut buf = [0u16; 512];
         let len = GetMenuStringW(menu, i as u32, buf.as_mut_ptr(), buf.len() as i32 - 1, MF_BYPOSITION);
-        let text = if len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
-        };
+        let text = if len > 0 { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() };
         if sub.is_null() {
             let state = GetMenuState(menu, i as u32, MF_BYPOSITION);
             let tag = if state & MF_GRAYED != 0 { "（灰）" } else { "" };

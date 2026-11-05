@@ -45,11 +45,6 @@ pub fn round_corners(hwnd: HWND) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let pref: u32 = 2;
     unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            33,
-            &pref as *const u32 as *const core::ffi::c_void,
-            4,
-        );
+        DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const core::ffi::c_void, 4);
     }
 }

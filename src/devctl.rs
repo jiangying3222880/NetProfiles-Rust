@@ -7,11 +7,10 @@
 
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiSetClassInstallParamsW,
-    CM_Get_DevNode_Status, CM_PROB_DISABLED, DICS_DISABLE, DICS_ENABLE, DICS_FLAG_GLOBAL,
-    DIF_PROPERTYCHANGE, DIGCF_PRESENT, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA,
-    SP_PROPCHANGE_PARAMS,
+    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiSetClassInstallParamsW, CM_Get_DevNode_Status, CM_PROB_DISABLED, DICS_DISABLE,
+    DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_PRESENT, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER,
+    SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SUCCESS};
 
@@ -34,12 +33,7 @@ impl Drop for Dev {
 fn find(pnp_id: &str) -> Option<Dev> {
     unsafe {
         let mut dev = Dev {
-            set: SetupDiGetClassDevsW(
-                &GUID_DEVCLASS_NET,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                DIGCF_PRESENT,
-            ),
+            set: SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT),
             info: zeroed(),
         };
         if dev.set == 0 || dev.set == -1 {

@@ -6,11 +6,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
 
 pub fn show(parent: HWND) {
     let ws = working_set_bytes();
-    let mem = if ws > 0 {
-        format!("{:.1} MB", ws as f64 / 1048576.0)
-    } else {
-        "未知".into()
-    };
+    let mem = if ws > 0 { format!("{:.1} MB", ws as f64 / 1048576.0) } else { "未知".into() };
     let text = format!(
         "网络配置管理器  v1.2.0（Rust 原生版）\r\n\r\n\
 功能：多网卡 IP 配置切换、DHCP 切换、禁用/启用网卡、\r\n\

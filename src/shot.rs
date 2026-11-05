@@ -4,8 +4,8 @@ use std::ffi::c_void;
 use std::io::Write;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetWindowDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
@@ -44,15 +44,7 @@ pub fn save_window_bmp(hwnd: HWND, path: &std::path::Path) -> bool {
         bi.bmiHeader.biCompression = BI_RGB;
         let stride = ((w * 3 + 3) / 4) * 4;
         let mut buf = vec![0u8; (stride * h) as usize];
-        let ok = GetDIBits(
-            mdc,
-            bmp,
-            0,
-            h as u32,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut bi,
-            DIB_RGB_COLORS,
-        );
+        let ok = GetDIBits(mdc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
         DeleteObject(bmp as *mut c_void);
         DeleteDC(mdc);
         ReleaseDC(hwnd, sdc);

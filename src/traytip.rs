@@ -82,8 +82,14 @@ pub fn show_text(text: &str) {
             w("STATIC").as_ptr(),
             w(text).as_ptr(),
             WS_CHILD | WS_VISIBLE,
-            10, 8, wd as i32 - 20, ht - 16,
-            h(), std::ptr::null_mut(), hinst, null() as *const c_void,
+            10,
+            8,
+            wd as i32 - 20,
+            ht - 16,
+            h(),
+            std::ptr::null_mut(),
+            hinst,
+            null() as *const c_void,
         );
         apply_font(e, font(false));
         size_and_place(wd as i32, ht);
@@ -109,9 +115,18 @@ pub fn show_items(items: Vec<TipItem>) {
             if it.text == "-" {
                 // 分隔线
                 let sep = CreateWindowExW(
-                    0, w("STATIC").as_ptr(), w("").as_ptr(),
+                    0,
+                    w("STATIC").as_ptr(),
+                    w("").as_ptr(),
                     WS_CHILD | WS_VISIBLE_V | SS_ETCHEDHORZ_V,
-                    8, y + 4, wd - 16, 2, h(), std::ptr::null_mut(), hinst, null() as *const c_void,
+                    8,
+                    y + 4,
+                    wd - 16,
+                    2,
+                    h(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    null() as *const c_void,
                 );
                 let _ = sep;
                 y += 12;
@@ -127,7 +142,10 @@ pub fn show_items(items: Vec<TipItem>) {
                 w("BUTTON").as_ptr(),
                 w(&it.text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                8, y, wd - 16, 28,
+                8,
+                y,
+                wd - 16,
+                28,
                 h(),
                 (IDC_ITEM_BASE + i as i32) as *mut c_void,
                 hinst,
@@ -176,7 +194,10 @@ unsafe fn build_window() {
         class.as_ptr(),
         w("").as_ptr(),
         WS_POPUP | WS_BORDER_V,
-        0, 0, 340, 100,
+        0,
+        0,
+        340,
+        100,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinst,
@@ -292,10 +313,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             GetCursorPos(&mut pt);
             let mut rc: RECT = zeroed();
             GetWindowRect(hwnd, &mut rc);
-            let in_panel = pt.x >= rc.left - 4
-                && pt.x < rc.right + 4
-                && pt.y >= rc.top - 4
-                && pt.y < rc.bottom + 4;
+            let in_panel = pt.x >= rc.left - 4 && pt.x < rc.right + 4 && pt.y >= rc.top - 4 && pt.y < rc.bottom + 4;
             let dx = pt.x - ANCHOR_X;
             let dy = pt.y - ANCHOR_Y;
             let near_anchor = dx * dx + dy * dy <= ANCHOR_R * ANCHOR_R;

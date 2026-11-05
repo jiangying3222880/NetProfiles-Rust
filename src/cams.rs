@@ -21,10 +21,10 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, SetBkMode, SetTextColor, HDC, TRANSPARENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_DBLCLK, NMHDR,
+    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    NM_DBLCLK, NMHDR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -174,16 +174,7 @@ unsafe fn build() {
     check("大华 DHIP", 134, 56, 110, IDC_DAHUA);
     check("ONVIF（通用）", 252, 56, 130, IDC_ONVIF);
 
-    ctl(
-        "BUTTON",
-        "开始搜索",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        520,
-        52,
-        92,
-        28,
-        IDC_START,
-    );
+    ctl("BUTTON", "开始搜索", BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 520, 52, 92, 28, IDC_START);
     ctl("BUTTON", "停止", BS_PUSHBUTTON as u32 | WS_TABSTOP, 618, 52, 64, 28, IDC_STOP);
     ctl("BUTTON", "导出 CSV…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 688, 52, 96, 28, IDC_CSV);
     ctl("BUTTON", "浏览器打开", BS_PUSHBUTTON as u32 | WS_TABSTOP, 790, 52, 94, 28, IDC_WEB);
@@ -267,10 +258,7 @@ fn broadcast_targets() -> Vec<String> {
     let mut out = vec!["255.255.255.255".to_string()];
     for n in crate::netinfo::get_nics() {
         for (ip, mask) in n.ips.iter().zip(n.masks.iter()) {
-            let (Some(a), Some(m)) = (
-                crate::tools::parse_ipv4(ip),
-                crate::tools::parse_ipv4(mask),
-            ) else {
+            let (Some(a), Some(m)) = (crate::tools::parse_ipv4(ip), crate::tools::parse_ipv4(mask)) else {
                 continue;
             };
             if m == 0 || m == u32::MAX {
@@ -301,10 +289,8 @@ fn sadp_worker(deadline: Instant) {
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
     let uuid = "6A1B2C3D-4E5F-4071-8A9B-0C1D2E3F4A5B";
-    let probe = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Probe><Uuid>{}</Uuid><Types>inquiry</Types></Probe>",
-        uuid
-    );
+    let probe =
+        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><Probe><Uuid>{}</Uuid><Types>inquiry</Types></Probe>", uuid);
     let targets = broadcast_targets();
     let mut buf = [0u8; 4096];
     while running(deadline) {
@@ -385,7 +371,8 @@ fn looks_like_ip(s: &str) -> bool {
 
 /// 从任意文本里捞第一个 IPv4（兼容紧凑格式的固件回包）
 fn first_ip(text: &str) -> String {
-    for tok in text.split(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '<' || c == '>') {
+    for tok in text.split(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '<' || c == '>')
+    {
         let t = tok.trim();
         if looks_like_ip(t) {
             return t.to_string();
@@ -405,13 +392,7 @@ fn first_mac(text: &str) -> String {
         for sep in [b'-', b':'] {
             if i + 17 <= b.len() {
                 let s = &b[i..i + 17];
-                let ok = s.iter().enumerate().all(|(k, &ch)| {
-                    if k % 3 == 2 {
-                        ch == sep
-                    } else {
-                        hex(ch)
-                    }
-                });
+                let ok = s.iter().enumerate().all(|(k, &ch)| if k % 3 == 2 { ch == sep } else { hex(ch) });
                 if ok {
                     return String::from_utf8_lossy(s).to_string();
                 }
@@ -452,9 +433,7 @@ fn parse_sadp(xml: &str) -> Option<Cam> {
         sn: tag(xml, "DeviceSN"),
         port: tag(xml, "HttpPort").parse().unwrap_or(80),
         source: "SADP".to_string(),
-        vendor: if model.to_ascii_uppercase().contains("DS-")
-            || xml.to_ascii_uppercase().contains("HIKVISION")
-        {
+        vendor: if model.to_ascii_uppercase().contains("DS-") || xml.to_ascii_uppercase().contains("HIKVISION") {
             "海康".to_string()
         } else {
             "海康?".to_string()
@@ -563,12 +542,8 @@ fn parse_onvif(xml: &str) -> Option<Cam> {
         addrs
     };
     // http://192.168.1.64/onvif/device_service  → 取主机与端口
-    let hostpart = addrs
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
+    let hostpart =
+        addrs.split_whitespace().next().unwrap_or("").trim_start_matches("http://").trim_start_matches("https://");
     let hostport = hostpart.split('/').next().unwrap_or("");
     let (ip, port) = match hostport.rsplit_once(':') {
         Some((a, p)) => (a.to_string(), p.parse().unwrap_or(80)),
@@ -758,15 +733,12 @@ unsafe fn export_csv() {
         set_stat("列表为空，先搜索");
         return;
     }
-    let path = match save_file_dialog(
-        h(),
-        "导出摄像头清单",
-        "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*",
-        "cameras.csv",
-    ) {
-        Some(p) => p,
-        None => return,
-    };
+    let path =
+        match save_file_dialog(h(), "导出摄像头清单", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "cameras.csv")
+        {
+            Some(p) => p,
+            None => return,
+        };
     let mut out = String::from("\u{FEFF}IP 地址,MAC,厂商,型号,设备名称,序列号,HTTP 端口,来源\r\n");
     for c in &list {
         out.push_str(&format!(
@@ -776,12 +748,7 @@ unsafe fn export_csv() {
     }
     match std::fs::write(&path, out) {
         Ok(_) => {
-            MessageBoxW(
-                h(),
-                w(&format!("已导出到\r\n{}", path)).as_ptr(),
-                w("导出").as_ptr(),
-                0x40,
-            );
+            MessageBoxW(h(), w(&format!("已导出到\r\n{}", path)).as_ptr(), w("导出").as_ptr(), 0x40);
         }
         Err(e) => {
             MessageBoxW(h(), w(&format!("写入失败：{}", e)).as_ptr(), w("导出").as_ptr(), 0x10);
@@ -881,7 +848,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let hdc = wp as HDC;
             SetBkMode(hdc, TRANSPARENT as i32);
             let id = GetDlgCtrlID(lp as HWND);
-            SetTextColor(hdc, if id == IDC_STAT || id == IDC_HINT || id == IDC_HINT + 100 { CLR_GRAY } else { theme::CLR_TEXT });
+            SetTextColor(
+                hdc,
+                if id == IDC_STAT || id == IDC_HINT || id == IDC_HINT + 100 { CLR_GRAY } else { theme::CLR_TEXT },
+            );
             theme::bg_brush() as LRESULT
         }
         WM_CLOSE => {
