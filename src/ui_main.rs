@@ -486,14 +486,20 @@ unsafe fn refresh_adapters() -> bool {
     // 差异写日志（新增/移除），首次加载不记
     if changed && !FIRST_NIC_REFRESH {
         let names: Vec<String> = nics.iter().map(|n| n.name.clone()).collect();
-        let added: Vec<&String> = names.iter().filter(|n| !LAST_NIC_NAMES.contains(n)).collect();
-        let removed: Vec<&String> = LAST_NIC_NAMES.iter().filter(|n| !names.contains(n)).collect();
+        // 旧写法是 `let removed: Vec<&String> = LAST_NIC_NAMES.iter()...collect()`，
+        // 收集的引用**指向 static mut 本体**，而下面第 500 行又要给 LAST_NIC_NAMES
+        // 赋值（= 制造可变引用）—— 可变引用与仍存活的共享引用指向同一块内存，
+        // 按 Stacked Borrows 就是 UB（rustc 的 static_mut_refs 判定的正是这个）。
+        // 改成"先拷一份快照、再只读快照"，跨语句存活的就只有普通 Vec 了。
+        let last_names: Vec<String> = (*std::ptr::addr_of!(LAST_NIC_NAMES)).clone();
+        let added: Vec<String> = names.iter().filter(|n| !last_names.contains(n)).cloned().collect();
+        let removed: Vec<String> = last_names.iter().filter(|n| !names.contains(n)).cloned().collect();
         let mut msg = format!("[{}] 检测到网卡变化，已自动刷新", now());
         if !added.is_empty() {
-            msg.push_str(&format!("；新增：{}", added.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+            msg.push_str(&format!("；新增：{}", added.join("、")));
         }
         if !removed.is_empty() {
-            msg.push_str(&format!("；移除：{}", removed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+            msg.push_str(&format!("；移除：{}", removed.join("、")));
         }
         msg.push('。');
         log_append(&msg);
@@ -1240,10 +1246,15 @@ unsafe fn update_toggle_text() {
 /// 输入框 → 配置
 /// 把编辑区内容收集进任意 Profile（不动 id / dns2）
 unsafe fn collect_editor(p: &mut Profile) {
+    // 只取一次 ui()。
+    // ui() 是从裸指针解引用出 &'static mut MainUi —— 编译器看不见它与
+    // 第二次 ui() 拿到的是同一块内存。第二次调用会制造第二个 &mut，
+    // 按 Stacked Borrows 第一个 &mut 立刻失效，而第一个 u 后面还在用 → 别名 UB。
+    // UB 比崩溃更难排查（作者原注释说得对），所以这里老老实实只取一次。
     let u = ui();
     let g = get_text(GetDlgItem(u.hwnd, IDC_GROUP));
     // 选中"（不分组）"就存空分组名；万一用户真建了同名分组则按原名保留
-    p.group = if g.trim() == GROUP_NONE && !ui().store.groups().iter().any(|x| x == GROUP_NONE) {
+    p.group = if g.trim() == GROUP_NONE && !u.store.groups().iter().any(|x| x == GROUP_NONE) {
         String::new()
     } else {
         g.trim().to_string()
