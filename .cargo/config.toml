@@ -1,7 +1,17 @@
+# NetProfiles 构建配置
+#
+# 链接器走 PATH，不再硬编码本机绝对路径。
+# 原因：原配置写死 D:\Rust\mingw64\bin\gcc.exe，CI（windows-latest）上没有 D 盘会直接失败。
+# 现在：
+#   - 本机：把 D:\Rust\mingw64\bin 加进 PATH（gcc.exe / ar.exe / windres.exe 都在那儿）
+#   - CI ：choco install mingw -y 之后 gcc / ar / windres 都在 PATH
+# 两边用同一份配置。
 [target.x86_64-pc-windows-gnu]
-linker = "D:\\Rust\\mingw64\\bin\\gcc.exe"
-ar = "D:\\Rust\\mingw64\\bin\\ar.exe"
+linker = "gcc"
+ar = "ar"
 
+# crates.io 走清华 TUNA 镜像（sparse 协议，CI 上同样可用）。
+# 若镜像不可用，注释掉 replace-with 即可回落到官方源。
 [source.crates-io]
 replace-with = "tuna"
 
