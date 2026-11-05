@@ -1,53 +1,268 @@
 //! 数据层：profiles.json 读写（与 C# 版完全兼容，settings 原样透传）
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 字段为 null 时回退默认值（C# 版遗留 profiles.json 里可能出现 "ips": null，
-/// 没有这层会让整份 JSON 反序列化失败，进而触发"损坏→静默清空"数据丢失链）
-fn deser_null<'de, T, D>(d: D) -> Result<T, D::Error>
+/// 文件格式版本号（与 C# 版 `Store.ToDict()` 写的 `version = 1` 完全一致）
+///
+/// **不要**把它当成 schema 版本用：它是"C# 与 Rust 共用的文件格式标记"，两版恒为 1。
+/// Rust 自己的 schema 演进走 [`SCHEMA_VERSION`]（D2）。
+pub const FILE_FORMAT_VERSION: i64 = 1;
+
+/// Rust 侧 schema 版本（D2）
+///
+/// - `schema_version` 是 **Rust 独有**的顶层键；C# 版 `Store.ApplyDict` 忽略不认识的键
+///   → 多写一个键不影响互导（这是"两边都能读同一份文件"的前提）。
+/// - 读入时若 `schema_version < SCHEMA_VERSION` → 执行**加法式迁移**
+///   （只补默认值、只映射老键名，**绝不删字段**），迁完置为 `SCHEMA_VERSION`。
+/// - **高于**当前版本的文件**原样保留版本号、不做降级改写**（避免把未来版本改坏）。
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `groupOrder` 的**影子键**（位于 `settings` 节点内，Rust 独有命名空间 `rust.`）
+///
+/// D7：`groupOrder` 是 Rust 独有的顶层键，C# 版保存时会重建整个文件 → 顶层键消失。
+/// 双写（顶层 + 影子键）能救回"顶层单独丢失、settings 节点还在"的场景。
+/// **但救不回"C# 保存"本身**——C# 的 `TraySettings.ToDict()` 是重建字典，
+/// `settings` 节点里任何 Rust 独有键都会一起丢。详见 `normalize_for_write` 的注释。
+pub const SHADOW_GROUP_ORDER_KEY: &str = "rust.groupOrder";
+
+// ---------- 宽松反序列化（D1：类型不符不该让整份文件报废） ----------
+//
+// 背景：C# 版遗留的 profiles.json 里**确实存在** `"ips": "192.168.1.1"`（字符串而非数组）
+// 这种形态——C# 作者为此专门写了兼容分支（老版本/src/Profile.cs:99-104，按 ';' 和 ',' 拆分）。
+// 旧 Rust 版只处理 null，**类型不符直接让整份反序列化失败** → 触发"损坏→改名留证"
+// → 用户配置被改名 → 下一次保存等于清空。
+//
+// 原则：**只放宽、不收紧**。
+// - 读得出来的都读出来；读不出来的退化成默认值；
+// - **绝不**因为某个字段类型不对就让整份文件判为"损坏"；
+// - **写出的仍然是标准 JSON**（放宽只作用于读，不污染写）。
+//
+// 参考实测（同版本工具链复刻本结构体）：
+//   ips=null           → 旧版 OK（deser_null 兜住）
+//   ips="192.168.1.1" → 旧版 Err: invalid type: string, expected a sequence
+//   ips=[1,2]          → 旧版 Err: invalid type: integer, expected a string
+//   ips=["a",null]     → 旧版 Err: invalid type: null, expected a string
+//   dhcp="true"        → 旧版 Err: invalid type: string, expected a boolean
+//   version="1"        → 旧版 Err: invalid type: string, expected i64
+//   settings=[]        → 旧版 Err: invalid type: sequence, expected a map
+//   profiles=[null]    → 旧版 Err: invalid type: null, expected struct Profile
+
+/// JSON 值 → 字符串：null → None；数字/布尔 → to_string()；数组/对象 → None
+fn json_as_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// JSON 值 → 字符串列表（宽松）：数组逐元素取字符串（null 元素跳过、空白元素跳过），
+/// 标量按单个元素处理，null → 空列表
+fn json_as_string_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(json_as_string)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        other => json_as_string(other)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// JSON 值 → IP 列表（宽松 + **C# 兼容**）
+///
+/// 字符串形态按 `;` 与 `,` 拆分——对齐 C# `Profile.FromDict`（老版本/src/Profile.cs:99-104），
+/// 历史文件里 `ips` 为字符串是真实存在的形态。
+fn json_as_ip_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(json_as_string)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) => s.split([';', ',']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        other => json_as_string(other)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// JSON 值 → 布尔（宽松）：null → d；true/false；"true"/"false"/"1"/"0"/"yes"/"no"/"on"/"off"；
+/// 数字 → 非 0 即 true
+fn json_as_bool(v: &Value, d: bool) -> bool {
+    match v {
+        Value::Null => d,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().map(|i| i != 0).unwrap_or(d),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => d,
+        },
+        _ => d,
+    }
+}
+
+/// JSON 值 → 整数（宽松）：null → d；数字 → 取整；字符串 → 解析；布尔 → 0/1
+fn json_as_i64(v: &Value, d: i64) -> i64 {
+    match v {
+        Value::Null => d,
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(d),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(d),
+        Value::Bool(b) => {
+            if *b {
+                1
+            } else {
+                0
+            }
+        }
+        _ => d,
+    }
+}
+
+/// JSON 值 → 整数（**仅数字**；与 C# 的 `GetNum` 语义一致：字符串不算数）
+fn json_as_num_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        _ => None,
+    }
+}
+
+/// 宽松反序列化：字符串（null → 默认值；数字/布尔 → to_string()；数组/对象 → 默认值）
+fn deser_string<'de, D>(d: D) -> Result<String, D::Error>
 where
-    T: Default + Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+    Ok(json_as_string(&Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// 宽松反序列化：字符串列表（null → []）
+fn deser_string_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(json_as_string_list(&Value::deserialize(d)?))
+}
+
+/// 宽松反序列化：IP 列表（字符串按 `;` / `,` 拆分，对齐 C# 版）
+fn deser_ip_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(json_as_ip_list(&Value::deserialize(d)?))
+}
+
+/// 宽松反序列化：布尔（null → false；字符串/数字 → 正确解析）
+fn deser_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(json_as_bool(&Value::deserialize(d)?, false))
+}
+
+/// 宽松反序列化：整数（null → 0；字符串 → 解析）
+fn deser_i64<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(json_as_i64(&Value::deserialize(d)?, 0))
+}
+
+/// 宽松反序列化：无符号整数（null → 0；负数 → 0）
+fn deser_u32<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let n = json_as_i64(&Value::deserialize(d)?, 0);
+    Ok(if n < 0 { 0 } else { n.min(u32::MAX as i64) as u32 })
+}
+
+/// 宽松反序列化：settings 节点（null → {}；非对象 → {}）
+fn deser_settings<'de, D>(d: D) -> Result<BTreeMap<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::Object(m) => m.into_iter().collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// 宽松反序列化：profiles 数组（**单个元素失败只跳过该元素**，不牵连整份文件）
+fn deser_profiles<'de, D>(d: D) -> Result<Vec<Profile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(d)?;
+    Ok(match &v {
+        Value::Array(a) => a.iter().filter_map(Profile::from_json_value).collect(),
+        _ => Vec::new(),
+    })
 }
 
 // 字段名与 C# 版 profiles.json 完全一致（camelCase），serde 序列化依赖原样键名，禁用蛇形改名建议
 #[allow(non_snake_case)]
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Profile {
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub id: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub group: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub name: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub adapter: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    /// IP 列表。**兼容 C# 历史文件**：`"ips": "192.168.1.1;10.0.0.1"` 也认。
+    #[serde(default, deserialize_with = "deser_ip_list")]
     pub ips: Vec<String>,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub mask: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub gateway: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub dns1: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub dns2: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub note: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_string")]
     pub lastUsed: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_bool")]
     pub dhcp: bool,
 }
 
 impl Profile {
+    /// 宽松解析**单个** profile（D1）
+    ///
+    /// 只有"根本不是对象"（null / 数字 / 数组 / 字符串…）才返回 None
+    /// ——与 C# 的 `item as Dictionary<string,object>` 判据一致（不是字典就跳过）；
+    /// 对象内部的字段类型不符一律按各自的宽松规则退化，**绝不牵连整份文件**。
+    pub fn from_json_value(v: &Value) -> Option<Profile> {
+        if !v.is_object() {
+            return None;
+        }
+        serde_json::from_value::<Profile>(v.clone()).ok()
+    }
+
     pub fn new_id() -> String {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let mut x = nanos as u64 ^ (std::process::id() as u64) << 32;
@@ -75,23 +290,318 @@ impl Profile {
 }
 
 #[allow(non_snake_case)]
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StoreData {
-    #[serde(default, deserialize_with = "deser_null")]
+    /// 文件格式版本（**恒为 1**，与 C# 版 `Store.ToDict()` 一致）
+    ///
+    /// 旧版 Rust 一直写 0、C# 写 1 —— 同一份文件格式两套版本号语义，纯属噪声。
+    /// 现在统一为 1；真正的 schema 演进走 `schema_version`。
+    #[serde(default, deserialize_with = "deser_i64")]
     pub version: i64,
-    #[serde(default, deserialize_with = "deser_null")]
+    /// Rust 侧 schema 版本（D2）：C# 版忽略未知键 → 互导安全
+    #[serde(default, deserialize_with = "deser_u32")]
+    pub schema_version: u32,
+    #[serde(default, deserialize_with = "deser_string")]
     pub lastAdapter: String,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_bool")]
     pub startMinimized: bool,
     /// 设置节：Rust 版原样透传（含 hiddenNics 等），保证与 C# 版互导兼容
-    #[serde(default, deserialize_with = "deser_null")]
-    pub settings: BTreeMap<String, serde_json::Value>,
-    #[serde(default, deserialize_with = "deser_null")]
+    #[serde(default, deserialize_with = "deser_settings")]
+    pub settings: BTreeMap<String, Value>,
+    /// 配置条目。**单个元素解析失败只跳过该元素**，不牵连整份文件（D1）。
+    #[serde(default, deserialize_with = "deser_profiles")]
     pub profiles: Vec<Profile>,
     /// 分组显示顺序（树里拖动排序后保存）。缺省=按首次出现顺序。
     /// 存在 settings 之外是为了让 Rust 版能独立维护；C# 版读到会忽略该键。
-    #[serde(default, deserialize_with = "deser_null")]
+    /// 另有一份**影子键** `settings.rust.groupOrder`（见 [`SHADOW_GROUP_ORDER_KEY`]）。
+    #[serde(default, deserialize_with = "deser_string_list")]
     pub groupOrder: Vec<String>,
+}
+
+impl Default for StoreData {
+    fn default() -> Self {
+        StoreData {
+            version: FILE_FORMAT_VERSION,
+            schema_version: SCHEMA_VERSION,
+            lastAdapter: String::new(),
+            // 与旧 Rust 行为保持一致（首次运行仍显示主窗，靠 profiles 非空判断）
+            startMinimized: false,
+            settings: BTreeMap::new(),
+            profiles: Vec::new(),
+            groupOrder: Vec::new(),
+        }
+    }
+}
+
+// ---------- 载入后处理：影子键恢复 → C# 三代迁移 → schema 迁移 → 版本归一 ----------
+
+/// 读入后的统一后处理（**幂等**，可重复执行）
+///
+/// 顺序很重要：
+/// 1. **影子键恢复 groupOrder**（D7）——必须在读 groupOrder 之前；
+/// 2. **C# 三代 settings 迁移**（D3）——必须在任何读写 settings 之前
+///    （`content_of()` / `hidden_nics()` / `ContentCfg::load()` 都读 settings）；
+/// 3. **Rust schema 迁移**（D2）——加法式；
+/// 4. **版本号归一**——`version = 1`（与 C# 一致）、`schema_version = 当前`。
+fn post_process_loaded(data: &mut StoreData) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    if restore_group_order_from_shadow(data) {
+        notes.push("分组显示顺序已从影子键（settings.rust.groupOrder）恢复".to_string());
+    }
+    notes.extend(migrate_cs_settings(&mut data.settings));
+    notes.extend(migrate_schema(data));
+    data.version = FILE_FORMAT_VERSION;
+    notes
+}
+
+/// 影子键恢复（D7）
+///
+/// 顶层 `groupOrder` 丢失、但 `settings.rust.groupOrder` 还在 → 用影子键恢复。
+/// **读取优先级：影子键优先**（影子键是 Rust 自己写的规范化副本）。
+fn restore_group_order_from_shadow(data: &mut StoreData) -> bool {
+    let shadow = data.settings.get(SHADOW_GROUP_ORDER_KEY).map(json_as_string_list).unwrap_or_default();
+    if shadow.is_empty() {
+        return false;
+    }
+    data.groupOrder = shadow;
+    true
+}
+
+/// C# 版 `TraySettings.FromDict` 的**三代迁移**（Rust 侧逐条移植，D3）
+///
+/// 来源：`老版本/src/Profile.cs:253-345`
+///
+/// | 代 | 触发条件 | 迁移动作 |
+/// |---|---|---|
+/// | 1 | `contentFmt < 3` | 动作内容编号重映射：旧 0=详情/1=快速切换/2=入口 → 新 0=切换/1=详情/2=入口 |
+/// | 2 | 无全局 `hiddenNics` | 从 `hover./left./right.hiddenNics` 合并迁移到全局 `hiddenNics` |
+/// | 3 | 无 `hover.showIp` | 从**无前缀旧式键**（`showIp`/`hoverIpOnly`/`leftShowMain`…）迁移 |
+///
+/// 特性：
+/// - **幂等**：三个判据都是"键是否存在"，迁一次后判据失效 → 重复执行不会二次搬动；
+/// - **加法式**：只往 settings 里补键/改值，**从不删键**（老键保留，C# 版照样认）。
+fn migrate_cs_settings(settings: &mut BTreeMap<String, Value>) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+
+    // 当前值（默认值与 C# 的字段初始值一致：Hover=1 / Left=2 / Right=0）
+    let fmt = settings.get("contentFmt").and_then(json_as_num_i64).unwrap_or(0);
+    let mut hover_content = settings.get("hoverContent").map(|v| json_as_i64(v, 1)).unwrap_or(1);
+    let mut left_content = settings.get("leftContent").map(|v| json_as_i64(v, 2)).unwrap_or(2);
+    let mut right_content = settings.get("rightContent").map(|v| json_as_i64(v, 0)).unwrap_or(0);
+
+    // ---- 第 2 代：全局 hiddenNics（没有才从各动作前缀合并）----
+    if !settings.contains_key("hiddenNics") {
+        let mut merged: Vec<String> = Vec::new();
+        for k in ["hover.hiddenNics", "left.hiddenNics", "right.hiddenNics"] {
+            if let Some(v) = settings.get(k) {
+                for n in json_as_string_list(v) {
+                    if !merged.contains(&n) {
+                        merged.push(n);
+                    }
+                }
+            }
+        }
+        if !merged.is_empty() {
+            settings.insert("hiddenNics".into(), serde_json::json!(merged.clone()));
+            notes.push(format!(
+                "配置已从旧格式迁移：hiddenNics（合并自 hover./left./right. 前缀）共 {} 项",
+                merged.len()
+            ));
+        }
+    }
+
+    // ---- 第 1 代 + 第 3 代：仅 `contentFmt < 3` 才需要 ----
+    if fmt < 3 {
+        // 第 1 代：动作内容编号重映射（**逐条照抄 C# 语义**）
+        if fmt == 0 && settings.contains_key("hoverContent") {
+            // 旧：0=详情 1=快速切换 2=快捷入口 → 中间码 1=详情 2=快速切换 3=快捷入口
+            hover_content = match hover_content {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            };
+        } else if fmt == 0 {
+            // 最老版：hoverMode（0=详情 1=快速切换）→ 统一后 1=详情 / 0=切换
+            if let Some(m) = settings.get("hoverMode").and_then(json_as_num_i64) {
+                hover_content = if m == 1 { 0 } else { 1 };
+            }
+        }
+        if fmt == 0 && settings.contains_key("leftContent") && left_content == 0 {
+            // 旧：0=快捷入口 1=详情 2=快速切换
+            //
+            // 【与 C# 版逐字一致】C# 这里把 0 映成 2，而末尾"快速切换已删除"的重映射
+            // 又会把 2 改成 0 —— 所以 C# 的**实际效果**是"旧左键=快捷入口 → 新=配置切换"。
+            // 这看着像 C# 的历史瑕疵，但**本移植刻意照抄**，保证两版显示结果一致；
+            // 否则同一份文件在 C# 与 Rust 里会显示不同的左键内容，迁移体验更差。
+            left_content = 2;
+        }
+
+        // 上一版"配置切换"专属设置（仅右键有）→ 迁到 right 自己的设置里
+        // （C# 是 FromDict 先读 right.*、再用旧键**覆盖** → 旧键优先，这里保持一致）
+        for (legacy, prefixed) in [
+            ("rightGrouped", "right.swGrouped"),
+            ("rightMaxRows", "right.swMaxRows"),
+            ("rightRowsPerGroup", "right.swRowsPerGroup"),
+            ("rightShowExit", "right.swShowExit"),
+        ] {
+            if let Some(v) = settings.get(legacy).cloned() {
+                settings.insert(prefixed.into(), v);
+            }
+        }
+
+        // 第 3 代：更早版本（**无前缀键**）的一次性迁移（仅当 `hover.showIp` 不存在时）
+        if !settings.contains_key("hover.showIp") {
+            for (legacy, prefixed) in [
+                ("showIp", "hover.showIp"),
+                ("showMask", "hover.showMask"),
+                ("showGw", "hover.showGw"),
+                ("showDns", "hover.showDns"),
+                ("showMac", "hover.showMac"),
+                ("showDown", "hover.showDown"),
+            ] {
+                if let Some(v) = settings.get(legacy).cloned() {
+                    settings.insert(prefixed.into(), v);
+                }
+            }
+            // hoverIpOnly=true → 只显示 IP（其余字段全关）
+            if settings.get("hoverIpOnly").map(|v| json_as_bool(v, false)) == Some(true) {
+                for k in ["hover.showMask", "hover.showGw", "hover.showDns", "hover.showMac", "hover.showDown"] {
+                    settings.insert(k.into(), Value::Bool(false));
+                }
+            }
+            for (legacy, prefixed) in [
+                ("leftShowMain", "left.menuMain"),
+                ("leftShowTools", "left.menuTools"),
+                ("leftShowWin", "left.menuWin"),
+                ("leftShowStatus", "left.menuStatus"),
+                ("leftShowExit", "left.menuExit"),
+            ] {
+                if let Some(v) = settings.get(legacy).cloned() {
+                    settings.insert(prefixed.into(), v);
+                }
+            }
+            notes.push("配置已从旧格式迁移：无前缀旧式键（showIp / hoverIpOnly / leftShow*）已并入新键".to_string());
+        }
+
+        // "快速切换"内容已删除：统一-4 编码里的 2(快速切换)→0(配置切换)，3(入口)→2(入口)
+        hover_content = remap_content_code(hover_content);
+        left_content = remap_content_code(left_content);
+        right_content = remap_content_code(right_content);
+        notes.push(format!(
+            "配置已从 v1 格式迁移到 v3（动作内容编号已重映射：悬停={} 左键={} 右键={}）",
+            hover_content, left_content, right_content
+        ));
+    }
+
+    // 写回（加法式：补键/改值，绝不删键）
+    settings.insert("hoverContent".into(), Value::from(hover_content));
+    settings.insert("leftContent".into(), Value::from(left_content));
+    settings.insert("rightContent".into(), Value::from(right_content));
+    settings.insert("contentFmt".into(), Value::from(3i64));
+    notes
+}
+
+/// "快速切换"已删除：2(快速切换)→0(配置切换)、3(入口)→2(入口)（C# 版原样）
+fn remap_content_code(v: i64) -> i64 {
+    if v == 2 {
+        0
+    } else if v == 3 {
+        2
+    } else {
+        v
+    }
+}
+
+/// Rust 侧 schema 迁移框架（D2）
+///
+/// - **加法式**：只补默认值、只映射老键名，**绝不删字段**；
+/// - 高于当前版本的文件**原样保留版本号、不做降级改写**（不把未来版本改坏）。
+fn migrate_schema(data: &mut StoreData) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    if data.schema_version > SCHEMA_VERSION {
+        notes.push(format!(
+            "配置文件 schema 版本为 {}，高于本程序支持的 {}，已按原样读取（未做降级改写）",
+            data.schema_version, SCHEMA_VERSION
+        ));
+        return notes;
+    }
+    let mut v = data.schema_version;
+    while v < SCHEMA_VERSION {
+        match v {
+            0 => {
+                // v0 → v1：引入 Rust 侧的规范化约定
+                //   - 顶层 groupOrder 的影子键（settings.rust.groupOrder）补进 settings
+                //   - 内容编号格式标记由 migrate_cs_settings 统一为 C# 的 contentFmt=3
+                if !data.groupOrder.is_empty() {
+                    data.settings
+                        .insert(SHADOW_GROUP_ORDER_KEY.to_string(), serde_json::json!(data.groupOrder.clone()));
+                }
+                notes.push("配置已从 schema v0 迁移到 v1（补齐分组顺序影子键与内容编号格式标记）".to_string());
+            }
+            _ => {
+                notes.push(format!("配置文件 schema 版本 {} 未知，已按原样读取", v));
+                data.schema_version = v;
+                return notes;
+            }
+        }
+        v += 1;
+    }
+    data.schema_version = SCHEMA_VERSION;
+    notes
+}
+
+/// 写盘/导出前的规范化（**加法式**：只补不删）
+///
+/// 1. `version` 归一为 1（与 C# 版一致，不再出现"Rust 写 0 / C# 写 1"）；
+/// 2. `schema_version` 归一为当前值；
+/// 3. `groupOrder` **双写**：顶层（Rust 读）+ `settings.rust.groupOrder`（影子键）；
+/// 4. `settings` 补上 C# 规范键（`contentFmt=3` 与三个动作内容编号），
+///    保证 C# 版读到的永远是 v3 格式。
+///
+/// 【D7 取舍说明】影子键**救不回"C# 保存"本身**：C# 的 `TraySettings.ToDict()` 是
+/// **重建字典**，`settings` 节点里任何 Rust 独有键都会跟着一起丢。
+/// 双写的真实收益是——顶层 `groupOrder` 与影子键**任一存活**即可恢复分组顺序，
+/// 覆盖"顶层键被单独弄丢（手改 / 第三方工具 / 未来 C# 改为保留未知键）"的场景。
+fn normalize_for_write(data: &mut StoreData) {
+    data.version = FILE_FORMAT_VERSION;
+    data.schema_version = SCHEMA_VERSION;
+    // groupOrder 双写（影子键放在 settings 节点内的 Rust 独有命名空间下）
+    data.settings.insert(SHADOW_GROUP_ORDER_KEY.to_string(), serde_json::json!(data.groupOrder.clone()));
+    // C# 规范键（幂等：迁过的文件 fmt 已是 3，这里只是把同样的值写回去）
+    migrate_cs_settings(&mut data.settings);
+}
+
+/// 导出用的 JSON 文本（与写盘同一套规范化：version=1、schema_version=当前、groupOrder 双写）
+pub fn store_data_json(data: &StoreData) -> Result<String, String> {
+    let mut d = data.clone();
+    normalize_for_write(&mut d);
+    serde_json::to_string(&d).map_err(|e| e.to_string())
+}
+
+/// 配置内容校验：IP/网关/DNS 必须是合法 IPv4，静态掩码必须是合法掩码
+///
+/// 原先私有在 settings.rs，导入 JSON / 导入 CSV / UI 三处都要用 → 提到数据层复用。
+pub fn profile_content_valid(p: &Profile) -> bool {
+    for ip in &p.ips {
+        if crate::tools::parse_ipv4(ip).is_none() {
+            return false;
+        }
+    }
+    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
+        return false;
+    }
+    if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
+        return false;
+    }
+    for d in [&p.dns1, &p.dns2] {
+        for part in d.split([';', '；']) {
+            let part = part.trim();
+            if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 配置文件加载状态（P0-9）
@@ -182,7 +692,11 @@ impl Store {
                 state = LoadState::Unreadable { reason };
             }
             ReadOutcome::Bytes(bytes) => match parse_store_data(&bytes) {
-                Ok(v) => {
+                Ok(mut v) => {
+                    // 读入后统一后处理：影子键恢复 → C# 三代迁移 → schema 迁移 → 版本归一
+                    for n in post_process_loaded(&mut v) {
+                        log_to_file(&file, &n);
+                    }
                     data = v;
                     state = LoadState::Loaded;
                 }
@@ -203,7 +717,11 @@ impl Store {
         if matches!(&state, LoadState::Missing | LoadState::Corrupt { .. }) {
             match recover_from_tmp(&file) {
                 RecoverOutcome::None => {}
-                RecoverOutcome::Restored { data: d, from, backup } => {
+                RecoverOutcome::Restored { data: mut d, from, backup } => {
+                    // 恢复出来的内容同样要走一遍后处理（旧 tmp 里可能是老格式）
+                    for n in post_process_loaded(&mut d) {
+                        log_to_file(&file, &n);
+                    }
                     data = d;
                     state = LoadState::Loaded;
                     let mut msg = format!(
@@ -479,8 +997,13 @@ pub fn backup_file_path(src: &Path) -> PathBuf {
 }
 
 /// 序列化为**带 UTF-8 BOM** 的字节（C# 版依赖 BOM 读取，勿改）
+///
+/// 写盘前先走 [`normalize_for_write`]：version=1、schema_version=当前、groupOrder 双写、
+/// settings 补齐 C# 规范键。**写出的仍然是标准 JSON**（D1 的放宽只作用于读）。
 pub fn encode_store_data(data: &StoreData) -> Result<Vec<u8>, String> {
-    let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    let mut d = data.clone();
+    normalize_for_write(&mut d);
+    let json = serde_json::to_string_pretty(&d).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(json.len() + 3);
     out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     out.extend_from_slice(json.as_bytes());
@@ -714,25 +1237,23 @@ fn is_dir_writable(dir: &std::path::Path) -> bool {
 // ---------- settings 节的类型化访问（键名与 C# 版完全一致，互导兼容） ----------
 
 impl Store {
+    /// 读布尔设置项（**宽松**：字符串 "true"/"1"、数字 1/0 也认；类型不对 → 用默认值）
     pub fn s_bool(&self, key: &str, d: bool) -> bool {
-        self.data.settings.get(key).and_then(|v| v.as_bool()).unwrap_or(d)
+        self.data.settings.get(key).map(|v| json_as_bool(v, d)).unwrap_or(d)
     }
     pub fn s_set_bool(&mut self, key: &str, v: bool) {
         self.data.settings.insert(key.into(), serde_json::json!(v));
     }
+    /// 读整数设置项（**宽松**：字符串 "1" 也认；类型不对 → 用默认值）
     pub fn s_int(&self, key: &str, d: i64) -> i64 {
-        self.data.settings.get(key).and_then(|v| v.as_i64()).unwrap_or(d)
+        self.data.settings.get(key).map(|v| json_as_i64(v, d)).unwrap_or(d)
     }
     pub fn s_set_int(&mut self, key: &str, v: i64) {
         self.data.settings.insert(key.into(), serde_json::json!(v));
     }
+    /// 读字符串列表设置项（**宽松**：数组元素里的数字/布尔也转成字符串；null 元素跳过）
     pub fn s_str_list(&self, key: &str) -> Vec<String> {
-        self.data
-            .settings
-            .get(key)
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default()
+        self.data.settings.get(key).map(json_as_string_list).unwrap_or_default()
     }
     pub fn s_set_str_list(&mut self, key: &str, list: &[String]) {
         self.data.settings.insert(key.into(), serde_json::json!(list));
@@ -826,63 +1347,74 @@ impl Default for ContentCfg {
     }
 }
 
-const BOOL_KEYS: [(&str, bool); 23] = [
-    ("showIp", true),
-    ("showMask", true),
-    ("showGw", true),
-    ("showDns", true),
-    ("showMac", true),
-    ("showDown", true),
-    ("swGrouped", true),
-    ("swShowExit", true),
-    ("menuMain", true),
-    ("menuTools", true),
-    ("menuMultiPing", true),
-    ("menuMask", true),
-    ("menuPortScan", true),
-    ("menuCam", true),
-    ("menuIpScan", true),
-    ("menuWin", true),
-    ("menuNcpa", true),
-    ("menuNetSharing", true),
-    ("menuPanel", true),
-    ("menuDevMgr", true),
-    ("menuStatus", false),
-    ("menuAbout", true),
-    ("menuExit", true),
-];
+/// 一个布尔设置项（键名 / 默认值 / 取值 / 赋值）
+///
+/// 旧版是 `(&str, bool)` + load/save 里各一个大 `match *k`，末尾 `_ => {}` / `_ => continue`
+/// —— **主动吞掉漏改**：新增设置项忘了加 match 分支就静默失效、无任何提示（D3）。
+/// 现在读写访问器由宏从**字段名**一次性生成：
+/// - 键名写错 / 字段不存在 → **编译期报错**；
+/// - 新增字段忘了登记 → 由 `bool_keys_cover_all_content_cfg_fields` 测试卡住。
+#[derive(Clone, Copy)]
+pub struct BoolKey {
+    /// JSON 键名（不含前缀，实际键是 `{prefix}.{key}`）
+    pub key: &'static str,
+    /// 缺省值
+    pub default: bool,
+    /// 取值
+    pub get: fn(&ContentCfg) -> bool,
+    /// 赋值
+    pub set: fn(&mut ContentCfg, bool),
+}
+
+/// 生成布尔设置项表：`key => 字段名 : 默认值`
+///
+/// 字段名直接写进访问器闭包里 → 字段一旦改名/删除，这里立刻编译不过。
+macro_rules! bool_keys {
+    ($($key:literal => $field:ident : $def:literal),* $(,)?) => {
+        /// 全部布尔设置项（与 C# 版 `ContentSettings` 的布尔字段一一对应）
+        pub static BOOL_KEYS: &[BoolKey] = &[
+            $(BoolKey {
+                key: $key,
+                default: $def,
+                get: |c: &ContentCfg| c.$field,
+                set: |c: &mut ContentCfg, v: bool| c.$field = v,
+            }),*
+        ];
+    };
+}
+
+bool_keys! {
+    "showIp" => show_ip: true,
+    "showMask" => show_mask: true,
+    "showGw" => show_gw: true,
+    "showDns" => show_dns: true,
+    "showMac" => show_mac: true,
+    "showDown" => show_down: true,
+    "swGrouped" => sw_grouped: true,
+    "swShowExit" => sw_show_exit: true,
+    "menuMain" => menu_main: true,
+    "menuTools" => menu_tools: true,
+    "menuMultiPing" => menu_multiping: true,
+    "menuMask" => menu_mask: true,
+    "menuPortScan" => menu_portscan: true,
+    "menuCam" => menu_cam: true,
+    "menuIpScan" => menu_ipscan: true,
+    "menuWin" => menu_win: true,
+    "menuNcpa" => menu_ncpa: true,
+    "menuNetSharing" => menu_netsharing: true,
+    "menuPanel" => menu_panel: true,
+    "menuDevMgr" => menu_devmgr: true,
+    "menuStatus" => menu_status: false,
+    "menuAbout" => menu_about: true,
+    "menuExit" => menu_exit: true,
+}
 
 impl ContentCfg {
     pub fn load(st: &Store, prefix: &str) -> ContentCfg {
         let mut c = ContentCfg::default();
-        for (k, d) in BOOL_KEYS.iter() {
-            let v = st.s_bool(&format!("{}.{}", prefix, k), *d);
-            match *k {
-                "showIp" => c.show_ip = v,
-                "showMask" => c.show_mask = v,
-                "showGw" => c.show_gw = v,
-                "showDns" => c.show_dns = v,
-                "showMac" => c.show_mac = v,
-                "showDown" => c.show_down = v,
-                "swGrouped" => c.sw_grouped = v,
-                "swShowExit" => c.sw_show_exit = v,
-                "menuMain" => c.menu_main = v,
-                "menuTools" => c.menu_tools = v,
-                "menuMultiPing" => c.menu_multiping = v,
-                "menuMask" => c.menu_mask = v,
-                "menuPortScan" => c.menu_portscan = v,
-                "menuCam" => c.menu_cam = v,
-                "menuIpScan" => c.menu_ipscan = v,
-                "menuWin" => c.menu_win = v,
-                "menuNcpa" => c.menu_ncpa = v,
-                "menuNetSharing" => c.menu_netsharing = v,
-                "menuPanel" => c.menu_panel = v,
-                "menuDevMgr" => c.menu_devmgr = v,
-                "menuStatus" => c.menu_status = v,
-                "menuAbout" => c.menu_about = v,
-                "menuExit" => c.menu_exit = v,
-                _ => {}
-            }
+        for bk in BOOL_KEYS.iter() {
+            let v = st.s_bool(&format!("{}.{}", prefix, bk.key), bk.default);
+            (bk.set)(&mut c, v);
         }
         c.sw_max = st.s_int(&format!("{}.swMaxRows", prefix), 0);
         c.sw_per = st.s_int(&format!("{}.swRowsPerGroup", prefix), 0);
@@ -890,34 +1422,9 @@ impl ContentCfg {
     }
 
     pub fn save(&self, st: &mut Store, prefix: &str) {
-        for (k, _) in BOOL_KEYS.iter() {
-            let v = match *k {
-                "showIp" => self.show_ip,
-                "showMask" => self.show_mask,
-                "showGw" => self.show_gw,
-                "showDns" => self.show_dns,
-                "showMac" => self.show_mac,
-                "showDown" => self.show_down,
-                "swGrouped" => self.sw_grouped,
-                "swShowExit" => self.sw_show_exit,
-                "menuMain" => self.menu_main,
-                "menuTools" => self.menu_tools,
-                "menuMultiPing" => self.menu_multiping,
-                "menuMask" => self.menu_mask,
-                "menuPortScan" => self.menu_portscan,
-                "menuCam" => self.menu_cam,
-                "menuIpScan" => self.menu_ipscan,
-                "menuWin" => self.menu_win,
-                "menuNcpa" => self.menu_ncpa,
-                "menuNetSharing" => self.menu_netsharing,
-                "menuPanel" => self.menu_panel,
-                "menuDevMgr" => self.menu_devmgr,
-                "menuStatus" => self.menu_status,
-                "menuAbout" => self.menu_about,
-                "menuExit" => self.menu_exit,
-                _ => continue,
-            };
-            st.s_set_bool(&format!("{}.{}", prefix, k), v);
+        for bk in BOOL_KEYS.iter() {
+            let v = (bk.get)(self);
+            st.s_set_bool(&format!("{}.{}", prefix, bk.key), v);
         }
         st.s_set_int(&format!("{}.swMaxRows", prefix), self.sw_max);
         st.s_set_int(&format!("{}.swRowsPerGroup", prefix), self.sw_per);
@@ -1170,5 +1677,466 @@ mod tests {
         fs::write(&a, b"x").expect("写备份失败");
         let b = backup_file_path(&src);
         assert_ne!(a, b, "同秒内两次备份不能同名：{} / {}", a.display(), b.display());
+    }
+
+    // ---------- 宽松反序列化（D1：类型不符不该让整份文件报废） ----------
+
+    /// 解析一段 JSON（不带 BOM）成 StoreData
+    fn parse_json(json: &str) -> Result<StoreData, String> {
+        parse_store_data(json.as_bytes())
+    }
+
+    /// 把一段 JSON 写成 profiles.json 并载入（走完整 load_from 路径，含迁移）
+    fn load_json(tag: &str, json: &str) -> Store {
+        let dir = temp_dir(tag);
+        let f = dir.join("profiles.json");
+        fs::write(&f, json).expect("写测试文件失败");
+        Store::load_from(f)
+    }
+
+    #[test]
+    fn lenient_null_fields_fall_back_to_defaults() {
+        let d = parse_json(
+            r#"{"version":null,"lastAdapter":null,"startMinimized":null,"settings":null,"profiles":null,"groupOrder":null}"#,
+        )
+        .expect("全 null 字段必须仍能解析");
+        assert_eq!(d.version, 0, "null 整数应回退 0");
+        assert!(d.lastAdapter.is_empty(), "null 字符串应回退空串");
+        assert!(!d.startMinimized, "null 布尔应回退 false");
+        assert!(d.settings.is_empty(), "null settings 应回退空表");
+        assert!(d.profiles.is_empty(), "null profiles 应回退空数组");
+        assert!(d.groupOrder.is_empty(), "null groupOrder 应回退空数组");
+    }
+
+    #[test]
+    fn lenient_ips_null_becomes_empty() {
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":null}]}"#).expect("ips=null 必须能解析");
+        assert_eq!(d.profiles.len(), 1, "null 不得让整份文件报废");
+        assert!(d.profiles[0].ips.is_empty(), "ips=null 应回退空数组");
+    }
+
+    #[test]
+    fn lenient_ips_string_is_split_like_csharp() {
+        // C# 版 Profile.FromDict 专门为这种历史文件写了兼容分支（老版本/src/Profile.cs:99-104）
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":"192.168.1.1;10.0.0.1"}]}"#).expect("ips 为字符串必须能解析");
+        assert_eq!(
+            d.profiles[0].ips,
+            vec!["192.168.1.1".to_string(), "10.0.0.1".to_string()],
+            "字符串形态的 ips 必须按 ';' 拆分"
+        );
+    }
+
+    #[test]
+    fn lenient_ips_string_comma_separated() {
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":"192.168.1.1,10.0.0.1"}]}"#).expect("逗号分隔必须能解析");
+        assert_eq!(
+            d.profiles[0].ips,
+            vec!["192.168.1.1".to_string(), "10.0.0.1".to_string()],
+            "字符串形态的 ips 必须按 ',' 拆分"
+        );
+    }
+
+    #[test]
+    fn lenient_ips_array_keeps_original_order() {
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":["b","a"]}]}"#).expect("数组必须能解析");
+        assert_eq!(d.profiles[0].ips, vec!["b".to_string(), "a".to_string()], "数组形态必须原样保留顺序");
+    }
+
+    #[test]
+    fn lenient_ips_array_filters_null_and_converts_numbers() {
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":["x",null,"y",1,2]}]}"#).expect("混合元素必须能解析");
+        assert_eq!(
+            d.profiles[0].ips,
+            vec!["x".to_string(), "y".to_string(), "1".to_string(), "2".to_string()],
+            "null 元素应被过滤，数字元素应转成字符串"
+        );
+    }
+
+    #[test]
+    fn lenient_ips_wrong_type_becomes_empty() {
+        let d = parse_json(r#"{"profiles":[{"id":"a","ips":{"x":1}}]}"#).expect("对象型 ips 必须能解析");
+        assert!(d.profiles[0].ips.is_empty(), "无法解释的类型应退化为空数组，而不是让整份文件报废");
+    }
+
+    #[test]
+    fn lenient_bool_accepts_string_and_number() {
+        let d = parse_json(
+            r#"{"profiles":[
+                {"id":"a","dhcp":"true"},{"id":"b","dhcp":"1"},{"id":"c","dhcp":1},
+                {"id":"d","dhcp":"false"},{"id":"e","dhcp":"0"},{"id":"f","dhcp":0}]}"#,
+        )
+        .expect("字符串/数字布尔必须能解析");
+        assert!(d.profiles[0].dhcp, "\"true\" 应解析为 true");
+        assert!(d.profiles[1].dhcp, "\"1\" 应解析为 true");
+        assert!(d.profiles[2].dhcp, "1 应解析为 true");
+        assert!(!d.profiles[3].dhcp, "\"false\" 应解析为 false");
+        assert!(!d.profiles[4].dhcp, "\"0\" 应解析为 false");
+        assert!(!d.profiles[5].dhcp, "0 应解析为 false");
+    }
+
+    #[test]
+    fn lenient_i64_accepts_string() {
+        let d = parse_json(r#"{"version":"1","lastAdapter":123}"#).expect("字符串整数必须能解析");
+        assert_eq!(d.version, 1, "\"1\" 应解析为 1");
+        assert_eq!(d.lastAdapter, "123", "数字型字符串字段应转成字符串");
+    }
+
+    #[test]
+    fn lenient_settings_non_object_becomes_empty() {
+        let d = parse_json(r#"{"settings":[]}"#).expect("非对象 settings 必须能解析");
+        assert!(d.settings.is_empty(), "无法解释的 settings 应退化为空表");
+    }
+
+    #[test]
+    fn lenient_profiles_skips_bad_element_keeps_good() {
+        let d = parse_json(
+            r#"{"profiles":[{"id":"ok1","name":"好的"},null,[1,2],"x",{"id":123},{"id":"ok2","name":"也好"}]}"#,
+        )
+        .expect("含坏元素的 profiles 必须能解析");
+        // null / 数组 / 字符串 → 不是对象 → 跳过；{"id":123} 是对象 → 宽松保留（id 转成 "123"）
+        assert_eq!(d.profiles.len(), 3, "非对象的坏元素应被跳过，好元素必须保留，实际={}", d.profiles.len());
+        assert_eq!(d.profiles[0].id, "ok1");
+        assert_eq!(d.profiles[1].id, "123", "数字型 id 应被宽松转成字符串");
+        assert_eq!(d.profiles[2].id, "ok2");
+    }
+
+    #[test]
+    fn type_mismatch_file_does_not_enter_corrupt_chain() {
+        // 这是 D1 的核心价值：类型不符的文件绝不能进"损坏→改名留证→下次保存清空"链
+        let st = load_json(
+            "lenient-not-corrupt",
+            r#"{"version":1,"lastAdapter":"以太网","settings":{"contentFmt":3},
+                "profiles":[{"id":"a","name":"历史配置","ips":"192.168.1.1;10.0.0.1","dhcp":"false"}]}"#,
+        );
+        assert_eq!(st.state, LoadState::Loaded, "类型不符的文件必须正常载入，实际={:?}", st.state);
+        assert!(!st.write_protected(), "正常载入不得进入写保护状态");
+        assert_eq!(st.data.profiles.len(), 1, "配置条数必须保留");
+        assert_eq!(st.data.profiles[0].ips.len(), 2, "字符串形态的 ips 必须被拆分保留");
+        assert!(!st.data.profiles[0].dhcp, "\"false\" 必须解析为 false");
+    }
+
+    #[test]
+    fn truly_broken_json_still_enters_corrupt_chain() {
+        // 放宽只针对"类型不符"，真正的语法错误仍然必须走损坏流程（保护原文件）
+        let st = load_json("lenient-still-corrupt", "{ this is not json ");
+        assert!(matches!(st.state, LoadState::Corrupt { .. }), "语法错误仍须判定为损坏，实际={:?}", st.state);
+    }
+
+    // ---------- schema 版本机制（D2） ----------
+
+    #[test]
+    fn written_version_is_one_and_carries_schema_version() {
+        let dir = temp_dir("schema-write");
+        let st = store_of(&dir, sample_data(1));
+        st.save().expect("保存应成功");
+        let raw = fs::read(dir.join("profiles.json")).expect("读回文件失败");
+        let v: serde_json::Value = serde_json::from_slice(&raw[3..]).expect("回读 JSON 失败");
+        assert_eq!(v["version"], 1, "version 必须写成 1（与 C# 版 Store.ToDict() 一致），不能是 0");
+        assert_eq!(v["schema_version"], SCHEMA_VERSION, "必须写出 schema_version");
+    }
+
+    #[test]
+    fn old_schema_version_is_migrated_and_normalized() {
+        let st = load_json("schema-migrate", r#"{"version":0,"schema_version":0,"profiles":[]}"#);
+        assert_eq!(st.state, LoadState::Loaded);
+        assert_eq!(st.data.schema_version, SCHEMA_VERSION, "迁移后 schema_version 必须置为当前值");
+        assert_eq!(st.data.version, FILE_FORMAT_VERSION, "迁移后 version 必须归一为 1");
+    }
+
+    #[test]
+    fn future_schema_version_is_not_downgraded() {
+        let st = load_json("schema-future", r#"{"version":1,"schema_version":99,"profiles":[]}"#);
+        assert_eq!(st.state, LoadState::Loaded, "高版本文件必须照常载入");
+        assert_eq!(st.data.schema_version, 99, "高于当前支持的版本号必须原样保留，不能谎报成当前版本");
+    }
+
+    #[test]
+    fn schema_migration_is_additive_only() {
+        // 老文件里 C# 独有/未知键必须原样保留（加法式迁移：只补不删）
+        let st = load_json(
+            "schema-additive",
+            r#"{"version":1,"schema_version":0,"profiles":[],"settings":{"contentFmt":3,"someUnknownKey":"keep me"}}"#,
+        );
+        assert_eq!(
+            st.data.settings.get("someUnknownKey").and_then(|v| v.as_str()),
+            Some("keep me"),
+            "未知键必须原样保留，迁移只能加不能删"
+        );
+    }
+
+    // ---------- C# 三代 settings 迁移（D3） ----------
+
+    #[test]
+    fn cs_migration_remaps_content_numbers() {
+        // 旧编码（contentFmt=0）：悬停 0=详情 1=快速切换 2=快捷入口
+        // 新编码（contentFmt=3）：0=配置切换 1=网卡详情 2=快捷入口
+        let st = load_json(
+            "cs-migrate-num",
+            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":1,"leftContent":2,"rightContent":0},"profiles":[]}"#,
+        );
+        assert_eq!(st.content_of(0), 0, "旧 1=快速切换 应迁到新 0=配置切换，实际={}", st.content_of(0));
+        assert_eq!(st.content_of(1), 0, "旧 2=快速切换 应迁到新 0=配置切换，实际={}", st.content_of(1));
+        assert_eq!(st.content_of(2), 0, "右键旧编号与本版一致，应保持 0，实际={}", st.content_of(2));
+    }
+
+    #[test]
+    fn cs_migration_keeps_detail_and_entry_mapping() {
+        // 旧 0=详情 → 新 1=详情；旧 2=快捷入口 → 新 2=快捷入口
+        let st = load_json(
+            "cs-migrate-num2",
+            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":0},"profiles":[]}"#,
+        );
+        assert_eq!(st.content_of(0), 1, "旧 0=详情 应迁到新 1=网卡详情，实际={}", st.content_of(0));
+
+        let st2 = load_json(
+            "cs-migrate-num3",
+            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":2},"profiles":[]}"#,
+        );
+        assert_eq!(st2.content_of(0), 2, "旧 2=快捷入口 应迁到新 2=快捷入口，实际={}", st2.content_of(0));
+    }
+
+    #[test]
+    fn cs_migration_merges_prefixed_hidden_nics() {
+        // 第 2 代：没有全局 hiddenNics → 从 hover./left./right. 前缀合并
+        let st = load_json(
+            "cs-migrate-hidden",
+            r#"{"version":1,"settings":{"contentFmt":3,"hover.hiddenNics":["虚拟网卡 1"],"left.hiddenNics":["虚拟网卡 2"],"right.hiddenNics":[]},"profiles":[]}"#,
+        );
+        assert_eq!(
+            st.hidden_nics(),
+            vec!["虚拟网卡 1".to_string(), "虚拟网卡 2".to_string()],
+            "各动作前缀下的隐藏网卡必须合并到全局名单，实际={:?}",
+            st.hidden_nics()
+        );
+    }
+
+    #[test]
+    fn cs_migration_moves_unprefixed_legacy_keys() {
+        // 第 3 代：没有 hover.showIp → 从无前缀旧式键迁移
+        let st = load_json(
+            "cs-migrate-legacy",
+            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":1,
+                "showIp":true,"showMask":false,"showGw":true,
+                "hoverIpOnly":true,
+                "leftShowMain":false,"leftShowExit":true},"profiles":[]}"#,
+        );
+        let hover = ContentCfg::load(&st, "hover");
+        assert!(hover.show_ip, "无前缀 showIp 应迁到 hover.showIp");
+        assert!(!hover.show_mask, "无前缀 showMask=false 应迁到 hover.showMask");
+        assert!(!hover.show_gw, "hoverIpOnly=true 应把其余显示项全关");
+        let left = ContentCfg::load(&st, "left");
+        assert!(!left.menu_main, "无前缀 leftShowMain 应迁到 left.menuMain");
+        assert!(left.menu_exit, "无前缀 leftShowExit 应迁到 left.menuExit");
+    }
+
+    #[test]
+    fn cs_migration_sets_content_fmt_to_three() {
+        let st = load_json("cs-migrate-fmt", r#"{"version":1,"settings":{"contentFmt":0},"profiles":[]}"#);
+        assert_eq!(
+            st.data.settings.get("contentFmt").and_then(|v| v.as_i64()),
+            Some(3),
+            "迁移后 contentFmt 必须置为 3（与 C# 版一致），否则 C# 侧还会再迁一次"
+        );
+    }
+
+    #[test]
+    fn cs_migration_is_idempotent() {
+        // 迁过一次之后再迁，值不得再变（否则每次启动都会漂移）
+        let st = load_json("cs-migrate-idem", r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":1},"profiles":[]}"#);
+        let once = st.content_of(0);
+        let mut d = st.data.clone();
+        migrate_cs_settings(&mut d.settings);
+        let st2 = store_of(&temp_dir("cs-migrate-idem2"), d);
+        assert_eq!(st2.content_of(0), once, "重复迁移不得改变已迁移的编号");
+        assert_eq!(st2.data.settings.get("contentFmt").and_then(|v| v.as_i64()), Some(3));
+    }
+
+    #[test]
+    fn cs_migration_notes_are_logged() {
+        let mut d = StoreData::default();
+        d.settings.insert("contentFmt".into(), serde_json::json!(0));
+        d.settings.insert("hoverContent".into(), serde_json::json!(1));
+        let notes = migrate_cs_settings(&mut d.settings);
+        assert!(
+            notes.iter().any(|n| n.contains("v1 格式迁移到 v3")),
+            "迁移必须留下可读的日志说明，实际={:?}",
+            notes
+        );
+    }
+
+    #[test]
+    fn csharp_written_file_is_readable() {
+        // 一份"C# 版写出来的"文件（含 hiddenNics / menuStatus 等 C# 保留键）
+        let st = load_json(
+            "cs-written",
+            r#"{"version":1,"lastAdapter":"以太网","startMinimized":true,
+                "settings":{"contentFmt":3,"hoverContent":1,"leftContent":2,"rightContent":0,
+                    "hiddenNics":["蓝牙 网络连接"],"hover.showIp":true,"hover.showMask":true,
+                    "left.menuMain":true,"right.menuStatus":false},
+                "profiles":[{"id":"abc123","group":"办公","name":"公司","adapter":"以太网",
+                    "ips":["192.168.1.10"],"mask":"255.255.255.0","gateway":"192.168.1.1",
+                    "dns1":"","dns2":"","note":"","lastUsed":"2026-01-01 10:00","dhcp":false}]}"#,
+        );
+        assert_eq!(st.state, LoadState::Loaded);
+        assert_eq!(st.data.profiles.len(), 1, "配置条数必须正确");
+        assert_eq!(st.data.profiles[0].name, "公司");
+        assert_eq!(st.hidden_nics(), vec!["蓝牙 网络连接".to_string()], "C# 写的 hiddenNics 必须读得到");
+        assert_eq!(st.data.lastAdapter, "以太网");
+        assert!(st.data.startMinimized, "C# 写的 startMinimized=true 必须读得到");
+    }
+
+    #[test]
+    fn written_json_keeps_csharp_readable_shape() {
+        // 互导契约回归护栏：C# 版 Store.ApplyDict / TraySettings.FromDict / Profile.FromDict
+        // 按固定键名取数据，键一丢就静默读成默认值（这是"已实测跑通的双向互导"的底线）。
+        let dir = temp_dir("cs-shape");
+        let mut d = sample_data(1);
+        d.groupOrder = vec!["测试组".into()];
+        let st = store_of(&dir, d);
+        st.save().expect("保存应成功");
+        let raw = fs::read(dir.join("profiles.json")).expect("读回文件失败");
+        let v: serde_json::Value = serde_json::from_slice(&raw[3..]).expect("回读 JSON 失败");
+        let obj = v.as_object().expect("根必须是对象");
+        for k in ["version", "lastAdapter", "startMinimized", "settings", "profiles"] {
+            assert!(obj.contains_key(k), "C# 认的顶层键 {} 不能丢，实际={:?}", k, obj.keys().collect::<Vec<_>>());
+        }
+        let s = v["settings"].as_object().expect("settings 必须是对象");
+        for k in ["contentFmt", "hoverContent", "leftContent", "rightContent"] {
+            assert!(s.contains_key(k), "C# 认的 settings 键 {} 不能丢，实际={:?}", k, s.keys().collect::<Vec<_>>());
+        }
+        assert_eq!(s["contentFmt"], 3, "contentFmt 必须是 3（C# 期望的格式标记）");
+        let p = v["profiles"][0].as_object().expect("profile 必须是对象");
+        for k in [
+            "id",
+            "group",
+            "name",
+            "adapter",
+            "ips",
+            "mask",
+            "gateway",
+            "dns1",
+            "dns2",
+            "note",
+            "lastUsed",
+            "dhcp",
+        ] {
+            assert!(p.contains_key(k), "C# 认的 profile 键 {} 不能丢", k);
+        }
+        assert!(p["ips"].is_array(), "ips 必须是数组（C# 按 IEnumerable 读）");
+        assert!(p["dhcp"].is_boolean(), "dhcp 必须是布尔（C# 只认 bool）");
+    }
+
+    // ---------- groupOrder 影子键（D7） ----------
+
+    #[test]
+    fn group_order_is_written_to_both_top_level_and_shadow() {
+        let dir = temp_dir("group-shadow");
+        let mut d = sample_data(2);
+        d.groupOrder = vec!["测试组B".into(), "测试组A".into()];
+        let st = store_of(&dir, d);
+        st.save().expect("保存应成功");
+        let raw = fs::read(dir.join("profiles.json")).expect("读回文件失败");
+        let v: serde_json::Value = serde_json::from_slice(&raw[3..]).expect("回读 JSON 失败");
+        assert_eq!(v["groupOrder"][0], "测试组B", "顶层 groupOrder 必须保留");
+        assert_eq!(
+            v["settings"][SHADOW_GROUP_ORDER_KEY][0], "测试组B",
+            "影子键 settings.rust.groupOrder 必须同时写入，实际={}",
+            v["settings"]
+        );
+    }
+
+    #[test]
+    fn shadow_key_restores_group_order_when_top_level_lost() {
+        let st = load_json(
+            "group-shadow-restore",
+            r#"{"version":1,"settings":{"contentFmt":3,"rust.groupOrder":["B","A"]},
+                "profiles":[{"id":"1","group":"A"},{"id":"2","group":"B"}]}"#,
+        );
+        assert_eq!(
+            st.data.groupOrder,
+            vec!["B".to_string(), "A".to_string()],
+            "顶层 groupOrder 丢失时必须能用影子键恢复，实际={:?}",
+            st.data.groupOrder
+        );
+        // 恢复后 groups() 的顺序也应跟着影子键走
+        assert_eq!(st.groups(), vec!["B".to_string(), "A".to_string()], "分组顺序必须按恢复出来的影子键排列");
+    }
+
+    #[test]
+    fn top_level_group_order_is_used_when_no_shadow() {
+        let st = load_json(
+            "group-no-shadow",
+            r#"{"version":1,"groupOrder":["B","A"],"settings":{"contentFmt":3},
+                "profiles":[{"id":"1","group":"A"},{"id":"2","group":"B"}]}"#,
+        );
+        assert_eq!(st.data.groupOrder, vec!["B".to_string(), "A".to_string()], "没有影子键时必须用顶层值");
+    }
+
+    // ---------- BOOL_KEYS 完整性（D3） ----------
+
+    #[test]
+    fn bool_keys_count_matches_content_cfg_bool_fields() {
+        // ContentCfg 共 25 个字段，其中 sw_max / sw_per 是整数 → 布尔字段 23 个
+        assert_eq!(
+            BOOL_KEYS.len(),
+            23,
+            "BOOL_KEYS 必须覆盖 ContentCfg 的全部 23 个布尔字段；新增布尔字段忘了登记 → 该设置项静默失效"
+        );
+    }
+
+    #[test]
+    fn bool_keys_roundtrip_every_field() {
+        let dir = temp_dir("bool-keys");
+        let mut st = store_of(&dir, StoreData::default());
+        // 全 false
+        let mut c = ContentCfg::default();
+        for bk in BOOL_KEYS.iter() {
+            (bk.set)(&mut c, false);
+        }
+        c.save(&mut st, "hover");
+        let back = ContentCfg::load(&st, "hover");
+        for bk in BOOL_KEYS.iter() {
+            assert!(!(bk.get)(&back), "布尔项 {} 存读往返后必须仍是 false", bk.key);
+        }
+        // 全 true（menuStatus 的默认值是 false，必须能被显式写成 true）
+        let mut c2 = ContentCfg::default();
+        for bk in BOOL_KEYS.iter() {
+            (bk.set)(&mut c2, true);
+        }
+        c2.save(&mut st, "right");
+        let back2 = ContentCfg::load(&st, "right");
+        for bk in BOOL_KEYS.iter() {
+            assert!((bk.get)(&back2), "布尔项 {} 存读往返后必须仍是 true", bk.key);
+        }
+    }
+
+    // ---------- 配置内容校验（P1-4） ----------
+
+    #[test]
+    fn profile_content_valid_rejects_bad_values() {
+        let mut p = Profile::default();
+        p.ips = vec!["999.999.999.999".into()];
+        assert!(!profile_content_valid(&p), "非法 IP 必须被判为不合法");
+        p.ips = vec!["192.168.1.10".into()];
+        p.mask = "255.255.255.0".into();
+        assert!(profile_content_valid(&p), "正常静态配置必须通过校验");
+        p.mask = "255.0.255.0".into();
+        assert!(!profile_content_valid(&p), "非法掩码（高位不连续）必须被判为不合法");
+        p.mask = "255.255.255.0".into();
+        p.gateway = "abc".into();
+        assert!(!profile_content_valid(&p), "非法网关必须被判为不合法");
+        p.gateway = "192.168.1.1".into();
+        p.dns1 = "1.1.1.1;坏地址".into();
+        assert!(!profile_content_valid(&p), "非法 DNS 必须被判为不合法");
+        p.dns1 = "223.5.5.5;119.29.29.29".into();
+        assert!(profile_content_valid(&p), "多 DNS 用分号分隔应通过校验");
+    }
+
+    #[test]
+    fn profile_content_valid_allows_dhcp_without_mask() {
+        let mut p = Profile::default();
+        p.dhcp = true;
+        p.mask = "".into();
+        assert!(profile_content_valid(&p), "DHCP 配置不校验掩码");
     }
 }

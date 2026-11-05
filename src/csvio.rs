@@ -90,7 +90,9 @@ pub fn row_to_profile(r: &[String]) -> Option<Profile> {
     p.name = g(1);
     p.adapter = g(2);
     p.ips = r[3].split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    p.mask = g(4);
+    // 掩码列为空时补默认值（与 C# 版 Profile.Mask 的初值 "255.255.255.0" 一致）：
+    // 否则静态配置会带着空掩码进 netsh，应用时才炸。
+    p.mask = if g(4).is_empty() { "255.255.255.0".into() } else { g(4) };
     p.gateway = g(5);
     p.dns1 = g(6);
     p.dns2 = g(7);
@@ -157,5 +159,55 @@ mod tests {
         let rows = parse_csv(&format!("{}\r\na,b,c,d,e,f,g,h,i\r\n", CSV_HEADER));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "分组");
+    }
+
+    /// 往返：DHCP 配置 + 多 IP + 中文分组名（含逗号）
+    #[test]
+    fn csv_roundtrip_with_dhcp_multi_ip_and_chinese_group() {
+        let mut p = Profile::default();
+        p.group = "生产网络,东区".into(); // 中文 + 逗号（要加引号转义）
+        p.name = "机房A".into();
+        p.adapter = "以太网 2".into();
+        p.ips = vec!["192.168.1.10".into(), "10.1.1.10".into()];
+        p.mask = "255.255.255.0".into();
+        p.gateway = "192.168.1.1".into();
+        p.dns1 = "223.5.5.5".into();
+        p.note = "备注,带逗号".into();
+        p.dhcp = false;
+
+        let mut d = Profile::default();
+        d.group = "自动获取".into();
+        d.name = "DHCP 配置".into();
+        d.adapter = "WLAN".into();
+        d.dhcp = true;
+
+        let csv = profiles_to_csv(&[p.clone(), d.clone()]);
+        let rows = parse_csv(&csv);
+        assert_eq!(rows.len(), 3, "表头 + 2 行数据，实际={}", rows.len());
+
+        let back = row_to_profile(&rows[1]).expect("第 1 行应能解析");
+        assert_eq!(back.group, "生产网络,东区", "含逗号的中文分组名必须原样还原");
+        assert_eq!(back.name, "机房A");
+        assert_eq!(back.adapter, "以太网 2");
+        assert_eq!(back.ips, vec!["192.168.1.10".to_string(), "10.1.1.10".to_string()], "多 IP 必须完整还原");
+        assert_eq!(back.mask, "255.255.255.0");
+        assert_eq!(back.gateway, "192.168.1.1");
+        assert_eq!(back.dns1, "223.5.5.5");
+        assert_eq!(back.note, "备注,带逗号");
+        assert!(!back.dhcp, "静态配置导入后不能变成 DHCP");
+
+        let back_dhcp = row_to_profile(&rows[2]).expect("第 2 行应能解析");
+        assert!(back_dhcp.dhcp, "IP 列为空必须还原成 DHCP 配置");
+        assert!(back_dhcp.ips.is_empty(), "DHCP 配置不应带 IP");
+        assert_eq!(back_dhcp.group, "自动获取");
+    }
+
+    /// 掩码列为空时补默认值（与 C# 版一致），避免静态配置带空掩码进 netsh
+    #[test]
+    fn csv_empty_mask_falls_back_to_default() {
+        let rows = parse_csv("分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注\r\n组,名,以太网,192.168.1.10,,,,,\r\n");
+        let p = row_to_profile(&rows[1]).expect("应能解析");
+        assert_eq!(p.mask, "255.255.255.0", "掩码列留空必须补默认值");
+        assert!(!p.dhcp);
     }
 }
