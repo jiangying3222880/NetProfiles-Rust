@@ -1601,9 +1601,16 @@ unsafe fn do_ping_gw() {
         MessageBoxW(ui().hwnd, w("当前配置没有填网关").as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
         return;
     }
-    let msg = match netinfo::ping(&gw) {
-        Some(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
-        None => format!("网关 {} 不可达", gw),
+    // 网关可能是域名：ping_host 内部先解析成 IPv4 再 ping，
+    // 解析不了会单独给出提示（旧实现静默退回到 ping.exe 子进程，
+    // 两套实现的判定口径不一样，会出现"多 Ping 说通、主界面说不通"）。
+    let msg = match netinfo::ping_host(&gw, 1000) {
+        netinfo::PingOutcome::Reachable(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
+        netinfo::PingOutcome::Unreachable => format!("网关 {} 不可达", gw),
+        netinfo::PingOutcome::Unresolvable(why) => format!(
+            "网关 {} 无法解析成 IPv4 地址。\n\n{}\n\n请在编辑区填写网关的 IPv4 地址（如 192.168.1.1）。",
+            gw, why
+        ),
     };
     MessageBoxW(ui().hwnd, w(&msg).as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
 }
@@ -1620,7 +1627,9 @@ unsafe fn do_probe() {
         );
         return;
     }
-    let _ = netinfo::ping(&ip);
+    // 先 ping 一下把 IP 塞进 ARP 缓存（后面的 arp -a 才查得到）。
+    // 走原生 IcmpSendEcho：与"多 Ping"是同一套实现，判定口径一致。
+    let _ = netinfo::icmp_ping(&ip, 1000);
     // arp 必须用绝对路径（防同名 exe 劫持）；匹配按第一列精确比对，
     // 子串匹配会把 .1 命中到 .10/.1xx 行，还会命中"接口:"头部行
     let out = std::process::Command::new(crate::netinfo::sys_exe("arp.exe"))
