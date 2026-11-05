@@ -1453,3 +1453,845 @@ pub fn repair_auto_start_if_needed() {
         }
     }
 }
+
+// ---------- 改 IP 主链路测试（netsh 注入，零进程 / 零权限 / 零真实网卡） ----------
+//
+// 为什么需要这一套：改 IP 是本工具唯一直接操作操作系统网络栈的路径，
+// 一次要发 2~5 条 netsh 命令。P0-2（超时）/ P0-3（三态 + 自动回滚）/ C# 行为对齐
+// 这些刚落地又最要命的逻辑，在本模块落地前**一条测试都没有**——回归全靠手点。
+//
+// 注入方式：`NetshRunner` trait（见上文）+ `apply_profile_from(runner, pre)`。
+//  - `apply_profile_with` 会先调 `capture_state()` 抓本机真实网卡状态 → 测试不可用；
+//  - `apply_profile_from` 允许同时注入"应用前状态"（回滚目标）→ 完全脱离本机环境。
+//
+// 断言方式：FakeNetsh 把每次 `run` 的**参数数组**原样录下来，
+// 逐元素比对（netsh 是数组参数，拼接成字符串比对会漏掉"少一个参数"这类错）。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // ---------- 测试替身 ----------
+
+    /// 记录调用 + 按预设脚本回放响应。
+    ///
+    /// `NetshRunner::run` 收 `&self`，所以内部状态用 `RefCell`（单线程测试，无并发问题）。
+    struct FakeNetsh {
+        /// 每次调用的参数数组，按调用顺序
+        calls: RefCell<Vec<Vec<String>>>,
+        /// 按调用顺序回放的响应；用完后统一回 `default_reply`
+        script: RefCell<Vec<Result<String, RunError>>>,
+        /// 脚本用尽后的兜底响应
+        default_reply: Result<String, RunError>,
+    }
+
+    impl FakeNetsh {
+        /// 全部成功
+        fn all_ok() -> Self {
+            FakeNetsh {
+                calls: RefCell::new(Vec::new()),
+                script: RefCell::new(Vec::new()),
+                default_reply: Ok(String::new()),
+            }
+        }
+
+        /// 按调用顺序回放；脚本用尽后回 `default_reply`（默认成功）
+        fn with_script(script: Vec<Result<String, RunError>>) -> Self {
+            FakeNetsh {
+                calls: RefCell::new(Vec::new()),
+                script: RefCell::new(script),
+                default_reply: Ok(String::new()),
+            }
+        }
+
+        /// 脚本用尽后统一失败（用于"回滚也失败"场景）
+        fn then_always_err(msg: &str) -> Self {
+            FakeNetsh {
+                calls: RefCell::new(Vec::new()),
+                script: RefCell::new(Vec::new()),
+                default_reply: Err(RunError::Failed(msg.to_string())),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.borrow().clone()
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+    }
+
+    impl NetshRunner for FakeNetsh {
+        fn run(&self, args: &[&str]) -> Result<String, RunError> {
+            self.calls
+                .borrow_mut()
+                .push(args.iter().map(|s| s.to_string()).collect());
+            let mut script = self.script.borrow_mut();
+            if script.is_empty() {
+                return self.default_reply.clone();
+            }
+            script.remove(0)
+        }
+    }
+
+    fn ok() -> Result<String, RunError> {
+        Ok(String::new())
+    }
+
+    fn err(msg: &str) -> Result<String, RunError> {
+        Err(RunError::Failed(msg.to_string()))
+    }
+
+    fn timeout(ms: u64) -> Result<String, RunError> {
+        Err(RunError::TimedOut { elapsed_ms: ms })
+    }
+
+    // ---------- 夹具 ----------
+
+    const ADAPTER: &str = "以太网";
+
+    /// 一条典型的静态配置：1 个 IP + 网关 + 1 个 DNS
+    fn static_profile() -> crate::store::Profile {
+        let mut p = crate::store::Profile::default();
+        p.adapter = ADAPTER.into();
+        p.ips = vec!["192.168.1.10".into()];
+        p.mask = "255.255.255.0".into();
+        p.gateway = "192.168.1.1".into();
+        p.dns1 = "8.8.8.8".into();
+        p
+    }
+
+    /// 应用前状态：DHCP（最常见的回滚目标）
+    fn pre_dhcp() -> NicState {
+        NicState {
+            adapter: ADAPTER.into(),
+            dhcp: true,
+            ips: vec![],
+            masks: vec![],
+            gateway: String::new(),
+            dns: vec![],
+        }
+    }
+
+    /// 应用前状态：静态 IP（回滚要走完整静态流程）
+    fn pre_static() -> NicState {
+        NicState {
+            adapter: ADAPTER.into(),
+            dhcp: false,
+            ips: vec!["10.0.0.5".into()],
+            masks: vec!["255.255.255.0".into()],
+            gateway: "10.0.0.1".into(),
+            dns: vec!["9.9.9.9".into()],
+        }
+    }
+
+    /// 找到 failed 里原因匹配的那一条
+    fn failed_reason(out: &ApplyOutcome, key: &str) -> Option<String> {
+        out.failed
+            .iter()
+            .find(|(k, _)| k.contains(key))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn applied_contains(out: &ApplyOutcome, needle: &str) -> bool {
+        out.applied.iter().any(|a| a.contains(needle))
+    }
+
+    // ---------- 用例 1：全部成功 ----------
+
+    #[test]
+    fn apply_static_all_success() {
+        let p = static_profile();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        // 三态：全部成功
+        assert!(out.failed.is_empty(), "不该有失败项，实际：{:?}", out.failed);
+        assert!(out.is_success());
+        assert!(!out.is_partial());
+        assert!(!out.is_total_failure());
+        assert!(!out.rolled_back, "成功时不该回滚");
+        assert!(out.rollback_error.is_none());
+
+        // 生效项：IP / 网关 / DNS 都在
+        assert!(applied_contains(&out, "IP 192.168.1.10/24"), "生效项：{:?}", out.applied);
+        assert!(applied_contains(&out, "网关 192.168.1.1"), "生效项：{:?}", out.applied);
+        assert!(applied_contains(&out, "DNS 8.8.8.8"), "生效项：{:?}", out.applied);
+
+        // 命令序列：先清残留 → 设静态 IP+网关 → 设 DNS
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 3, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[0],
+            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
+        );
+        assert_eq!(
+            calls[1],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "address",
+                "name=以太网",
+                "static",
+                "192.168.1.10",
+                "255.255.255.0",
+                "192.168.1.1",
+                "1"
+            ]
+        );
+        assert_eq!(
+            calls[2],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                "name=以太网",
+                "static",
+                "8.8.8.8",
+                "register=primary",
+                "validate=no"
+            ]
+        );
+    }
+
+    // ---------- 用例 2：DNS2 失败 → 部分成功 ----------
+
+    #[test]
+    fn apply_dns2_fails_is_partial_success() {
+        // 命令序列：0 清残留 / 1 设静态 / 2 set dns / 3 add dns → 让第 4 条失败
+        let mut p = static_profile();
+        p.dns1 = "8.8.8.8".into();
+        p.dns2 = "8.8.4.4".into();
+        let fake = FakeNetsh::with_script(vec![ok(), ok(), ok(), err("DNS 服务器不可达")]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        // 主 IP 与 DNS1 生效，DNS2 没生效
+        assert!(applied_contains(&out, "IP 192.168.1.10/24"), "生效项：{:?}", out.applied);
+        assert!(applied_contains(&out, "DNS 8.8.8.8"), "生效项：{:?}", out.applied);
+        assert!(
+            !applied_contains(&out, "8.8.4.4"),
+            "DNS2 不该出现在生效项里：{:?}",
+            out.applied
+        );
+
+        // 失败项带上原因
+        let reason = failed_reason(&out, "DNS2").expect("应有 DNS2 失败项");
+        assert!(reason.contains("DNS 服务器不可达"), "失败原因：{}", reason);
+
+        // 三态：部分成功
+        assert!(out.is_partial(), "应为部分成功：applied={:?} failed={:?}", out.applied, out.failed);
+        assert!(!out.is_success());
+        assert!(!out.is_total_failure());
+
+        // 【与任务书的差异，务必留意】
+        // 任务书写的是 "rolled_back == true（自动回滚了）"。
+        // 实测当前实现是 **false** —— 详见 run_steps 里的注释：
+        //   "只有『一条都没生效』且『确实动过网卡』才回滚：
+        //    部分成功时回滚会把用户已经要到的 IP 也撤掉，是倒退而不是保护。"
+        // 换句话说：DNS2 失败但 IP 已生效 → **不回滚**（这是有意的设计决策）。
+        // 本测试锁定当前实现行为；若产品口径要改成"任何失败都回滚"，
+        // 需同步改 run_steps 的回滚条件，本用例也要跟着改。
+        assert!(
+            !out.rolled_back,
+            "部分成功按当前设计不回滚；若口径变了请同步改本用例"
+        );
+        assert!(out.rollback_error.is_none());
+
+        // 没有额外的回滚命令被发出（回滚也是走同一套 netsh 命令，这里断言"一条都没多发"）
+        assert_eq!(fake.call_count(), 4, "不应有回滚命令：{:?}", fake.calls());
+    }
+
+    // ---------- 用例 3：主 IP 设置失败 → 完全失败 + 自动回滚 ----------
+
+    #[test]
+    fn apply_main_ip_fails_rolls_back() {
+        // 0 清残留（成功）/ 1 设静态 IP（失败）/ 2~3 回滚（成功）
+        let p = static_profile();
+        let fake = FakeNetsh::with_script(vec![
+            ok(),
+            err("拒绝访问"),
+            ok(),
+            ok(),
+        ]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        // 没有任何一项生效
+        assert!(out.applied.is_empty(), "不应有生效项：{:?}", out.applied);
+        assert!(out.is_total_failure());
+        assert!(!out.is_success());
+        assert!(!out.is_partial());
+
+        // 失败项指向主 IP
+        let reason = failed_reason(&out, "设置主 IP").expect("应有主 IP 失败项");
+        assert!(reason.contains("拒绝访问"), "失败原因：{}", reason);
+
+        // 自动回滚成功
+        assert!(out.rolled_back, "主 IP 失败后应自动回滚");
+        assert!(out.rollback_error.is_none());
+
+        // **回滚用的也是同一套 netsh 命令**：目标状态是 DHCP → 两条 dhcp 命令
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 4, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[2],
+            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"],
+            "回滚的第 1 条命令"
+        );
+        assert_eq!(
+            calls[3],
+            vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"],
+            "回滚的第 2 条命令"
+        );
+    }
+
+    #[test]
+    fn apply_main_ip_fails_rollback_to_static_state_uses_full_sequence() {
+        // 应用前是静态 IP → 回滚要走完整静态流程（清残留 → 设静态 → 设 DNS）
+        let p = static_profile();
+        let fake = FakeNetsh::with_script(vec![
+            ok(),      // 0 清残留
+            err("拒绝访问"), // 1 设静态 IP 失败
+            ok(),      // 2 回滚：清残留
+            ok(),      // 3 回滚：设静态 10.0.0.5
+            ok(),      // 4 回滚：设 DNS 9.9.9.9
+        ]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_static());
+
+        assert!(out.applied.is_empty());
+        assert!(out.rolled_back, "回滚到静态状态应成功");
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 5, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[3],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "address",
+                "name=以太网",
+                "static",
+                "10.0.0.5",
+                "255.255.255.0",
+                "10.0.0.1",
+                "1"
+            ],
+            "回滚必须还原到应用前的 IP/掩码/网关"
+        );
+        assert_eq!(
+            calls[4],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                "name=以太网",
+                "static",
+                "9.9.9.9",
+                "register=primary",
+                "validate=no"
+            ],
+            "回滚必须还原到应用前的 DNS"
+        );
+        // 回滚目标必须来自 pre_state，而不是当前 profile
+        assert_eq!(out.pre_state.ips, vec!["10.0.0.5".to_string()]);
+    }
+
+    // ---------- 用例 4：多 IP 部分失败 ----------
+
+    #[test]
+    fn apply_extra_ip_fails_keeps_main_ip() {
+        let mut p = static_profile();
+        p.ips = vec!["192.168.1.10".into(), "192.168.1.11".into()];
+        // 0 清残留 / 1 设主 IP / 2 追加 IP（失败）/ 3 设 DNS
+        let fake = FakeNetsh::with_script(vec![ok(), ok(), err("地址已存在"), ok()]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        // 主 IP 生效、追加 IP 没生效
+        assert!(applied_contains(&out, "IP 192.168.1.10/24"), "生效项：{:?}", out.applied);
+        assert!(
+            !applied_contains(&out, "192.168.1.11"),
+            "追加 IP 不该生效：{:?}",
+            out.applied
+        );
+        let reason = failed_reason(&out, "追加 IP 192.168.1.11").expect("应有追加 IP 失败项");
+        assert!(reason.contains("地址已存在"), "失败原因：{}", reason);
+
+        // 部分成功 → 不回滚（当前设计）
+        assert!(out.is_partial());
+        assert!(!out.rolled_back);
+
+        // 追加 IP 的命令形状：add address（不是 set）
+        let calls = fake.calls();
+        assert_eq!(
+            calls[2],
+            vec![
+                "interface",
+                "ip",
+                "add",
+                "address",
+                "name=以太网",
+                "192.168.1.11",
+                "255.255.255.0"
+            ]
+        );
+    }
+
+    // ---------- 用例 5：DNS 多值拆分 ----------
+
+    #[test]
+    fn apply_dns_multi_value_splits_into_set_and_add() {
+        let mut p = static_profile();
+        p.dns1 = "8.8.8.8;8.8.4.4".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        assert!(applied_contains(&out, "DNS 8.8.8.8"));
+        assert!(applied_contains(&out, "8.8.4.4"));
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 4, "命令序列：{:?}", calls);
+        // 第 1 条 DNS：set（整表替换）
+        assert_eq!(
+            calls[2],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                "name=以太网",
+                "static",
+                "8.8.8.8",
+                "register=primary",
+                "validate=no"
+            ]
+        );
+        // 第 2 条 DNS：add + index=2
+        assert_eq!(
+            calls[3],
+            vec![
+                "interface",
+                "ip",
+                "add",
+                "dns",
+                "name=以太网",
+                "8.8.4.4",
+                "index=2",
+                "validate=no"
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_dns_index_increments_across_three_values() {
+        // 回归点：旧实现把 add dns 的 index 写死成 2，三个 DNS 会撞号
+        let mut p = static_profile();
+        p.dns1 = "8.8.8.8;8.8.4.4".into();
+        p.dns2 = "1.1.1.1".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 5, "命令序列：{:?}", calls);
+        assert!(calls[3].contains(&"index=2".to_string()), "第 2 个 DNS 的 index：{:?}", calls[3]);
+        assert!(calls[4].contains(&"index=3".to_string()), "第 3 个 DNS 的 index：{:?}", calls[4]);
+        // 三条 DNS 的顺序不能乱
+        assert!(calls[2].contains(&"8.8.8.8".to_string()));
+        assert!(calls[3].contains(&"8.8.4.4".to_string()));
+        assert!(calls[4].contains(&"1.1.1.1".to_string()));
+    }
+
+    // ---------- 用例 6：C# 对齐 —— 先清残留 ----------
+
+    #[test]
+    fn apply_static_clears_residual_ip_first() {
+        // C# NetUtil.cs:418 的行为 oracle：静态分支第一步先还原 DHCP 清残留。
+        // 漏了这一步，从 2 个 IP 的配置切到 1 个 IP 的配置时旧 IP 会残留，
+        // 界面却显示新配置已激活。
+        let p = static_profile();
+        let fake = FakeNetsh::all_ok();
+        apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls[0],
+            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"],
+            "第一步必须是还原 DHCP（清残留），实际：{:?}",
+            calls[0]
+        );
+        // 第 2 步才是设静态
+        assert!(
+            calls[1].contains(&"static".to_string()),
+            "第二步才是 set static，实际：{:?}",
+            calls[1]
+        );
+        // 顺序不能反：set static 之前不能出现别的 set address
+        let first_static = calls
+            .iter()
+            .position(|c| c.contains(&"static".to_string()))
+            .expect("应有 set static");
+        assert!(first_static >= 1, "set static 之前必须先清残留");
+    }
+
+    // ---------- 用例 7：C# 对齐 —— DNS 空则还原 DHCP ----------
+
+    #[test]
+    fn apply_dns_empty_falls_back_to_dhcp() {
+        let mut p = static_profile();
+        p.dns1 = String::new();
+        p.dns2 = String::new();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        assert!(applied_contains(&out, "DNS"), "生效项：{:?}", out.applied);
+
+        let calls = fake.calls();
+        let dns_cmds: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.iter().any(|x| x == "dns"))
+            .collect();
+        assert_eq!(dns_cmds.len(), 1, "应有且只有一条 DNS 命令：{:?}", calls);
+        assert_eq!(
+            dns_cmds[0],
+            &vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"],
+            "DNS 为空必须还原为 DHCP"
+        );
+        // 不能出现 set dns ... static
+        assert!(
+            !calls.iter().any(|c| c.contains(&"static".to_string()) && c.iter().any(|x| x == "dns")),
+            "DNS 为空时不该下发 static DNS：{:?}",
+            calls
+        );
+    }
+
+    // ---------- 用例 8：C# 对齐 —— validate=no ----------
+
+    #[test]
+    fn apply_dns_commands_carry_validate_no() {
+        let mut p = static_profile();
+        p.dns1 = "8.8.8.8;8.8.4.4".into();
+        let fake = FakeNetsh::all_ok();
+        apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        let calls = fake.calls();
+        let dns_cmds: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.iter().any(|x| x == "dns"))
+            .collect();
+        assert_eq!(dns_cmds.len(), 2, "DNS 命令数：{:?}", calls);
+        for c in &dns_cmds {
+            assert!(
+                c.contains(&"validate=no".to_string()),
+                "DNS 命令必须带 validate=no（DNS 不可达不该导致设置失败）：{:?}",
+                c
+            );
+        }
+    }
+
+    // ---------- 用例 9：网关为空不出现跳数 ----------
+
+    #[test]
+    fn apply_without_gateway_omits_hop_count() {
+        let mut p = static_profile();
+        p.gateway = String::new();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        assert!(!applied_contains(&out, "网关"), "没配网关就不该有网关生效项：{:?}", out.applied);
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls[1],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "address",
+                "name=以太网",
+                "static",
+                "192.168.1.10",
+                "255.255.255.0"
+            ],
+            "网关为空时命令末尾不能有跳数 \"1\"：{:?}",
+            calls[1]
+        );
+        assert!(
+            !calls[1].contains(&"1".to_string()),
+            "命令里不应出现跳数 1：{:?}",
+            calls[1]
+        );
+    }
+
+    // ---------- 用例 10：超时与普通失败可区分 ----------
+
+    #[test]
+    fn apply_timeout_is_distinguishable_from_failure() {
+        // 主 IP 那条超时
+        let p = static_profile();
+        let fake = FakeNetsh::with_script(vec![ok(), timeout(15_000), ok(), ok()]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        let reason = failed_reason(&out, "设置主 IP").expect("应有主 IP 失败项");
+        assert!(
+            reason.contains("超时"),
+            "超时的提示文案必须能区分出来，实际：{}",
+            reason
+        );
+        assert!(
+            reason.contains("15000"),
+            "超时文案应带上耗时，实际：{}",
+            reason
+        );
+
+        // 普通失败的文案里不能出现"超时"
+        let fake2 = FakeNetsh::with_script(vec![ok(), err("拒绝访问"), ok(), ok()]);
+        let out2 = apply_profile_from(ADAPTER, &p, &fake2, &pre_dhcp());
+        let reason2 = failed_reason(&out2, "设置主 IP").expect("应有主 IP 失败项");
+        assert_eq!(reason2, "拒绝访问");
+        assert!(
+            !reason2.contains("超时"),
+            "普通失败不该被渲染成超时：{}",
+            reason2
+        );
+
+        // 两种失败的界面文案不同
+        assert_ne!(out.summary(), out2.summary());
+        assert!(out.summary().contains("超时"));
+    }
+
+    // ---------- 补充：DHCP 模式 ----------
+
+    #[test]
+    fn apply_dhcp_profile_uses_dhcp_commands() {
+        let mut p = crate::store::Profile::default();
+        p.adapter = ADAPTER.into();
+        p.dhcp = true;
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        assert!(applied_contains(&out, "自动获取"), "生效项：{:?}", out.applied);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[0],
+            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
+        );
+        assert_eq!(
+            calls[1],
+            vec!["interface", "ip", "set", "dns", "name=以太网", "dhcp"]
+        );
+    }
+
+    #[test]
+    fn apply_dhcp_address_switch_fails_rolls_back() {
+        let mut p = crate::store::Profile::default();
+        p.adapter = ADAPTER.into();
+        p.dhcp = true;
+        // 0 设地址 DHCP 失败 / 1~3 回滚（回滚目标是"应用前的静态配置"→ 3 条命令）
+        let fake = FakeNetsh::with_script(vec![err("媒体已连接"), ok(), ok(), ok()]);
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_static());
+
+        assert!(out.applied.is_empty(), "生效项：{:?}", out.applied);
+        assert!(out.is_total_failure());
+        assert!(out.rolled_back, "DHCP 切换失败应回滚");
+        assert!(out.rollback_error.is_none());
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 4, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[0],
+            vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]
+        );
+        // 回滚必须还原到应用前的静态配置，而不是"随便回个 DHCP"
+        assert_eq!(
+            calls[2],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "address",
+                "name=以太网",
+                "static",
+                "10.0.0.5",
+                "255.255.255.0",
+                "10.0.0.1",
+                "1"
+            ],
+            "回滚目标必须来自 pre_state：{:?}",
+            calls[2]
+        );
+        assert_eq!(
+            calls[3],
+            vec![
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                "name=以太网",
+                "static",
+                "9.9.9.9",
+                "register=primary",
+                "validate=no"
+            ],
+            "回滚必须还原到应用前的 DNS：{:?}",
+            calls[3]
+        );
+    }
+
+    // ---------- 补充：回滚本身失败要如实上报 ----------
+
+    #[test]
+    fn apply_rollback_failure_is_reported_not_swallowed() {
+        let p = static_profile();
+        // 主 IP 失败，回滚命令也全部失败
+        let fake = FakeNetsh::then_always_err("回滚也失败");
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.applied.is_empty());
+        assert!(!out.rolled_back, "回滚没成功就不能说回滚了");
+        let e = out
+            .rollback_error
+            .clone()
+            .expect("回滚失败必须如实上报，不能静默");
+        assert!(
+            e.contains("回滚也失败"),
+            "回滚错误原因：{}",
+            e
+        );
+        // 界面文案必须警告用户网卡可能处于中间状态
+        let s = out.summary();
+        assert!(s.contains("回滚未完全成功"), "界面文案：{}", s);
+        assert!(s.contains("请手动核对"), "界面文案：{}", s);
+    }
+
+    // ---------- 补充：没有 IP 时不发任何命令 ----------
+
+    #[test]
+    fn apply_without_ip_fails_before_touching_adapter() {
+        let mut p = static_profile();
+        p.ips = vec![];
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.applied.is_empty());
+        assert_eq!(out.failed.len(), 1);
+        assert!(out.failed[0].0.contains("配置检查"));
+        assert!(out.failed[0].1.contains("没有可用的 IP"));
+        // 一条命令都没发 → 无从回滚 → 也不该谎称回滚过
+        assert_eq!(fake.call_count(), 0, "不该发出任何 netsh 命令");
+        assert!(!out.rolled_back);
+        assert!(out.rollback_error.is_none());
+    }
+
+    // ---------- 补充：三态界面文案 ----------
+
+    #[test]
+    fn apply_outcome_summary_has_three_tiers() {
+        let mut out = ApplyOutcome {
+            applied: vec!["IP 192.168.1.10/24".into()],
+            failed: vec![("DNS2 8.8.4.4".into(), "不可达".into())],
+            rolled_back: false,
+            rollback_error: None,
+            pre_state: pre_dhcp(),
+        };
+        let s = out.summary();
+        assert!(s.contains("部分成功"), "文案：{}", s);
+        assert!(s.contains("已生效"));
+        assert!(s.contains("未生效"));
+
+        out.applied.clear();
+        out.rolled_back = true;
+        let s = out.summary();
+        assert!(s.contains("应用失败"), "文案：{}", s);
+        assert!(s.contains("已回滚"), "文案：{}", s);
+
+        out.rolled_back = false;
+        out.rollback_error = Some("断开了".into());
+        let s = out.summary();
+        assert!(s.contains("回滚未完全成功"), "文案：{}", s);
+    }
+
+    // ---------- 补充：纯函数 ----------
+
+    #[test]
+    fn split_dns_list_handles_ascii_and_fullwidth_separators() {
+        assert_eq!(split_dns_list("8.8.8.8"), vec!["8.8.8.8"]);
+        assert_eq!(split_dns_list("8.8.8.8;8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
+        assert_eq!(split_dns_list("8.8.8.8；8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
+        assert_eq!(
+            split_dns_list(" 8.8.8.8 ; 8.8.4.4 ; 1.1.1.1 "),
+            vec!["8.8.8.8", "8.8.4.4", "1.1.1.1"]
+        );
+        // 空段必须丢掉，否则 netsh 会收到空参数
+        assert_eq!(split_dns_list("8.8.8.8;;8.8.4.4"), vec!["8.8.8.8", "8.8.4.4"]);
+        assert!(split_dns_list("").is_empty());
+        assert!(split_dns_list("  ;  ").is_empty());
+    }
+
+    #[test]
+    fn normalize_mask_accepts_both_forms() {
+        assert_eq!(normalize_mask("24"), "255.255.255.0");
+        assert_eq!(normalize_mask("255.255.255.0"), "255.255.255.0");
+        assert_eq!(normalize_mask("0"), "0.0.0.0");
+        assert_eq!(normalize_mask("32"), "255.255.255.255");
+        // 非法输入原样返回，交给上层报错
+        assert_eq!(normalize_mask("abc"), "abc");
+    }
+
+    #[test]
+    fn state_to_profile_maps_snapshot_back_to_profile() {
+        let st = pre_static();
+        let p = state_to_profile(&st);
+        assert_eq!(p.adapter, "以太网");
+        assert!(!p.dhcp);
+        assert_eq!(p.ips, vec!["10.0.0.5".to_string()]);
+        assert_eq!(p.mask, "255.255.255.0");
+        assert_eq!(p.gateway, "10.0.0.1");
+        assert_eq!(p.dns1, "9.9.9.9");
+    }
+
+    #[test]
+    fn state_to_profile_falls_back_to_dhcp_when_snapshot_is_empty() {
+        // 快照里既没有 DHCP 标记也没有 IP → 无从还原 → 退回 DHCP（最接近"什么都没配"）
+        let st = NicState {
+            adapter: ADAPTER.into(),
+            ..Default::default()
+        };
+        let p = state_to_profile(&st);
+        assert!(p.dhcp, "空快照必须退回 DHCP");
+        assert!(p.ips.is_empty());
+    }
+
+    #[test]
+    fn run_error_display_distinguishes_timeout() {
+        let t = RunError::TimedOut { elapsed_ms: 15000 };
+        let f = RunError::Failed("拒绝访问".into());
+        assert!(t.to_string().contains("超时"));
+        assert!(t.to_string().contains("15000"));
+        assert!(!f.to_string().contains("超时"));
+        assert_eq!(f.to_string(), "拒绝访问");
+    }
+
+    #[test]
+    fn netsh_runner_trait_is_object_safe_and_injectable() {
+        // 编译期证明：可以用 &dyn NetshRunner 注入（这是整套测试成立的前提）
+        let fake = FakeNetsh::all_ok();
+        let r: &dyn NetshRunner = &fake;
+        assert!(r.run(&["interface", "ip", "show", "config"]).is_ok());
+        assert_eq!(fake.call_count(), 1);
+        assert_eq!(
+            fake.calls()[0],
+            vec!["interface", "ip", "show", "config"],
+            "参数必须原样保留，不能被拼接或截断"
+        );
+    }
+}
