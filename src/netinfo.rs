@@ -201,13 +201,32 @@ pub fn registry_adapters() -> Vec<(String, String)> {
             if hidden {
                 continue;
             }
-            if !out.iter().any(|(n, _)| n == &name) {
-                out.push((name, pnp));
-            }
+            out.push((name, pnp));
         }
         RegCloseKey(hroot);
-        out
+        dedup_by_name(out)
     }
+}
+
+/// 按连接名去重（保留**首次出现**的那条）。
+///
+/// 旧实现是 `out.iter().any(|(n, _)| n == &name)` 的 O(n²) 线性扫描。
+/// 这段代码在托盘刷新定时器里每 8 秒跑一次 —— 网卡数量少（<20）时影响有限，
+/// 但它属于"白烧 CPU、且随时可能被复制到更热的路径上"的那类债，
+/// 换成 HashSet 后是 O(n)。语义完全不变：保留第一次出现的条目。
+///
+/// 单独抽成纯函数是为了能写单元测试 —— `registry_adapters()` 依赖注册表，
+/// CI 上没有稳定的网卡环境可断言。
+pub fn dedup_by_name(items: Vec<(String, String)>) -> Vec<(String, String)> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut out: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for (name, pnp) in items {
+        if seen.insert(name.clone()) {
+            out.push((name, pnp));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -479,6 +498,91 @@ fn exe_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+// ---------- 子进程树清理（Windows Job Object） ----------
+
+/// 子进程用的 Job Object 句柄。
+///
+/// 解决的问题（P0-7b）：用户 Ctrl+C 或用任务管理器强杀主进程时，
+/// 已经拉起来的 `netsh` 子进程**会活下来**，继续改网卡配置。
+/// 用户看到的现象是"我明明把程序关了，网卡却还在被改动"——
+/// 对一个改网络配置的工具来说这是很糟糕的。
+///
+/// 解法：把子进程放进一个 Job Object，并设 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。
+/// 主进程一旦死亡（无论正常退出还是被强杀），内核会关闭该 Job 的最后一个句柄，
+/// 于是**整棵子进程树被系统结束**。
+///
+/// 已知局限：`std::process::Command` 不是用 `CREATE_SUSPENDED` 起的，
+/// 子进程可能在 `AssignProcessToJobObject` 落地之前就已经派生了孙进程，
+/// 存在极小的竞态窗口（理论上是毫秒级）。
+/// 对 netsh 无实际影响 —— netsh 不派生孙进程。
+///
+/// 另一个已知限制：Job Object 是**进程级**的，一个 Job 只能关联一棵进程树，
+/// 所以每次 spawn 都新建一个 Job（netsh 调用频率低，成本可接受）。
+struct ChildJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl ChildJob {
+    /// 新建一个"主进程一死就带走整棵树"的 Job。
+    /// 失败返回 None（调用方降级为"不用 Job 也能跑"，不能因此让 netsh 跑不起来）。
+    fn create() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                // 设不了 KILL_ON_JOB_CLOSE 的 Job 没有意义，直接扔掉
+                CloseHandle(h);
+                return None;
+            }
+            Some(ChildJob { handle: h })
+        }
+    }
+
+    /// 把一个已经跑起来的进程挂进这个 Job。
+    ///
+    /// 失败（例如本进程自己就在一个不允许嵌套的 Job 里）返回 false：
+    /// 这时只是失去"主进程死了自动收尸"的能力，**不影响 netsh 正常执行**。
+    fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe { AssignProcessToJobObject(self.handle, process) != 0 }
+    }
+
+    /// 结束 Job 里的整棵进程树（超时中止用）。
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        // 关句柄即触发 KILL_ON_JOB_CLOSE：
+        //   - 正常路径：子进程已退出，这里只是回收句柄
+        //   - 异常/超时路径：子进程还活着，关句柄顺手把它带走
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
 /// 启动子进程并带超时执行，返回 (退出码是否成功, 原始输出字节)。
 ///
 /// 超时后强制 kill 子进程并回收管道线程。
@@ -486,8 +590,11 @@ fn exe_name(path: &str) -> &str {
 /// 关键点：stdout / stderr 必须由两个独立线程读干净 —— 子进程输出超过管道缓冲
 /// （Windows 默认 4KB）后会阻塞在 write()，主线程此时再 `try_wait()` 永远等不到退出，
 /// 这是"加了超时反而更糟"的经典管道死锁。绝不能用 `wait_with_output()`（它同样没有超时）。
+///
+/// P0-7b：子进程会被挂进一个 Job Object，主进程被杀时整棵子进程树跟着结束。
 fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u8>), RunError> {
     use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -495,6 +602,19 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
     cmd.args(args).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| RunError::Failed(format!("启动 {} 失败: {}", exe_name(exe), e)))?;
     let pid = child.id();
+
+    // P0-7b：把子进程收进 Job Object，主进程一死整棵树跟着结束。
+    // Job 建不起来 / 挂不上去都只降级为"没有兜底"，不能因此让 netsh 跑不起来。
+    let job = ChildJob::create();
+    if let Some(j) = &job {
+        if !j.assign(child.as_raw_handle()) {
+            crate::util::log_line(&format!(
+                "[{}] 子进程未能挂入 Job Object（{} 将失去「主进程被杀时自动收尸」的兜底）",
+                crate::util::now_stamp(),
+                exe_name(exe)
+            ));
+        }
+    }
 
     // 两个管道各起一个读线程，避免写满管道后子进程阻塞在 write()
     let mut so = child.stdout.take();
@@ -521,7 +641,14 @@ fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u
             Ok(None) => {
                 let elapsed = start.elapsed().as_millis() as u64;
                 if elapsed >= timeout_ms {
-                    let _ = child.kill();
+                    // 有 Job 时整棵树一起结束（子进程可能派生了孙进程）；
+                    // 没有 Job 才退回只杀直接子进程。
+                    match &job {
+                        Some(j) => j.terminate(),
+                        None => {
+                            let _ = child.kill();
+                        }
+                    }
                     let _ = child.wait();
                     // 管道线程最多再等 300ms 收尾；不无限等（孙进程持有管道时可能收不干净）
                     let deadline = Instant::now() + Duration::from_millis(300);
@@ -800,10 +927,13 @@ fn run_steps(
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match runner.run(&arg_refs) {
         Ok(_) => {
+            // mask_to_bits 返回 Option：None = 掩码非法，Some(0) = **合法的 /0**。
+            // 旧写法是 `Some(b) if b > 0`，把 /0 和非法一起抹成"没有前缀"，
+            // 于是 /0 的网卡看起来像"掩码没设"。这里按 Option 的语义分开处理。
             let bits = crate::tools::mask_to_bits(&mask);
             applied.push(match bits {
-                Some(b) if b > 0 => format!("IP {}/{}", ip, b),
-                _ => format!("IP {}", ip),
+                Some(b) => format!("IP {}/{}", ip, b),
+                None => format!("IP {}", ip),
             });
             if !p.gateway.is_empty() {
                 applied.push(format!("网关 {}", p.gateway));
@@ -983,30 +1113,74 @@ pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
     }
 }
 
-/// Ping（返回毫秒，失败 None）
-pub fn ping(host: &str) -> Option<u32> {
-    // 防参数注入：目标不允许以 "-" 开头（否则可被解析成 ping 的选项，如 -t 导致无限运行）
-    if host.trim().starts_with('-') {
+/// Ping 的三态结果。
+///
+/// 旧实现只有一个 `Option<u32>`，"域名解析不了"和"目标不可达"被混成同一个 None，
+/// 界面上只能显示"不可达"—— 用户填了个错域名，会以为自己网络有问题。
+/// 现在把"解析不了"单独拎出来，界面才能给出可操作的提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PingOutcome {
+    /// 可达，耗时毫秒
+    Reachable(u32),
+    /// 目标合法（IPv4 或能解析的域名）但没有回应
+    Unreachable,
+    /// 目标无法解析成 IPv4 地址（格式非法 / 域名解析失败），附原因
+    Unresolvable(String),
+}
+
+/// 域名 → 第一个 IPv4 地址（解析失败返回 None）。
+///
+/// 用 `ToSocketAddrs` 走系统解析器（getaddrinfo），不自己实现 DNS：
+/// 域名可能是内网域名、可能有 hosts 记录、可能要走 NRPT 规则 ——
+/// 自己解析等于把这些全丢。
+pub fn resolve_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let host = host.trim();
+    if host.is_empty() {
+        // 空串会被 getaddrinfo 当成本机名解析（实测能返回本机 IP），必须挡住
         return None;
     }
-    let out = std::process::Command::new(sys_exe("ping.exe"))
-        .args(["-n", "1", "-w", "1000", host])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    let text = crate::util::os_bytes_to_string(&out.stdout);
-    if text.contains("TTL=") {
-        // "时间=12ms" 或 "time<1ms" 或 "time=12ms"
-        for seg in text.split(['=', '<', ' ']) {
-            if let Ok(v) = seg.trim_end_matches("ms").parse::<u32>() {
-                if seg.ends_with("ms") {
-                    return Some(v);
-                }
-            }
+    // (host, port) 形式的 ToSocketAddrs：端口填 0，只用它的主机解析部分
+    let addrs = (host, 0u16).to_socket_addrs().ok()?;
+    // 只要第一个 IPv4：IcmpSendEcho 只吃 IPv4 地址，IPv6 走不了这条路
+    for a in addrs {
+        if let SocketAddr::V4(v4) = a {
+            // SocketAddrV4::ip() 返回 &Ipv4Addr（指向 socket 内部），这里要拷出来
+            return Some(*v4.ip());
         }
-        Some(0)
-    } else {
-        None
+    }
+    None
+}
+
+/// Ping 一个目标（IPv4 字面量或域名），返回三态结果。
+///
+/// 统一走 `icmp_ping`（`IcmpSendEcho`）—— 旧实现另起一套 `ping.exe` 子进程，
+/// 两套实现的判定口径不一样（子进程版靠文本里有没有 "TTL="，原生版看 ICMP 状态码），
+/// 会出现"多 Ping 说通、主界面说不通"的自相矛盾。现在只留原生这一套。
+///
+/// 超时固定 1000ms（与旧 `ping.exe -w 1000` 一致）。
+pub fn ping_host(host: &str, timeout_ms: u32) -> PingOutcome {
+    let host = host.trim();
+    if host.is_empty() {
+        return PingOutcome::Unresolvable("目标为空".into());
+    }
+    // 防参数注入 / 防误判：目标不允许以 "-" 开头
+    //（历史行为：ping.exe 会把 "-t" 解析成"持续 ping"选项）
+    if host.starts_with('-') {
+        return PingOutcome::Unresolvable("目标不能以 '-' 开头".into());
+    }
+    let ip = match crate::tools::parse_ipv4(host) {
+        Some(_) => host.to_string(),
+        None => match resolve_ipv4(host) {
+            Some(v4) => v4.to_string(),
+            None => {
+                return PingOutcome::Unresolvable(format!("不是合法的 IPv4 地址，且域名解析失败：{}", host));
+            }
+        },
+    };
+    match icmp_ping(&ip, timeout_ms) {
+        Some(ms) => PingOutcome::Reachable(ms),
+        None => PingOutcome::Unreachable,
     }
 }
 
@@ -1058,10 +1232,9 @@ pub fn nic_summary(n: &NicInfo) -> String {
     }
     let mut s = n.ips[0].clone();
     if let Some(m) = n.masks.first() {
+        // Some(0) 是合法的 /0，不能当成"没有前缀"抹掉（None 才是拿不到/非法）
         if let Some(bits) = crate::tools::mask_to_bits(m) {
-            if bits > 0 {
-                s = format!("{}/{}", s, bits);
-            }
+            s = format!("{}/{}", s, bits);
         }
     }
     s
@@ -2121,5 +2294,146 @@ mod tests {
         assert!(r.run(&["interface", "ip", "show", "config"]).is_ok());
         assert_eq!(fake.call_count(), 1);
         assert_eq!(fake.calls()[0], vec!["interface", "ip", "show", "config"], "参数必须原样保留，不能被拼接或截断");
+    }
+
+    // ---------- P1-10a：网卡去重（O(n²) → HashSet） ----------
+
+    #[test]
+    fn dedup_by_name_keeps_first_occurrence() {
+        // 注册表里同一个连接名可能出现多条（换驱动/重装网卡会留下重复条目）。
+        // 旧实现是 O(n²) 线性扫描，语义是"保留第一次出现的那条"。
+        let items = vec![
+            ("以太网".to_string(), "USB\\VID_1&PID_1".to_string()),
+            ("以太网 2".to_string(), "USB\\VID_2&PID_2".to_string()),
+            ("以太网".to_string(), "USB\\VID_3&PID_3".to_string()),
+            ("以太网 2".to_string(), "USB\\VID_4&PID_4".to_string()),
+        ];
+        let out = dedup_by_name(items);
+        assert_eq!(out.len(), 2, "重名网卡必须被去掉：{:?}", out);
+        assert_eq!(out[0].0, "以太网");
+        assert_eq!(out[1].0, "以太网 2");
+        // 关键：保留的是**第一次**出现的那条（PnP ID 不是后出现的那条）
+        assert_eq!(out[0].1, "USB\\VID_1&PID_1", "必须保留首次出现的条目");
+        assert_eq!(out[1].1, "USB\\VID_2&PID_2", "必须保留首次出现的条目");
+    }
+
+    #[test]
+    fn dedup_by_name_preserves_order() {
+        // 去重不能改变顺序（界面下拉顺序 = 注册表枚举顺序）
+        let items = vec![
+            ("B".to_string(), "1".to_string()),
+            ("A".to_string(), "2".to_string()),
+            ("B".to_string(), "3".to_string()),
+            ("C".to_string(), "4".to_string()),
+        ];
+        let names: Vec<String> = dedup_by_name(items).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["B".to_string(), "A".to_string(), "C".to_string()], "去重后顺序必须不变");
+    }
+
+    #[test]
+    fn dedup_by_name_handles_empty_and_no_dupes() {
+        assert!(dedup_by_name(Vec::new()).is_empty(), "空输入应返回空");
+        let one = vec![("以太网".to_string(), "x".to_string())];
+        assert_eq!(dedup_by_name(one).len(), 1, "无重名时原样返回");
+    }
+
+    // ---------- P1-11：ping 双实现统一（域名解析路径） ----------
+
+    #[test]
+    fn resolve_ipv4_rejects_empty_host() {
+        // 空串会被 getaddrinfo 当成"本机名"解析出本机 IP（实测如此），
+        // 必须在这里挡住，否则空网关会被 ping 成"可达"。
+        assert!(resolve_ipv4("").is_none(), "空目标不能被解析成本机地址");
+        assert!(resolve_ipv4("   ").is_none(), "纯空白不能被解析成本机地址");
+    }
+
+    #[test]
+    fn resolve_ipv4_resolves_literal_loopback() {
+        let v4 = resolve_ipv4("127.0.0.1").expect("回环地址必须能解析");
+        assert_eq!(v4.to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn resolve_ipv4_fails_fast_on_garbage_host() {
+        // 这些串在 getaddrinfo 层就被拒（实测 0~2ms 返回，不走 DNS 查询），
+        // 所以这个用例离线可跑、不会拖慢 CI。
+        for bad in ["999.999.999.999", "a..b", "bad host"] {
+            assert!(resolve_ipv4(bad).is_none(), "{} 不该被解析成 IPv4", bad);
+        }
+    }
+
+    #[test]
+    fn ping_host_reports_unresolvable_instead_of_unreachable() {
+        // 关键：域名解析不了 ≠ 目标不可达。旧实现只有一个 Option，
+        // 两者混在一起，用户填错域名时会被告知"网关不可达"，
+        // 于是去查网络、查防火墙 —— 而真实原因只是域名写错了。
+        match ping_host("999.999.999.999", 200) {
+            PingOutcome::Unresolvable(why) => assert!(!why.is_empty(), "必须给出失败原因"),
+            other => panic!("解析失败必须报 Unresolvable，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_host_rejects_option_like_target() {
+        // 防参数注入：目标以 '-' 开头（ping 的 -t 等选项）必须被挡住
+        match ping_host("-t", 200) {
+            PingOutcome::Unresolvable(why) => assert!(why.contains('-'), "错误信息应说明原因：{}", why),
+            other => panic!("以 '-' 开头的目标必须被拒，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_host_reports_empty_target() {
+        match ping_host("   ", 200) {
+            PingOutcome::Unresolvable(_) => {}
+            other => panic!("空目标必须报 Unresolvable，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_outcome_distinguishes_three_states() {
+        // 三态语义：可达 / 不可达 / 解析不了，界面要能分别给出不同文案
+        assert_ne!(PingOutcome::Reachable(12), PingOutcome::Unreachable, "可达与不可达必须可区分");
+        assert_ne!(
+            PingOutcome::Unreachable,
+            PingOutcome::Unresolvable("x".into()),
+            "不可达与解析不了必须可区分"
+        );
+    }
+
+    // ---------- P1-12d：/0 掩码在执行层不被误判 ----------
+
+    #[test]
+    fn mask_to_bits_zero_prefix_is_legal() {
+        // 回归点：/0 是合法掩码（Some(0)），None 才是非法
+        assert_eq!(crate::tools::mask_to_bits("0.0.0.0"), Some(0), "/0 是合法掩码");
+        assert_eq!(crate::tools::mask_to_bits("0"), Some(0), "/0 是合法掩码");
+        assert_eq!(crate::tools::mask_to_bits("255.255.255.0"), Some(24));
+        assert_eq!(crate::tools::mask_to_bits("255.0.255.0"), None, "非连续掩码非法");
+    }
+
+    #[test]
+    fn apply_with_zero_mask_reports_prefix_zero() {
+        // 旧写法 `Some(b) if b > 0` 把 /0 渲染成"IP x.x.x.x"（看着像没掩码）。
+        // 现在按 Option 语义分开处理：Some(0) 也要显示 /0。
+        let mut p = static_profile();
+        p.mask = "0".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+        assert!(out.failed.is_empty(), "不该有失败项：{:?}", out.failed);
+        assert!(
+            applied_contains(&out, "IP 192.168.1.10/0"),
+            "/0 必须原样显示前缀 0，实际生效项：{:?}",
+            out.applied
+        );
+    }
+
+    #[test]
+    fn nic_summary_keeps_zero_prefix() {
+        let mut n = NicInfo::default();
+        n.name = "以太网".into();
+        n.ips = vec!["192.168.1.5".into()];
+        n.masks = vec!["0.0.0.0".into()];
+        assert_eq!(nic_summary(&n), "192.168.1.5/0", "/0 必须保留，不能显示成没有前缀");
     }
 }

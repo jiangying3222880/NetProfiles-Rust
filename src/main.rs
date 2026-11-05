@@ -111,6 +111,7 @@ mod traytip;
 mod udpprobe;
 mod ui_main;
 mod util;
+mod version;
 
 use crate::util::w;
 use std::mem::zeroed;

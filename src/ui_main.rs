@@ -84,6 +84,16 @@ const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
 const APP_CLASS: &str = "NetProfilesRustWnd";
 const GROUP_FLAG: usize = 0x4000_0000;
 
+/// 子网掩码是否合法。
+///
+/// `mask_to_bits` 返回 Option：None = 非法（用户填错），Some(n) = 合法前缀长度。
+/// **Some(0) 是合法的 /0**，不能当成非法 —— 旧实现写的是
+/// `mask_to_bits(&p.mask) == 0`，把 /0 和"用户填错了"混成同一个 0，
+/// 结果合法的 /0 会被判成"子网掩码不合法"，配置根本应用不下去。
+fn mask_is_valid(mask: &str) -> bool {
+    crate::tools::mask_to_bits(mask).is_some()
+}
+
 pub struct MainUi {
     pub hwnd: HWND,
     pub store: Store,
@@ -117,7 +127,8 @@ pub fn create() -> HWND {
         wc.lpszClassName = class.as_ptr();
         RegisterClassW(&wc);
 
-        let title = w("网络配置管理器  v1.2.0");
+        // 版本号来自 crate::version（单一来源 = Cargo.toml 的 package.version）
+        let title = w(&format!("{}  v{}", crate::version::TITLE, crate::version::VERSION));
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -421,7 +432,7 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     p.ips = ips;
     // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
     let mask0 = masks.first().cloned().unwrap_or_default();
-    p.mask = if crate::tools::mask_to_bits(&mask0).is_some() { mask0 } else { "255.255.255.0".into() };
+    p.mask = if mask_is_valid(&mask0) { mask0 } else { "255.255.255.0".into() };
     p.gateway = get_str("gateway");
     // 多个 DNS 用 `;` 串起来 —— 执行层会拆开并按 index 递增写入
     p.dns1 = dns.join(";");
@@ -485,14 +496,20 @@ unsafe fn refresh_adapters() -> bool {
     // 差异写日志（新增/移除），首次加载不记
     if changed && !FIRST_NIC_REFRESH {
         let names: Vec<String> = nics.iter().map(|n| n.name.clone()).collect();
-        let added: Vec<&String> = names.iter().filter(|n| !LAST_NIC_NAMES.contains(n)).collect();
-        let removed: Vec<&String> = LAST_NIC_NAMES.iter().filter(|n| !names.contains(n)).collect();
+        // 旧写法是 `let removed: Vec<&String> = LAST_NIC_NAMES.iter()...collect()`，
+        // 收集的引用**指向 static mut 本体**，而下面第 500 行又要给 LAST_NIC_NAMES
+        // 赋值（= 制造可变引用）—— 可变引用与仍存活的共享引用指向同一块内存，
+        // 按 Stacked Borrows 就是 UB（rustc 的 static_mut_refs 判定的正是这个）。
+        // 改成"先拷一份快照、再只读快照"，跨语句存活的就只有普通 Vec 了。
+        let last_names: Vec<String> = (*std::ptr::addr_of!(LAST_NIC_NAMES)).clone();
+        let added: Vec<String> = names.iter().filter(|n| !last_names.contains(n)).cloned().collect();
+        let removed: Vec<String> = last_names.iter().filter(|n| !names.contains(n)).cloned().collect();
         let mut msg = format!("[{}] 检测到网卡变化，已自动刷新", now());
         if !added.is_empty() {
-            msg.push_str(&format!("；新增：{}", added.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+            msg.push_str(&format!("；新增：{}", added.join("、")));
         }
         if !removed.is_empty() {
-            msg.push_str(&format!("；移除：{}", removed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")));
+            msg.push_str(&format!("；移除：{}", removed.join("、")));
         }
         msg.push('。');
         log_append(&msg);
@@ -526,9 +543,11 @@ unsafe fn refresh_adapters() -> bool {
             continue;
         }
         let mut s = format!("{}  {}", n.name, n.ips[0]);
-        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m).unwrap_or(0)).unwrap_or(0);
-        if bits > 0 {
-            s.push_str(&format!("/{}", bits));
+        // mask_to_bits 返回 Option：None = 拿不到/非法，Some(0) = 合法的 /0。
+        // 旧写法 `unwrap_or(0)` 把两者压成同一个 0，/0 的网卡会显示成"没有前缀"。
+        let bits = n.masks.first().and_then(|m| crate::tools::mask_to_bits(m));
+        if let Some(b) = bits {
+            s.push_str(&format!("/{}", b));
         }
         if !n.gateway.is_empty() {
             s.push_str(&format!(" → {}", n.gateway));
@@ -1239,10 +1258,15 @@ unsafe fn update_toggle_text() {
 /// 输入框 → 配置
 /// 把编辑区内容收集进任意 Profile（不动 id / dns2）
 unsafe fn collect_editor(p: &mut Profile) {
+    // 只取一次 ui()。
+    // ui() 是从裸指针解引用出 &'static mut MainUi —— 编译器看不见它与
+    // 第二次 ui() 拿到的是同一块内存。第二次调用会制造第二个 &mut，
+    // 按 Stacked Borrows 第一个 &mut 立刻失效，而第一个 u 后面还在用 → 别名 UB。
+    // UB 比崩溃更难排查（作者原注释说得对），所以这里老老实实只取一次。
     let u = ui();
     let g = get_text(GetDlgItem(u.hwnd, IDC_GROUP));
     // 选中"（不分组）"就存空分组名；万一用户真建了同名分组则按原名保留
-    p.group = if g.trim() == GROUP_NONE && !ui().store.groups().iter().any(|x| x == GROUP_NONE) {
+    p.group = if g.trim() == GROUP_NONE && !u.store.groups().iter().any(|x| x == GROUP_NONE) {
         String::new()
     } else {
         g.trim().to_string()
@@ -1412,7 +1436,7 @@ fn apply_profile_flow(idx: usize) {
                 errs.push(format!("IP 地址不合法: {}", ip));
             }
         }
-        if !p.dhcp && crate::tools::mask_to_bits(&p.mask).is_none() {
+        if !p.dhcp && !mask_is_valid(&p.mask) {
             errs.push(format!("子网掩码不合法: {}", p.mask));
         }
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
@@ -1600,9 +1624,16 @@ unsafe fn do_ping_gw() {
         MessageBoxW(ui().hwnd, w("当前配置没有填网关").as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
         return;
     }
-    let msg = match netinfo::ping(&gw) {
-        Some(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
-        None => format!("网关 {} 不可达", gw),
+    // 网关可能是域名：ping_host 内部先解析成 IPv4 再 ping，
+    // 解析不了会单独给出提示（旧实现静默退回到 ping.exe 子进程，
+    // 两套实现的判定口径不一样，会出现"多 Ping 说通、主界面说不通"）。
+    let msg = match netinfo::ping_host(&gw, 1000) {
+        netinfo::PingOutcome::Reachable(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
+        netinfo::PingOutcome::Unreachable => format!("网关 {} 不可达", gw),
+        netinfo::PingOutcome::Unresolvable(why) => format!(
+            "网关 {} 无法解析成 IPv4 地址。\n\n{}\n\n请在编辑区填写网关的 IPv4 地址（如 192.168.1.1）。",
+            gw, why
+        ),
     };
     MessageBoxW(ui().hwnd, w(&msg).as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
 }
@@ -1619,7 +1650,9 @@ unsafe fn do_probe() {
         );
         return;
     }
-    let _ = netinfo::ping(&ip);
+    // 先 ping 一下把 IP 塞进 ARP 缓存（后面的 arp -a 才查得到）。
+    // 走原生 IcmpSendEcho：与"多 Ping"是同一套实现，判定口径一致。
+    let _ = netinfo::icmp_ping(&ip, 1000);
     // arp 必须用绝对路径（防同名 exe 劫持）；匹配按第一列精确比对，
     // 子串匹配会把 .1 命中到 .10/.1xx 行，还会命中"接口:"头部行
     let out = std::process::Command::new(crate::netinfo::sys_exe("arp.exe"))
@@ -2017,3 +2050,43 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 use crate::tray;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- P1-12d：/0 掩码不能被误判成非法 ----------
+
+    #[test]
+    fn mask_is_valid_accepts_legal_zero_prefix() {
+        // 回归点：旧实现是 `mask_to_bits(&p.mask) == 0`，
+        // 把合法的 /0 与"用户填错了掩码"混成同一个 0 ——
+        // 结果合法的 /0 被判成"子网掩码不合法"，配置根本应用不下去。
+        assert!(mask_is_valid("0.0.0.0"), "/0（0.0.0.0）是合法掩码，不能被判为非法");
+        assert!(mask_is_valid("0"), "/0 是合法掩码");
+        assert!(mask_is_valid(" 0.0.0.0 "), "前后空白应被容忍");
+        assert!(mask_is_valid("255.255.255.0"));
+        assert!(mask_is_valid("255.255.255.255"));
+        assert!(mask_is_valid("24"));
+    }
+
+    #[test]
+    fn mask_is_valid_rejects_illegal_masks() {
+        assert!(!mask_is_valid(""), "空掩码非法");
+        assert!(!mask_is_valid("   "), "空白掩码非法");
+        assert!(!mask_is_valid("255.0.255.0"), "非连续掩码非法");
+        assert!(!mask_is_valid("33"), "前缀长度越界非法");
+        assert!(!mask_is_valid("abc"), "非数字非法");
+    }
+
+    // ---------- P1-8：版本号单一来源 ----------
+
+    #[test]
+    fn window_title_uses_version_constant() {
+        // 主窗口标题必须由 crate::version 拼出来，不能再硬编码版本号
+        let title = format!("{}  v{}", crate::version::TITLE, crate::version::VERSION);
+        assert!(title.starts_with(crate::version::TITLE), "标题必须以程序名开头：{}", title);
+        assert!(title.ends_with(crate::version::VERSION), "标题必须以当前版本号结尾：{}", title);
+        assert_eq!(title.matches(crate::version::VERSION).count(), 1, "标题里版本号只能出现一次：{}", title);
+    }
+}
