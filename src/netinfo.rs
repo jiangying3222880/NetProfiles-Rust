@@ -819,10 +819,13 @@ fn run_steps(
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match runner.run(&arg_refs) {
         Ok(_) => {
+            // mask_to_bits 返回 Option：None = 掩码非法，Some(0) = **合法的 /0**。
+            // 旧写法是 `Some(b) if b > 0`，把 /0 和非法一起抹成"没有前缀"，
+            // 于是 /0 的网卡看起来像"掩码没设"。这里按 Option 的语义分开处理。
             let bits = crate::tools::mask_to_bits(&mask);
             applied.push(match bits {
-                Some(b) if b > 0 => format!("IP {}/{}", ip, b),
-                _ => format!("IP {}", ip),
+                Some(b) => format!("IP {}/{}", ip, b),
+                None => format!("IP {}", ip),
             });
             if !p.gateway.is_empty() {
                 applied.push(format!("网关 {}", p.gateway));
@@ -1121,10 +1124,9 @@ pub fn nic_summary(n: &NicInfo) -> String {
     }
     let mut s = n.ips[0].clone();
     if let Some(m) = n.masks.first() {
+        // Some(0) 是合法的 /0，不能当成"没有前缀"抹掉（None 才是拿不到/非法）
         if let Some(bits) = crate::tools::mask_to_bits(m) {
-            if bits > 0 {
-                s = format!("{}/{}", s, bits);
-            }
+            s = format!("{}/{}", s, bits);
         }
     }
     s

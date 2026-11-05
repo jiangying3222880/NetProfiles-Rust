@@ -84,6 +84,16 @@ const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
 const APP_CLASS: &str = "NetProfilesRustWnd";
 const GROUP_FLAG: usize = 0x4000_0000;
 
+/// 子网掩码是否合法。
+///
+/// `mask_to_bits` 返回 Option：None = 非法（用户填错），Some(n) = 合法前缀长度。
+/// **Some(0) 是合法的 /0**，不能当成非法 —— 旧实现写的是
+/// `mask_to_bits(&p.mask) == 0`，把 /0 和"用户填错了"混成同一个 0，
+/// 结果合法的 /0 会被判成"子网掩码不合法"，配置根本应用不下去。
+fn mask_is_valid(mask: &str) -> bool {
+    crate::tools::mask_to_bits(mask).is_some()
+}
+
 pub struct MainUi {
     pub hwnd: HWND,
     pub store: Store,
@@ -422,7 +432,7 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     p.ips = ips;
     // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
     let mask0 = masks.first().cloned().unwrap_or_default();
-    p.mask = if crate::tools::mask_to_bits(&mask0).is_some() { mask0 } else { "255.255.255.0".into() };
+    p.mask = if mask_is_valid(&mask0) { mask0 } else { "255.255.255.0".into() };
     p.gateway = get_str("gateway");
     // 多个 DNS 用 `;` 串起来 —— 执行层会拆开并按 index 递增写入
     p.dns1 = dns.join(";");
@@ -533,9 +543,11 @@ unsafe fn refresh_adapters() -> bool {
             continue;
         }
         let mut s = format!("{}  {}", n.name, n.ips[0]);
-        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m).unwrap_or(0)).unwrap_or(0);
-        if bits > 0 {
-            s.push_str(&format!("/{}", bits));
+        // mask_to_bits 返回 Option：None = 拿不到/非法，Some(0) = 合法的 /0。
+        // 旧写法 `unwrap_or(0)` 把两者压成同一个 0，/0 的网卡会显示成"没有前缀"。
+        let bits = n.masks.first().and_then(|m| crate::tools::mask_to_bits(m));
+        if let Some(b) = bits {
+            s.push_str(&format!("/{}", b));
         }
         if !n.gateway.is_empty() {
             s.push_str(&format!(" → {}", n.gateway));
@@ -1424,7 +1436,7 @@ fn apply_profile_flow(idx: usize) {
                 errs.push(format!("IP 地址不合法: {}", ip));
             }
         }
-        if !p.dhcp && crate::tools::mask_to_bits(&p.mask).is_none() {
+        if !p.dhcp && !mask_is_valid(&p.mask) {
             errs.push(format!("子网掩码不合法: {}", p.mask));
         }
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
