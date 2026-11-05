@@ -191,7 +191,10 @@ pub struct NicInfo {
     /// 与 ips 一一对应的点分掩码（仅 IPv4）
     pub masks: Vec<String>,
     pub gateway: String,
+    /// 第一个 IPv4 DNS（显示用，与 C# 版口径一致）
     pub dns: String,
+    /// 全部 IPv4 DNS（快照/回滚用 —— 只留第一个会导致还原后 DNS 数量不对）
+    pub dns_all: Vec<String>,
     pub mac: String,
     pub up: bool,
     pub dhcp: bool,
@@ -336,7 +339,8 @@ pub fn get_nics() -> Vec<NicInfo> {
                     }
                     ga = (*ga).Next;
                 }
-                // DNS 只收第一个 IPv4（与 C# 版口径一致，跳过 v6/fec0:: 站点本地地址）
+                // DNS：dns 保留第一个（显示口径与 C# 版一致），dns_all 收全部
+                //（快照/回滚需要完整列表，只留第一个会让还原后的 DNS 数量不对）
                 let mut dsa = a.FirstDnsServerAddress;
                 while !dsa.is_null() {
                     let sa2 = (*dsa).Address.lpSockaddr;
@@ -347,8 +351,10 @@ pub fn get_nics() -> Vec<NicInfo> {
                     if is_v4 {
                         let ip = sockaddr_to_string(sa2);
                         if !ip.is_empty() {
-                            n.dns = ip;
-                            break;
+                            if n.dns.is_empty() {
+                                n.dns = ip.clone();
+                            }
+                            n.dns_all.push(ip);
                         }
                     }
                     dsa = (*dsa).Next;
@@ -398,94 +404,567 @@ pub fn sys_exe(name: &str) -> String {
     format!("{}\\System32\\{}", root, name)
 }
 
-/// netsh 执行（CREATE_NO_WINDOW）
-pub fn run_netsh(args: &[&str]) -> (bool, String) {
-    match std::process::Command::new(sys_exe("netsh.exe"))
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output()
-    {
-        Ok(o) => {
-            let ok = o.status.success();
-            let mut text = crate::util::os_bytes_to_string(&o.stdout);
-            if text.trim().is_empty() {
-                text = crate::util::os_bytes_to_string(&o.stderr);
+// ---------- 子进程执行（带超时） ----------
+
+/// 子进程执行失败原因。
+///
+/// "超时"和"命令报错"是两种完全不同的事，调用方必须能分开处理：
+///   - 超时 = 命令可能什么都没做，也可能做了一半（netsh 改网卡是分步的）
+///   - 报错 = netsh 明确返回了非零退出码与错误文本
+/// 旧实现用 `(bool, String)` 二元组表达，调用方分不清，只能一律报"失败"。
+#[derive(Debug, Clone)]
+pub enum RunError {
+    /// 启动失败 / 非零退出码 / 输出异常
+    Failed(String),
+    /// 执行超时，进程已被强制中止
+    TimedOut { elapsed_ms: u64 },
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Failed(s) => write!(f, "{}", s),
+            RunError::TimedOut { elapsed_ms } => {
+                write!(f, "命令超时（{}ms）并已中止", elapsed_ms)
             }
-            (ok, text)
         }
-        Err(e) => (false, e.to_string()),
     }
 }
 
-/// 把配置应用到网卡（手动 IP 或 DHCP）
-pub fn apply_profile(adapter: &str, p: &crate::store::Profile) -> Result<String, String> {
-    let a = format!("name={}", adapter);
-    if p.dhcp {
-        let (ok1, o1) = run_netsh(&["interface", "ip", "set", "address", &a, "dhcp"]);
-        let (ok2, o2) = run_netsh(&["interface", "ip", "set", "dns", &a, "dhcp"]);
-        if ok1 && ok2 {
-            Ok("已改为自动获取（DHCP）。".into())
-        } else {
-            Err(format!("netsh: {}\n{}", o1.trim(), o2.trim()))
+/// netsh 单条命令超时上限（ms）。对齐 C# 版 NetUtil.Run() 的 `WaitForExit(15000)`。
+///
+/// 为什么必须有：C# 版有超时 + Kill，Rust 版退化时整个丢掉了。
+/// netsh 挂起（DHCP 服务卡住、杀软扫描 netsh.exe、网卡驱动正忙）会让 UI 主线程
+/// 停摆 —— 对"常驻托盘 + 开机自启 + 用户不在电脑前"的工具这是最坏的失败模式。
+pub const NETSH_TIMEOUT_MS: u64 = 15_000;
+/// schtasks 等后台工具的超时上限（ms）
+pub const TOOL_TIMEOUT_MS: u64 = 15_000;
+/// 一次"应用配置"的整体时间预算（ms）。
+/// 单条 15s × 多 IP/多 DNS 会叠加，这里给整体封顶，避免整个事务无限期挂着。
+pub const APPLY_BUDGET_MS: u64 = 60_000;
+
+/// 从路径里取文件名（仅用于日志）
+fn exe_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// 启动子进程并带超时执行，返回 (退出码是否成功, 原始输出字节)。
+///
+/// 超时后强制 kill 子进程并回收管道线程。
+///
+/// 关键点：stdout / stderr 必须由两个独立线程读干净 —— 子进程输出超过管道缓冲
+/// （Windows 默认 4KB）后会阻塞在 write()，主线程此时再 `try_wait()` 永远等不到退出，
+/// 这是"加了超时反而更糟"的经典管道死锁。绝不能用 `wait_with_output()`（它同样没有超时）。
+fn run_capture(exe: &str, args: &[&str], timeout_ms: u64) -> Result<(bool, Vec<u8>), RunError> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| RunError::Failed(format!("启动 {} 失败: {}", exe_name(exe), e)))?;
+    let pid = child.id();
+
+    // 两个管道各起一个读线程，避免写满管道后子进程阻塞在 write()
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let th_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut b);
         }
+        b
+    });
+    let th_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let elapsed = start.elapsed().as_millis() as u64;
+                if elapsed >= timeout_ms {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // 管道线程最多再等 300ms 收尾；不无限等（孙进程持有管道时可能收不干净）
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < deadline && !(th_out.is_finished() && th_err.is_finished()) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // 超时是"什么都没发生"的情况，不留痕就无从查起
+                    let msg = format!(
+                        "[{}] 命令超时并已中止: {} (PID {}, 等待 {}ms, 参数: {})",
+                        crate::util::now_stamp(),
+                        exe_name(exe),
+                        pid,
+                        timeout_ms,
+                        args.join(" ")
+                    );
+                    crate::util::log_line(&msg);
+                    return Err(RunError::TimedOut { elapsed_ms: elapsed });
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                return Err(RunError::Failed(format!(
+                    "等待 {} 退出失败: {}",
+                    exe_name(exe),
+                    e
+                )));
+            }
+        }
+    };
+    let out = th_out.join().unwrap_or_default();
+    let err = th_err.join().unwrap_or_default();
+    let ok = status.map(|s| s.success()).unwrap_or(false);
+    // stdout 只有空白时回退 stderr —— netsh 的错误信息多走 stderr
+    let mut bytes = out;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) && !err.is_empty() {
+        bytes = err;
+    }
+    Ok((ok, bytes))
+}
+
+/// 带超时执行子进程并把输出解码成文本。
+/// 成功返回 Ok(输出文本)（netsh 成功时通常为空），失败返回 Err。
+fn run_text(exe: &str, args: &[&str], timeout_ms: u64) -> Result<String, RunError> {
+    let (ok, bytes) = run_capture(exe, args, timeout_ms)?;
+    let text = crate::util::decode_console_bytes(&bytes);
+    if ok {
+        Ok(text)
     } else {
-        let mask = normalize_mask(&p.mask);
-        let ip = p.first_ip();
-        if ip.is_empty() {
-            return Err("没有可用的 IP 地址".into());
-        }
-        let mut args: Vec<String> = vec![
-            "interface".into(), "ip".into(), "set".into(), "address".into(),
-            a.clone(), "static".into(), ip.clone(), mask.clone(),
-        ];
-        if !p.gateway.is_empty() {
-            args.push(p.gateway.clone());
-            args.push("1".into());
-        }
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let (ok1, o1) = run_netsh(&arg_refs);
-        // 多 IP：第 1 个走 set address，其余逐个 add address 追加
-        //（此前只应用第一个 IP，与 C# 版多 IP 行为回退不一致）
-        let mut extra_err = String::new();
-        for extra in p.ips.iter().skip(1) {
-            if crate::tools::parse_ipv4(extra).is_none() {
-                continue;
-            }
-            let (ok, o) = run_netsh(&["interface", "ip", "add", "address", &a, extra, &mask]);
-            if !ok {
-                extra_err.push_str(&format!("\n追加 {} 失败: {}", extra, o.trim()));
-            }
-        }
-        let (mut ok2, mut o2) = (true, String::new());
-        if !p.dns1.is_empty() {
-            let (k, o) = run_netsh(&["interface", "ip", "set", "dns", &a, "static", &p.dns1]);
-            ok2 = k;
-            o2 = o;
-            let dns2 = p
-                .dns2
-                .split([';', '；'])
-                .map(|s| s.trim().to_string())
-                .find(|s| !s.is_empty());
-            if let Some(d2) = dns2 {
-                let _ = run_netsh(&["interface", "ip", "add", "dns", &a, &d2, "index=2"]);
-            }
-        }
-        if ok1 && ok2 {
-            if extra_err.is_empty() {
-                Ok(format!(
-                    "已应用：{} {} / {}（共 {} 个 IP）",
-                    ip,
-                    mask,
-                    if p.gateway.is_empty() { "无网关".to_string() } else { p.gateway.clone() },
-                    p.ips.len()
-                ))
-            } else {
-                Err(format!("主 IP 已应用，但{}{}", extra_err, ""))
-            }
+        let t = text.trim();
+        if t.is_empty() {
+            Err(RunError::Failed("命令返回非零退出码（无输出）".into()))
         } else {
-            Err(format!("netsh: {}{}{}", o1.trim(), o2.trim(), extra_err))
+            Err(RunError::Failed(t.to_string()))
         }
     }
+}
+
+/// netsh 执行（CREATE_NO_WINDOW + 15s 超时 + 强制中止）
+pub fn run_netsh(args: &[&str]) -> Result<String, RunError> {
+    run_text(&sys_exe("netsh.exe"), args, NETSH_TIMEOUT_MS)
+}
+
+// ---------- 应用配置（三态 + 回滚） ----------
+
+/// 网卡状态快照（应用前抓取，同时也是回滚目标）
+#[derive(Clone, Debug, Default)]
+pub struct NicState {
+    pub adapter: String,
+    /// 当时是否为 DHCP
+    pub dhcp: bool,
+    pub ips: Vec<String>,
+    /// 与 ips 一一对应的点分掩码
+    pub masks: Vec<String>,
+    pub gateway: String,
+    /// 全部 IPv4 DNS（不止第一个 —— 快照要能完整还原）
+    pub dns: Vec<String>,
+}
+
+/// 应用配置的最终结果。
+///
+/// 三态语义（对应界面三档渲染）：
+///   - `applied` 非空 + `failed` 空  → 全部成功
+///   - `applied` 非空 + `failed` 非空 → **部分成功**（IP 生效了但 DNS 没生效之类）
+///   - `applied` 空 + `failed` 非空 → 完全失败（已尝试回滚）
+///
+/// 旧实现是 `Result<String, String>`，主 IP 已经改上了也会返回 Err，
+/// 界面弹红色"应用失败"，用户以为没生效又去应用另一条 → 现场状态与认知不一致。
+#[derive(Clone, Debug, Default)]
+pub struct ApplyOutcome {
+    /// 实际生效的项，如 ["IP 192.168.1.10/24", "网关 192.168.1.1", "DNS 8.8.8.8"]
+    pub applied: Vec<String>,
+    /// (失败步骤, 原因)
+    pub failed: Vec<(String, String)>,
+    /// 是否已回滚到应用前状态
+    pub rolled_back: bool,
+    /// 回滚本身失败时的原因。回滚失败必须如实告诉用户，不能静默。
+    pub rollback_error: Option<String>,
+    /// 应用前抓到的网卡状态（同时是回滚目标）
+    pub pre_state: NicState,
+}
+
+impl ApplyOutcome {
+    /// 全部成功
+    pub fn is_success(&self) -> bool {
+        self.failed.is_empty() && !self.applied.is_empty()
+    }
+    /// 部分成功：有生效项也有失败项
+    pub fn is_partial(&self) -> bool {
+        !self.applied.is_empty() && !self.failed.is_empty()
+    }
+    /// 完全失败：没有任何一项生效
+    pub fn is_total_failure(&self) -> bool {
+        self.applied.is_empty() && !self.failed.is_empty()
+    }
+    /// 界面文案（三档）
+    pub fn summary(&self) -> String {
+        if self.is_success() {
+            return format!("已应用：\n{}", self.applied.join("\n"));
+        }
+        if self.is_partial() {
+            let mut s = String::from("部分成功 —— 网络配置只生效了一部分。\n\n已生效：\n");
+            s.push_str(&self.applied.join("\n"));
+            s.push_str("\n\n未生效：\n");
+            s.push_str(
+                &self
+                    .failed
+                    .iter()
+                    .map(|(k, v)| format!("{}：{}", k, v))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            s.push_str("\n\n（未生效项可稍后单独重试；当前网卡状态以上述已生效项为准）");
+            return s;
+        }
+        // 完全失败
+        let mut s = String::from("应用失败，未生效：\n");
+        s.push_str(
+            &self
+                .failed
+                .iter()
+                .map(|(k, v)| format!("{}：{}", k, v))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        s.push('\n');
+        if self.rolled_back {
+            s.push_str("\n已回滚到应用前的配置。");
+        } else if let Some(e) = &self.rollback_error {
+            s.push_str(&format!(
+                "\n⚠ 回滚未完全成功：{}\n网卡可能处于中间状态，请手动核对 IP / 网关 / DNS。",
+                e
+            ));
+        } else {
+            s.push_str("\n未执行回滚（应用前状态无需还原）。");
+        }
+        s
+    }
+}
+
+/// DNS 多值拆分：dns1 / dns2 里允许用 `;` 或 `；` 分隔多个 DNS 服务器。
+///
+/// 校验层（ui_main）与执行层（这里）必须用同一个函数：
+/// 旧实现校验层按 `;` 逐段验、执行层却把整串原样传给 netsh（dns2 还只取第一段），
+/// 结果"8.8.8.8;8.8.4.4"校验通过但 netsh 收到带分号的非法参数 —— 校验形同虚设。
+pub fn split_dns_list(s: &str) -> Vec<String> {
+    s.split([';', '；'])
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// 抓取网卡的当前状态（应用前快照 / 回滚目标）
+pub fn capture_state(adapter: &str) -> NicState {
+    let nics = get_nics();
+    let n = nics.iter().find(|n| n.name == adapter);
+    match n {
+        Some(n) => NicState {
+            adapter: adapter.to_string(),
+            dhcp: n.dhcp,
+            ips: n.ips.clone(),
+            masks: n.masks.clone(),
+            gateway: n.gateway.clone(),
+            dns: if n.dns_all.is_empty() {
+                if n.dns.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![n.dns.clone()]
+                }
+            } else {
+                n.dns_all.clone()
+            },
+        },
+        None => NicState {
+            adapter: adapter.to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+/// 由状态快照构造一条 Profile（撤销 / 回滚都走这条路径）
+pub fn state_to_profile(st: &NicState) -> crate::store::Profile {
+    let mut p = crate::store::Profile::default();
+    p.name = "回滚到应用前状态".into();
+    p.adapter = st.adapter.clone();
+    p.dhcp = st.dhcp;
+    p.ips = st.ips.clone();
+    p.mask = st.masks.first().cloned().unwrap_or_default();
+    p.gateway = st.gateway.clone();
+    // 多个 DNS 用 `;` 串起来 —— split_dns_list 会再拆开，index 递增
+    p.dns1 = st.dns.join(";");
+    p.dns2 = String::new();
+    // 快照里既没有 DHCP 标记也没有 IP：无从还原，退回 DHCP（最接近"什么都没配"的状态）
+    if !p.dhcp && p.ips.is_empty() {
+        p.dhcp = true;
+    }
+    p
+}
+
+/// netsh 执行抽象。
+///
+/// 生产实现跑真的 netsh；测试实现只记录命令序列并按需返回失败。
+/// 没有这层抽象，P0-3 的三态语义与回滚逻辑根本无法回归测试 ——
+/// 真跑 netsh 需要管理员权限，还会真的改网卡。
+pub trait NetshRunner {
+    fn run(&self, args: &[&str]) -> Result<String, RunError>;
+}
+
+/// 生产实现：真跑 netsh
+pub struct SystemNetsh;
+
+impl NetshRunner for SystemNetsh {
+    fn run(&self, args: &[&str]) -> Result<String, RunError> {
+        run_netsh(args)
+    }
+}
+
+/// 实际执行一组 netsh 命令，返回 (生效项, 失败项, 是否执行过任何命令)
+///
+/// `ran_any` 用来区分"什么都没执行就失败"（不需要回滚）与
+/// "执行过但全挂了"（要回滚）。
+fn run_steps(
+    adapter: &str,
+    p: &crate::store::Profile,
+    runner: &dyn NetshRunner,
+) -> (Vec<String>, Vec<(String, String)>, bool) {
+    use std::time::Instant;
+    let mut applied: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut ran_any = false;
+    let a = format!("name={}", adapter);
+    let start = Instant::now();
+    let budget_left = || APPLY_BUDGET_MS.saturating_sub(start.elapsed().as_millis() as u64) > 0;
+
+    if p.dhcp {
+        // DHCP 模式：地址与 DNS 都切回自动获取
+        ran_any = true;
+        match runner.run(&["interface", "ip", "set", "address", &a, "dhcp"]) {
+            Ok(_) => applied.push("IP 获取方式 → 自动获取（DHCP）".into()),
+            Err(e) => {
+                failed.push(("设置地址为 DHCP".into(), e.to_string()));
+                return (applied, failed, ran_any);
+            }
+        }
+        match runner.run(&["interface", "ip", "set", "dns", &a, "dhcp"]) {
+            Ok(_) => applied.push("DNS → 自动获取（DHCP）".into()),
+            Err(e) => failed.push(("设置 DNS 为 DHCP".into(), e.to_string())),
+        }
+        return (applied, failed, ran_any);
+    }
+
+    // ---------- 静态分支 ----------
+    let mask = normalize_mask(&p.mask);
+    let ip = p.first_ip();
+    if ip.is_empty() {
+        failed.push(("配置检查".into(), "没有可用的 IP 地址".into()));
+        return (applied, failed, ran_any);
+    }
+
+    // 第 0 步：先还原 DHCP，清掉可能残留的多余 IP
+    // （C# NetUtil.cs:418 的第一步；Rust 版退化时漏了，从配置 A（2 个 IP）
+    //   切到配置 B（1 个 IP）时旧 IP 会残留，而界面显示新配置已激活）
+    ran_any = true;
+    match runner.run(&["interface", "ip", "set", "address", &a, "dhcp"]) {
+        Ok(_) => { /* 清理成功是实现细节，不算"生效项" */ }
+        Err(e) => failed.push(("清除残留 IP".into(), e.to_string())),
+    }
+
+    // 第 1 步：主 IP + 网关
+    let mut args: Vec<String> = vec![
+        "interface".into(),
+        "ip".into(),
+        "set".into(),
+        "address".into(),
+        a.clone(),
+        "static".into(),
+        ip.clone(),
+        mask.clone(),
+    ];
+    if !p.gateway.is_empty() {
+        args.push(p.gateway.clone());
+        args.push("1".into());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    match runner.run(&arg_refs) {
+        Ok(_) => {
+            let bits = crate::tools::mask_to_bits(&mask);
+            applied.push(if bits > 0 {
+                format!("IP {}/{}", ip, bits)
+            } else {
+                format!("IP {}", ip)
+            });
+            if !p.gateway.is_empty() {
+                applied.push(format!("网关 {}", p.gateway));
+            }
+        }
+        Err(e) => {
+            // 主 IP 都没设上，后面的步骤没有意义（C# 版也是主 IP 失败即返回）
+            failed.push((format!("设置主 IP {}", ip), e.to_string()));
+            return (applied, failed, ran_any);
+        }
+    }
+
+    // 第 2 步：追加其余 IP
+    for extra in p.ips.iter().skip(1) {
+        if crate::tools::parse_ipv4(extra).is_none() {
+            continue;
+        }
+        if !budget_left() {
+            failed.push((
+                format!("追加 IP {}", extra),
+                format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS),
+            ));
+            break;
+        }
+        match runner.run(&["interface", "ip", "add", "address", &a, extra, &mask]) {
+            Ok(_) => applied.push(format!("IP {}", extra)),
+            Err(e) => failed.push((format!("追加 IP {}", extra), e.to_string())),
+        }
+    }
+
+    // 第 3 步：DNS
+    // dns1 + dns2 合并成一个有序列表：第一个用 set dns（整表替换），
+    // 其余用 add dns 且 index 从 2 开始**递增**（旧实现固定 index=2，多值会撞号）
+    let dns_list: Vec<String> = split_dns_list(&p.dns1)
+        .into_iter()
+        .chain(split_dns_list(&p.dns2))
+        .collect();
+    if dns_list.is_empty() {
+        // C# NetUtil.cs:448-452 的 else 分支：DNS 为空 → 还原为 DHCP
+        match runner.run(&["interface", "ip", "set", "dns", &a, "dhcp"]) {
+            Ok(_) => applied.push("DNS → 自动获取（DHCP）".into()),
+            Err(e) => failed.push(("DNS 还原为 DHCP".into(), e.to_string())),
+        }
+    } else {
+        // validate=no：不对 DNS 服务器做可达性验证（DNS 不可达不该导致设置失败）
+        // register=primary：把主 DNS 注册到系统（仅 set dns 支持，add dns 不支持）
+        let first = dns_list[0].clone();
+        let dns1_ok = match runner.run(&[
+            "interface",
+            "ip",
+            "set",
+            "dns",
+            &a,
+            "static",
+            &first,
+            "register=primary",
+            "validate=no",
+        ]) {
+            Ok(_) => {
+                applied.push(format!("DNS {}", first));
+                true
+            }
+            Err(e) => {
+                failed.push((format!("DNS1 {}", first), e.to_string()));
+                false
+            }
+        };
+        if dns1_ok {
+            for (i, d) in dns_list.iter().skip(1).enumerate() {
+                if !budget_left() {
+                    failed.push((
+                        format!("DNS{}", i + 2),
+                        format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS),
+                    ));
+                    break;
+                }
+                let idx = (i + 2).to_string();
+                match runner.run(&[
+                    "interface",
+                    "ip",
+                    "add",
+                    "dns",
+                    &a,
+                    d,
+                    &format!("index={}", idx),
+                    "validate=no",
+                ]) {
+                    Ok(_) => applied.push(format!("DNS {}（第 {} 个）", d, i + 2)),
+                    Err(e) => failed.push((format!("DNS{} {}", i + 2, d), e.to_string())),
+                }
+            }
+        } else {
+            failed.push((
+                "DNS2 及后续".into(),
+                "DNS1 未生效，已跳过（否则会写到一张空的 DNS 表上）".into(),
+            ));
+        }
+    }
+
+    (applied, failed, ran_any)
+}
+
+/// 把配置应用到网卡（手动 IP 或 DHCP）。
+///
+/// 返回三态结果而不是 `Result`：**部分成功不是失败**。
+/// 完全失败时自动回滚到应用前的状态；回滚失败会写进 `rollback_error` 如实上报。
+pub fn apply_profile(adapter: &str, p: &crate::store::Profile) -> ApplyOutcome {
+    apply_profile_with(adapter, p, &SystemNetsh)
+}
+
+/// 同 `apply_profile`，但可注入执行器（测试用）
+pub fn apply_profile_with(
+    adapter: &str,
+    p: &crate::store::Profile,
+    runner: &dyn NetshRunner,
+) -> ApplyOutcome {
+    // 应用前先抓状态：既是回滚目标，也是"撤销上次"要落的快照
+    let pre = capture_state(adapter);
+    apply_profile_from(adapter, p, runner, &pre)
+}
+
+/// 同上，但用给定的"应用前状态"（测试可注入，避免依赖本机真实网卡）
+pub fn apply_profile_from(
+    adapter: &str,
+    p: &crate::store::Profile,
+    runner: &dyn NetshRunner,
+    pre: &NicState,
+) -> ApplyOutcome {
+    let (applied, failed, ran_any) = run_steps(adapter, p, runner);
+    let mut out = ApplyOutcome {
+        applied,
+        failed,
+        rolled_back: false,
+        rollback_error: None,
+        pre_state: pre.clone(),
+    };
+    // 只有"一条都没生效"且"确实动过网卡"才回滚：
+    // 部分成功时回滚会把用户已经要到的 IP 也撤掉，是倒退而不是保护。
+    if out.applied.is_empty() && !out.failed.is_empty() && ran_any {
+        let rp = state_to_profile(pre);
+        let (r_applied, r_failed, _) = run_steps(adapter, &rp, runner);
+        if r_failed.is_empty() && !r_applied.is_empty() {
+            out.rolled_back = true;
+        } else {
+            out.rolled_back = false;
+            let detail = if r_failed.is_empty() {
+                "回滚命令全部成功，但没有可恢复的内容".to_string()
+            } else {
+                r_failed
+                    .iter()
+                    .map(|(k, v)| format!("{}：{}", k, v))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            };
+            out.rollback_error = Some(detail);
+        }
+    }
+    out
 }
 
 /// "24" -> "255.255.255.0"；已点分则原样
@@ -530,14 +1009,15 @@ pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
     if let Some(id) = adapter_pnp_id(adapter) {
         return crate::devctl::set_enabled(&id, enable);
     }
-    // 兜底：netsh。值里带空格时必须加引号，否则 netsh 会把 "以太网 2" 拆成两个词
+    // 兜底：netsh。这里保留字面引号（实测带引号/不带引号两种写法 netsh 都能正确解析）。
+    // 注意：Rust 的 Command::args 传的是 argv 数组，不存在 C# psi.Arguments 那种
+    // "自己拼一整串命令再由运行时拆词"的问题，网卡名含空格不需要额外处理，
+    // 也不要把 C# 的加引号规则照搬过来（那会持续误导维护者）。
     let a = format!("name=\"{}\"", adapter);
     let verb = if enable { "enable" } else { "disable" };
-    let (ok, o) = run_netsh(&["interface", "set", "interface", &a, "admin", verb]);
-    if ok {
-        Ok(())
-    } else {
-        Err(o.trim().to_string())
+    match run_netsh(&["interface", "set", "interface", &a, "admin", verb]) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -781,57 +1261,21 @@ fn nic_matches_profile(p: &crate::store::Profile, n: &NicInfo) -> bool {
 
 pub const AUTOSTART_TASK: &str = "NetProfiles_AutoStart";
 
-fn run_exe(name: &str, args: &[&str]) -> (bool, String) {
-    match std::process::Command::new(sys_exe(name))
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output()
-    {
-        Ok(o) => {
-            let ok = o.status.success();
-            let mut text = crate::util::os_bytes_to_string(&o.stdout);
-            if text.trim().is_empty() {
-                text = crate::util::os_bytes_to_string(&o.stderr);
-            }
-            (ok, text)
-        }
-        Err(e) => (false, e.to_string()),
-    }
+/// 系统工具执行（带超时）。
+/// schtasks 挂住会卡死后台自检线程，这里和 netsh 共用同一套超时机制。
+fn run_exe(name: &str, args: &[&str]) -> Result<String, RunError> {
+    run_text(&sys_exe(name), args, TOOL_TIMEOUT_MS)
 }
 
 /// schtasks /XML 的输出是 UTF-16LE（带 BOM），按 UTF-8/GBK 解码会得到乱码，
 /// 这里单独取原始字节并按 BOM 判断编码。
-fn run_exe_bytes(name: &str, args: &[&str]) -> (bool, Vec<u8>) {
-    match std::process::Command::new(sys_exe(name))
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output()
-    {
-        Ok(o) => (o.status.success(), if o.stdout.is_empty() { o.stderr } else { o.stdout }),
-        Err(_) => (false, Vec::new()),
-    }
+fn run_exe_bytes(name: &str, args: &[&str]) -> Result<(bool, Vec<u8>), RunError> {
+    run_capture(&sys_exe(name), args, TOOL_TIMEOUT_MS)
 }
 
+/// 控制台输出解码（BOM 判定 + 无 BOM 的 UTF-16 启发式）
 fn decode_console(b: &[u8]) -> String {
-    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
-        let mut w = Vec::with_capacity(b.len() / 2);
-        let mut i = 2;
-        while i + 1 < b.len() {
-            w.push(u16::from_le_bytes([b[i], b[i + 1]]));
-            i += 2;
-        }
-        String::from_utf16_lossy(&w)
-    } else if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF {
-        let mut w = Vec::with_capacity(b.len() / 2);
-        let mut i = 2;
-        while i + 1 < b.len() {
-            w.push(u16::from_be_bytes([b[i], b[i + 1]]));
-            i += 2;
-        }
-        String::from_utf16_lossy(&w)
-    } else {
-        crate::util::os_bytes_to_string(b)
-    }
+    crate::util::decode_console_bytes(b)
 }
 
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
@@ -855,7 +1299,7 @@ pub struct AutoStartInfo {
 
 /// 查询自启任务。返回 None = 未开启（或查询失败）。
 pub fn auto_start_info() -> Option<AutoStartInfo> {
-    let (ok, raw) = run_exe_bytes("schtasks.exe", &["/Query", "/TN", AUTOSTART_TASK, "/XML"]);
+    let (ok, raw) = run_exe_bytes("schtasks.exe", &["/Query", "/TN", AUTOSTART_TASK, "/XML"]).ok()?;
     if !ok {
         return None;
     }
@@ -959,32 +1403,40 @@ pub fn set_auto_start(on: bool) -> String {
             return "写入任务定义失败（临时目录不可写）".into();
         }
         let tmp_s = tmp.display().to_string();
-        let (ok, o) = run_exe(
+        let first = run_exe(
             "schtasks.exe",
             &["/Create", "/F", "/TN", AUTOSTART_TASK, "/XML", &tmp_s],
         );
         let _ = std::fs::remove_file(&tmp);
-        if ok {
-            return "开机自启已开启".into();
-        }
+        let o = match first {
+            Ok(_) => return "开机自启已开启".into(),
+            Err(e) => e.to_string(),
+        };
         // 回退：极少数环境（旧系统/组策略）拒绝 XML 定义时才走命令行创建。
         // 代价是会出现默认的 72 小时执行时限与电池限制。
         let tr = format!("\"{}\"", exe);
-        let (ok2, o2) = run_exe(
+        match run_exe(
             "schtasks.exe",
             &["/Create", "/F", "/RL", "HIGHEST", "/SC", "ONLOGON", "/TN", AUTOSTART_TASK, "/TR", &tr],
-        );
-        if ok2 {
-            format!("开机自启已开启（兼容模式：{}）", first_line(&o))
-        } else {
-            format!("创建计划任务失败: {}", first_line(&o2))
+        ) {
+            Ok(o2) => format!("开机自启已开启（兼容模式：{}）", first_line(&o2)),
+            Err(e2) => format!(
+                "创建计划任务失败: {}（XML 方式失败原因：{}）",
+                first_line(&e2.to_string()),
+                first_line(&o)
+            ),
         }
     } else {
-        let (ok, o) = run_exe("schtasks.exe", &["/Delete", "/F", "/TN", AUTOSTART_TASK]);
-        if ok || o.contains("不存在") || o.contains("does not exist") {
-            "开机自启已关闭".into()
-        } else {
-            format!("关闭失败: {}", first_line(&o))
+        match run_exe("schtasks.exe", &["/Delete", "/F", "/TN", AUTOSTART_TASK]) {
+            Ok(_) => "开机自启已关闭".into(),
+            Err(e) => {
+                let s = e.to_string();
+                if s.contains("不存在") || s.contains("does not exist") {
+                    "开机自启已关闭".into()
+                } else {
+                    format!("关闭失败: {}", first_line(&s))
+                }
+            }
         }
     }
 }

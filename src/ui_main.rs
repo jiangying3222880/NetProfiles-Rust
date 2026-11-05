@@ -302,39 +302,12 @@ unsafe fn build_controls() {
 }
 
 fn now() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + 8 * 3600;
-    let day = t % 86400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+    crate::util::now_hm()
 }
 
 /// "yyyy-MM-dd HH:mm"（东八区）
 pub fn now_full() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + 8 * 3600;
-    let days = (t / 86400) as i64;
-    let day = t % 86400;
-    // civil_from_days（Howard Hinnant 算法）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        y, m, d, day / 3600, (day % 3600) / 60
-    )
+    crate::util::now_full_min()
 }
 
 // ---------- 模块间访问器（settings / tray / 工具窗共用） ----------
@@ -392,102 +365,116 @@ fn snap_file() -> std::path::PathBuf {
     }
 }
 
-/// 应用配置前对当前网卡状态做快照
-fn take_snapshot(adapter: &str) {
-    let nics = netinfo::get_nics();
-    let n = nics.iter().find(|n| n.name == adapter);
-    let mut s = serde_json::json!({
-        "time": now_full(),
-        "adapter": adapter,
-        "gateway": n.map(|x| x.gateway.clone()).unwrap_or_default(),
-        "dhcp": n.map(|x| x.dhcp).unwrap_or(false),
-        "ips": n.map(|x| x.ips.clone()).unwrap_or_default(),
-        "masks": n.map(|x| x.masks.clone()).unwrap_or_default(),
-        "dns": n.map(|x| vec![x.dns.clone()]).unwrap_or_default(),
-    });
-    if let Some(x) = n {
-        s["dhcp"] = serde_json::json!(x.dhcp);
+/// 原子写：同目录临时文件 + rename 覆盖。
+/// 原来直接 `std::fs::write`，进程在写到一半被杀就会留下半截 JSON，
+/// 下次读快照直接解析失败 → "没有可撤销的快照"，用户再也撤销不了。
+///
+/// TODO(P0-3b)：数据层成员正在 store.rs 实现统一的原子写 helper，
+/// 交付后此处应改为调用 `crate::store::atomic_write(path, bytes)`，
+/// 接口签名见本次交付报告。
+fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "snapshot".into());
+    // 临时名带 PID：并发/重入不会互相覆盖
+    let tmp = dir.join(format!("{}.tmp-{}", stem, std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?; // 先落盘再 rename，避免 rename 后内容还没写完
     }
-    let _ = std::fs::write(snap_file(), serde_json::to_string_pretty(&s).unwrap_or_default());
+    std::fs::rename(&tmp, path)
 }
 
-/// 撤销上次修改（读快照恢复）
+/// 把应用前的网卡状态写成快照（"撤销上次"的数据来源）。
+/// state 来自 netinfo::capture_state —— 与回滚用的是同一份数据，
+/// 保证"撤销"能还原成与回滚一致的状态。
+unsafe fn write_snapshot(state: &netinfo::NicState) {
+    let s = serde_json::json!({
+        "time": now_full(),
+        "adapter": state.adapter,
+        "gateway": state.gateway,
+        "dhcp": state.dhcp,
+        "ips": state.ips,
+        "masks": state.masks,
+        "dns": state.dns,
+    });
+    let body = serde_json::to_string_pretty(&s).unwrap_or_default();
+    if let Err(e) = atomic_write(&snap_file(), body.as_bytes()) {
+        log_append(&format!("[{}] ⚠ 写入快照失败：{}", now(), e));
+    }
+}
+
+/// 从快照 JSON 构造一条 Profile —— 撤销走与"应用"完全相同的事务路径。
+fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
+    let mut p = Profile::default();
+    let get_str = |k: &str| -> String {
+        snap.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let get_vec = |k: &str| -> Vec<String> {
+        snap.get(k)
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default()
+    };
+    p.adapter = get_str("adapter");
+    p.name = format!("撤销到 {}", get_str("time"));
+    let ips = get_vec("ips");
+    let masks = get_vec("masks");
+    let dns = get_vec("dns");
+    // 快照里 dhcp 字段可能缺失（旧版本快照），用 ips 是否为空兜底
+    let dhcp = snap.get("dhcp").and_then(|x| x.as_bool()).unwrap_or(ips.is_empty());
+    p.dhcp = dhcp;
+    p.ips = ips;
+    // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
+    let mask0 = masks.first().cloned().unwrap_or_default();
+    p.mask = if crate::tools::mask_to_bits(&mask0) > 0 {
+        mask0
+    } else {
+        "255.255.255.0".into()
+    };
+    p.gateway = get_str("gateway");
+    // 多个 DNS 用 `;` 串起来 —— 执行层会拆开并按 index 递增写入
+    p.dns1 = dns.join(";");
+    p.dns2 = String::new();
+    p
+}
+
+/// 撤销上次修改（读快照 → 构造 Profile → 走同一条应用事务路径）
 fn do_undo() {
     unsafe {
-    let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-    {
-        Some(v) => v,
-        None => {
-            MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+        let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+        {
+            Some(v) => v,
+            None => {
+                MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+                return;
+            }
+        };
+        let p = profile_from_snapshot(&snap);
+        let adapter = p.adapter.clone();
+        if adapter.is_empty() {
+            MessageBoxW(ui().hwnd, w("快照缺少网卡信息。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
             return;
         }
-    };
-    let adapter = snap.get("adapter").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    if adapter.is_empty() {
-        MessageBoxW(ui().hwnd, w("快照缺少网卡信息。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
-        return;
-    }
-    let time = snap.get("time").and_then(|x| x.as_str()).unwrap_or("");
-    let ips: Vec<String> = snap
-        .get("ips")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let r = MessageBoxW(
-        ui().hwnd,
-        w(&format!("撤销网卡【{}】到 {} 的状态？\n\n网络会短暂中断几秒。", adapter, time)).as_ptr(),
-        w("撤销上次").as_ptr(),
-        MB_OKCANCEL | MB_ICONQUESTION,
-    );
-    if r != IDOK {
-        return;
-    }
-    log_append(&format!("[{}] 正在撤销到快照状态 ...", now()));
-    let mut p = Profile::default();
-    p.name = format!("撤销到 {}", time);
-    p.adapter = adapter.clone();
-    let result = if ips.is_empty() {
-        // 之前是 DHCP
-        let (ok1, o1) = netinfo::run_netsh(&["interface", "ip", "set", "address", &format!("name={}", adapter), "dhcp"]);
-        let (ok2, o2) = netinfo::run_netsh(&["interface", "ip", "set", "dns", &format!("name={}", adapter), "dhcp"]);
-        if ok1 && ok2 {
-            Ok("已恢复 DHCP。".into())
-        } else {
-            Err(format!("netsh: {}\n{}", o1.trim(), o2.trim()))
+        let time = snap.get("time").and_then(|x| x.as_str()).unwrap_or("");
+        let r = MessageBoxW(
+            ui().hwnd,
+            w(&format!("撤销网卡【{}】到 {} 的状态？\n\n网络会短暂中断几秒。", adapter, time)).as_ptr(),
+            w("撤销上次").as_ptr(),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        );
+        if r != IDOK {
+            return;
         }
-    } else {
-        p.ips = ips.clone();
-        let masks: Vec<String> = snap
-            .get("masks")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
-        let mask0 = masks.first().cloned().unwrap_or_default();
-        p.mask = if crate::tools::mask_to_bits(&mask0) > 0 {
-            mask0
-        } else {
-            "255.255.255.0".into()
-        };
-        p.gateway = snap.get("gateway").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let dns: Vec<String> = snap
-            .get("dns")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        p.dns1 = dns.first().cloned().unwrap_or_default();
-        p.dns2 = dns.get(1).cloned().unwrap_or_default();
-        netinfo::apply_profile(&adapter, &p)
-    };
-    match result {
-        Ok(msg) => log_append(&format!("[{}] ✔ 撤销完成：{}", now(), msg)),
-        Err(e) => {
-            log_append(&format!("[{}] ✘ 撤销失败：{}", now(), e));
-            MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("撤销失败").as_ptr(), MB_ICONERROR);
-        }
-    }
+        log_append(&format!("[{}] 正在撤销到快照状态 ...", now()));
+        // 与"应用配置"走同一条路径：同样的超时、同样的三态、同样的回滚
+        spawn_net_job(JOB_UNDO, usize::MAX, format!("撤销到 {}", time), adapter, p);
     }
 }
 
@@ -1358,6 +1345,81 @@ unsafe fn save_current() -> Result<(), String> {
     Ok(())
 }
 
+// ---------- 改网卡：工作线程 + PostMessage 回传 ----------
+
+/// 应用/撤销结果消息（WM_APP + 20）。
+/// 与既有常量不冲突：tray=+1、multiping=+5/+6、portscan=+7/+8。
+const WM_APPLY_RESULT: u32 = WM_APP + 20;
+/// 任务类型：应用配置
+const JOB_APPLY: u8 = 1;
+/// 任务类型：撤销上次
+const JOB_UNDO: u8 = 2;
+
+/// 工作线程回传给 UI 线程的结果
+struct NetJob {
+    kind: u8,
+    /// 配置下标（撤销时为 usize::MAX）
+    idx: usize,
+    /// 日志/标题用的名字
+    label: String,
+    outcome: netinfo::ApplyOutcome,
+}
+
+/// 把"改网卡"整条链路放到工作线程执行，结果用 PostMessage 回传 UI 线程。
+///
+/// 为什么必须移出 UI 线程：netsh 挂起（DHCP 服务卡住、杀软扫描 netsh.exe、
+/// 网卡驱动正忙）会让消息泵停摆 —— 托盘悬停不响应、界面假死、连关窗都做不到。
+/// 对"常驻托盘 + 开机自启 + 用户不在电脑前"的工具这是最坏的失败模式。
+/// 模式沿用 multiping.rs 的 worker + PostMessageW(hwnd, WM_XXX_RESULT, ...) 套路。
+fn spawn_net_job(kind: u8, idx: usize, label: String, adapter: String, p: Profile) {
+    unsafe {
+        let hwnd = ui().hwnd as usize;
+        std::thread::spawn(move || {
+            let outcome = netinfo::apply_profile(&adapter, &p);
+            let job = Box::new(NetJob {
+                kind,
+                idx,
+                label,
+                outcome,
+            });
+            PostMessageW(hwnd as HWND, WM_APPLY_RESULT, 0, Box::into_raw(job) as LPARAM);
+        });
+    }
+}
+
+/// UI 线程侧处理结果：落快照 + 三态渲染 + 刷新
+unsafe fn on_net_job_done(job: NetJob) {
+    let o = &job.outcome;
+    // 快照用"应用前"状态（工作线程抓的），与回滚目标是同一份数据
+    if job.kind == JOB_APPLY {
+        write_snapshot(&o.pre_state);
+    }
+    let title = if job.kind == JOB_UNDO {
+        format!("撤销上次 - {}", job.label)
+    } else {
+        format!("应用配置 - {}", job.label)
+    };
+    if o.is_success() {
+        log_append(&format!("[{}] ✔ {}", now(), o.summary().replace('\n', " ")));
+        MessageBoxW(ui().hwnd, w(&o.summary()).as_ptr(), w(&title).as_ptr(), MB_ICONINFORMATION);
+    } else if o.is_partial() {
+        // 部分成功 ≠ 失败：绝不能再弹红色"应用失败"
+        log_append(&format!("[{}] ⚠ {}", now(), o.summary().replace('\n', " ")));
+        MessageBoxW(ui().hwnd, w(&o.summary()).as_ptr(), w(&title).as_ptr(), MB_ICONWARNING);
+    } else {
+        log_append(&format!("[{}] ✘ {}", now(), o.summary().replace('\n', " ")));
+        MessageBoxW(ui().hwnd, w(&o.summary()).as_ptr(), w(&title).as_ptr(), MB_ICONERROR);
+    }
+    if job.kind == JOB_APPLY && job.idx < ui().store.data.profiles.len() {
+        ui().store.data.profiles[job.idx].lastUsed = now_full();
+        let _ = ui().store.save();
+    }
+    crate::tray::set_tip(&netinfo::tray_tip());
+    refresh_adapters();
+    // 应用后立即重算"激活"标记：不等 8 秒轮询，用户点完确认框就能看到条目变绿加 ●
+    refresh_active_marks();
+}
+
 /// 完整应用流程（主界面双击/按钮与托盘菜单共用）：确认 → 快照 → netsh → 记录
 fn apply_profile_flow(idx: usize) {
     unsafe {
@@ -1389,12 +1451,14 @@ fn apply_profile_flow(idx: usize) {
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
             errs.push(format!("网关不合法: {}", p.gateway));
         }
-        for d in [&p.dns1, &p.dns2] {
-            for part in d.split([';', '；']) {
-                let part = part.trim();
-                if !part.is_empty() && crate::tools::parse_ipv4(part).is_none() {
-                    errs.push(format!("DNS 不合法: {}", part));
-                }
+        // DNS 拆分必须与执行层共用同一个函数（netinfo::split_dns_list），
+        // 否则"8.8.8.8;8.8.4.4"这里能过、netsh 却收到带分号的非法参数
+        for d in netinfo::split_dns_list(&p.dns1)
+            .into_iter()
+            .chain(netinfo::split_dns_list(&p.dns2))
+        {
+            if crate::tools::parse_ipv4(&d).is_none() {
+                errs.push(format!("DNS 不合法: {}", d));
             }
         }
         if !errs.is_empty() {
@@ -1408,13 +1472,14 @@ fn apply_profile_flow(idx: usize) {
         }
         // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
         // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
-        let dns2 = p.dns2.split([';', '；']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
-        let dns_show = if p.dns1.is_empty() {
+        let dns_all = netinfo::split_dns_list(&p.dns1)
+            .into_iter()
+            .chain(netinfo::split_dns_list(&p.dns2))
+            .collect::<Vec<_>>();
+        let dns_show = if dns_all.is_empty() {
             "无".to_string()
-        } else if dns2.is_empty() {
-            p.dns1.clone()
         } else {
-            format!("{} / {}", p.dns1, dns2)
+            dns_all.join(" / ")
         };
         let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
         let detail = if p.dhcp {
@@ -1443,21 +1508,9 @@ fn apply_profile_flow(idx: usize) {
         }
         ui().store.data.lastAdapter = adapter.clone();
         log_append(&format!("[{}] 正在应用「{}」到 {} ...", now(), p.name, adapter));
-        take_snapshot(&adapter);
         let _ = ui().store.save();
-        match netinfo::apply_profile(&adapter, &p) {
-            Ok(msg) => log_append(&format!("[{}] ✔ {}", now(), msg)),
-            Err(e) => {
-                log_append(&format!("[{}] ✘ 失败：{}", now(), e));
-                MessageBoxW(ui().hwnd, w(&e).as_ptr(), w("应用失败").as_ptr(), MB_ICONERROR);
-            }
-        }
-        ui().store.data.profiles[idx].lastUsed = now_full();
-        let _ = ui().store.save();
-        crate::tray::set_tip(&netinfo::tray_tip());
-        refresh_adapters();
-        // 应用后立即重算"激活"标记：不等 8 秒轮询，用户点完确认框就能看到条目变绿加 ●
-        refresh_active_marks();
+        // netsh 整段放到工作线程：UI 线程只负责弹确认框与收结果
+        spawn_net_job(JOB_APPLY, idx, p.name.clone(), adapter, p);
     }
 }
 
@@ -1975,6 +2028,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         tray::WM_TRAY => crate::tray::handle(hwnd, msg, wp, lp),
+        WM_APPLY_RESULT => {
+            // 工作线程回传的应用/撤销结果（模式同 multiping 的 WM_PING_RESULT）
+            let job = Box::from_raw(lp as *mut NetJob);
+            on_net_job_done(*job);
+            0
+        }
         WM_CONTEXTMENU => {
             if wp as usize == GetDlgItem(hwnd, IDC_TREE) as usize {
                 // 屏幕坐标是有符号数：左侧显示器 x/y 为负，按 u16 截断会变成 6 万多
