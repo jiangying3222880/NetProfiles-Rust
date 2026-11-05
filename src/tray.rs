@@ -51,7 +51,8 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         let hinst = GetModuleHandleW(null());
         let hicon = LoadIconW(hinst, 1 as *const u16);
         nid.hIcon = if hicon.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { hicon };
-        let tip = w("网络配置管理器  v1.2.0");
+        // 版本号来自 crate::version（单一来源 = Cargo.toml 的 package.version）
+        let tip = w(&format!("{}  v{}", crate::version::TITLE, crate::version::VERSION));
         for (i, c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = *c;
         }
@@ -266,7 +267,10 @@ unsafe fn entry_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
     }
     if cs.menu_about {
         items.push(TipItem {
-            text: "▸ 关于（v1.2.0）".into(), disabled: false, cmd: Some(CMD_ABOUT), bold: false
+            text: format!("▸ 关于（v{}）", crate::version::VERSION),
+            disabled: false,
+            cmd: Some(CMD_ABOUT),
+            bold: false,
         });
     }
     if cs.menu_exit {
@@ -331,7 +335,7 @@ unsafe fn add_switch_items(menu: *mut c_void, cs: &ContentCfg) {
     }
     add_sep(menu);
     if cs.menu_about {
-        add_item(menu, "关于 NetProfiles v1.2.0", CMD_ABOUT, false);
+        add_item(menu, &format!("关于 NetProfiles v{}", crate::version::VERSION), CMD_ABOUT, false);
     }
     if cs.sw_show_exit {
         add_item(menu, "退出", CMD_EXIT, false);
@@ -462,7 +466,7 @@ unsafe fn add_entry_items(menu: *mut c_void, cs: &ContentCfg) {
         if added {
             add_sep(menu);
         }
-        add_item(menu, "关于 NetProfiles v1.2.0", CMD_ABOUT, false);
+        add_item(menu, &format!("关于 NetProfiles v{}", crate::version::VERSION), CMD_ABOUT, false);
         added = true;
     }
     if cs.menu_exit {

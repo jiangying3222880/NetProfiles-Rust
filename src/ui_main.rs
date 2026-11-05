@@ -117,7 +117,8 @@ pub fn create() -> HWND {
         wc.lpszClassName = class.as_ptr();
         RegisterClassW(&wc);
 
-        let title = w("网络配置管理器  v1.2.0");
+        // 版本号来自 crate::version（单一来源 = Cargo.toml 的 package.version）
+        let title = w(&format!("{}  v{}", crate::version::TITLE, crate::version::VERSION));
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
