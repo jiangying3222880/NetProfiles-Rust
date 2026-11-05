@@ -28,10 +28,7 @@ fn main() {
     let skip_manifest = env::var("NP_SKIP_MANIFEST").is_ok();
     let rc = if skip_manifest { "app-icon.rc" } else { "app.rc" };
     for c in &candidates {
-        let st = Command::new(c)
-            .args(["-O", "coff", "-i", rc, "-o"])
-            .arg(&obj)
-            .status();
+        let st = Command::new(c).args(["-O", "coff", "-i", rc, "-o"]).arg(&obj).status();
         if matches!(st, Ok(s) if s.success()) && obj.exists() {
             println!("cargo:rustc-link-arg-bins={}", obj.display());
             break;

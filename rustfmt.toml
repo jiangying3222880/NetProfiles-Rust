@@ -1,0 +1,26 @@
+# NetProfiles 格式化规则（rustfmt）
+#
+# 背景：项目原本没有 rustfmt.toml，`cargo fmt --check` 实测有 287 处格式差异，
+# 差异几乎全部来自 rustfmt 默认启发式与本项目既有书写风格的冲突。
+# 本文件的目标只有一个：**把格式化的干扰降到最低**，让后续每个 diff 都是真改动。
+#
+# use_small_heuristics = "Max"
+#   本项目大量使用"一行放多个参数/多个语句"的紧凑写法，例如：
+#     unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, ...) -> HWND {
+#     let st = Command::new(c).args([...]).arg(&obj).status();
+#   rustfmt 默认启发式（Max 的反面）会把它们拆成多行。设成 Max 后实测 287 → 192 处。
+#
+# max_width = 120
+#   默认 100。项目现存 124 行超过 100 列（最长 160 列，见 src/netinfo.rs），
+#   放宽到 120 更贴近既有风格。与 reorder_imports=false 组合后实测 192 → 158 处。
+#
+# reorder_imports = false
+#   项目的 import 块是按"功能分组"手工排过序的，rustfmt 默认重排会打乱分组意图
+#   （例：{LVCOLUMNW, LVCF_FMT, ...} → {LVCFMT_LEFT, LVCF_FMT, ...}），故关闭。
+#   实测单独生效可减 12 处。
+#
+# 效果（对 0532818 基线实测）：287 处 → 158 处，减少 45%。
+edition = "2021"
+max_width = 120
+use_small_heuristics = "Max"
+reorder_imports = false

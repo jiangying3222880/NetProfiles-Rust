@@ -26,10 +26,9 @@ use windows_sys::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, HDC, TRANSPAREN
 use windows_sys::Win32::NetworkManagement::IpHelper::SendARP;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_DBLCLK, NMHDR,
+    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_DBLCLK, NMHDR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -180,38 +179,11 @@ unsafe fn build() {
     );
 
     ctl("STATIC", "网卡:", 0, 16, 58, 40, 18, -1);
-    let nic = ctl(
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
-        56,
-        54,
-        296,
-        320,
-        IDC_NIC,
-    );
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 56, 54, 296, 320, IDC_NIC);
     ctl("STATIC", "目标网段:", 0, 362, 58, 74, 18, -1);
-    let ed = ctl(
-        "EDIT",
-        "",
-        ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-        440,
-        54,
-        176,
-        24,
-        IDC_TARGET,
-    );
+    let ed = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 440, 54, 176, 24, IDC_TARGET);
     SendMessageW(ed, WM_SETFONT, crate::ui_main::ui_font() as WPARAM, 1);
-    ctl(
-        "BUTTON",
-        "开始扫描",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        628,
-        52,
-        88,
-        28,
-        IDC_START,
-    );
+    ctl("BUTTON", "开始扫描", BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 628, 52, 88, 28, IDC_START);
     ctl("BUTTON", "停止", BS_PUSHBUTTON as u32 | WS_TABSTOP, 722, 52, 58, 28, IDC_STOP);
     ctl("BUTTON", "导出 CSV…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 786, 52, 98, 28, IDC_CSV);
 
@@ -419,10 +391,7 @@ fn fmt_ip(o: [u8; 4]) -> String {
 }
 
 fn fmt_mac(m: &[u8; 8]) -> String {
-    format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        m[0], m[1], m[2], m[3], m[4], m[5]
-    )
+    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
 /// OUI 前缀 → 厂商（前缀均按 IEEE 注册核实过；未知返回空串）
@@ -431,12 +400,11 @@ fn vendor_of(mac: &str) -> &'static str {
     let p = p.to_ascii_uppercase();
     match p.as_str() {
         // 海康威视
-        "44:19:B6" | "4C:BD:8F" | "BC:AD:28" | "18:68:CB" | "C0:56:E3" | "64:DB:8B"
-        | "A4:14:37" | "94:E1:AC" | "B4:A3:82" | "28:57:BE" | "C4:2F:90" | "54:C4:15"
-        | "98:9D:E5" => "海康威视",
+        "44:19:B6" | "4C:BD:8F" | "BC:AD:28" | "18:68:CB" | "C0:56:E3" | "64:DB:8B" | "A4:14:37" | "94:E1:AC"
+        | "B4:A3:82" | "28:57:BE" | "C4:2F:90" | "54:C4:15" | "98:9D:E5" => "海康威视",
         // 浙江大华
-        "3C:EF:8C" | "3C:E3:6B" | "4C:11:BF" | "90:02:A9" | "14:A7:8B" | "38:AF:29"
-        | "BC:32:5F" | "E0:50:8B" | "9C:14:63" | "08:ED:ED" => "大华",
+        "3C:EF:8C" | "3C:E3:6B" | "4C:11:BF" | "90:02:A9" | "14:A7:8B" | "38:AF:29" | "BC:32:5F" | "E0:50:8B"
+        | "9C:14:63" | "08:ED:ED" => "大华",
         // 宇视
         "48:EA:63" => "宇视",
         // 华为
@@ -567,10 +535,7 @@ unsafe fn finish() {
             secs
         ));
     } else {
-        set_stat(&format!(
-            "扫描完成 {:.1} 秒：{} / {} 个地址有人使用。",
-            secs, n, total
-        ));
+        set_stat(&format!("扫描完成 {:.1} 秒：{} / {} 个地址有人使用。", secs, n, total));
     }
     resort();
 }
@@ -578,11 +543,7 @@ unsafe fn finish() {
 /// 扫完后按 IP 数值排序重建列表
 unsafe fn resort() {
     let mut v = FOUND.lock().unwrap().clone();
-    v.sort_by_key(|f| {
-        f.ip.parse::<Ipv4Addr>()
-            .map(|x| u32::from(x))
-            .unwrap_or(u32::MAX)
-    });
+    v.sort_by_key(|f| f.ip.parse::<Ipv4Addr>().map(|x| u32::from(x)).unwrap_or(u32::MAX));
     let lv = GetDlgItem(h(), IDC_LIST);
     SendMessageW(lv, WM_SETREDRAW, 0, 0);
     SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
@@ -629,12 +590,7 @@ unsafe fn selected_row() -> Option<Found> {
         let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
     };
-    Some(Found {
-        ip: read(0),
-        mac: read(1),
-        vendor: read(2),
-        note: read(3),
-    })
+    Some(Found { ip: read(0), mac: read(1), vendor: read(2), note: read(3) })
 }
 
 unsafe fn copy_text(s: &str) {
@@ -774,11 +730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let id = GetDlgCtrlID(lp as HWND);
             SetTextColor(
                 hdc,
-                if id == IDC_STAT || id == IDC_HINT || id == IDC_HINT + 100 {
-                    CLR_GRAY
-                } else {
-                    theme::CLR_TEXT
-                },
+                if id == IDC_STAT || id == IDC_HINT || id == IDC_HINT + 100 { CLR_GRAY } else { theme::CLR_TEXT },
             );
             theme::bg_brush() as LRESULT
         }

@@ -49,10 +49,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new_id() -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let mut x = nanos as u64 ^ (std::process::id() as u64) << 32;
         let mut s = String::with_capacity(32);
         const HEX: &[u8] = b"0123456789abcdef";
@@ -194,10 +191,7 @@ impl Store {
                     // 绝不能当空数据吞掉——否则界面照常显示空列表，
                     // 用户下一次保存就把原文件覆盖，全部配置永久丢失。
                     let backup = quarantine_corrupt(&file);
-                    log_to_file(
-                        &file,
-                        &format!("配置文件解析失败：{}；留证文件：{}", e, backup.display()),
-                    );
+                    log_to_file(&file, &format!("配置文件解析失败：{}；留证文件：{}", e, backup.display()));
                     state = LoadState::Corrupt { backup };
                 }
             },
@@ -276,14 +270,8 @@ impl Store {
     fn show_startup_message(&self) {
         if let Some((text, title)) = self.startup_message() {
             unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION,
-                };
-                let icon = if matches!(&self.state, LoadState::Loaded) {
-                    MB_ICONINFORMATION
-                } else {
-                    MB_ICONERROR
-                };
+                use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION};
+                let icon = if matches!(&self.state, LoadState::Loaded) { MB_ICONINFORMATION } else { MB_ICONERROR };
                 MessageBoxW(
                     std::ptr::null_mut(),
                     crate::util::w(&text).as_ptr(),
@@ -304,12 +292,7 @@ impl Store {
         };
         log_to_file(
             &self.data_file,
-            &format!(
-                "加载配置：路径={} 状态={} 条数={}",
-                self.data_file.display(),
-                s,
-                self.data.profiles.len()
-            ),
+            &format!("加载配置：路径={} 状态={} 条数={}", self.data_file.display(), s, self.data.profiles.len()),
         );
     }
 
@@ -330,10 +313,7 @@ impl Store {
                 }
             }
         }
-        format!(
-            "配置文件位置：{}\r\n注意：不在程序目录（程序目录不可写），配置文件保存在这里。",
-            p
-        )
+        format!("配置文件位置：{}\r\n注意：不在程序目录（程序目录不可写），配置文件保存在这里。", p)
     }
 
     /// 保存配置。写盘前有两道防线：
@@ -508,23 +488,15 @@ pub fn encode_store_data(data: &StoreData) -> Result<Vec<u8>, String> {
 }
 
 fn parent_dir(path: &Path) -> PathBuf {
-    path.parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| d.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
+    path.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn file_stem(path: &Path) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "profiles.json".to_string())
+    path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "profiles.json".to_string())
 }
 
 fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// UTC 秒 → 东八区 (年, 月, 日, 时, 分, 秒)（Howard Hinnant civil_from_days）
@@ -584,11 +556,7 @@ fn read_file_bytes(path: &Path) -> ReadOutcome {
 
 /// 解析 profiles.json（C# 版可能带 UTF-8 BOM）
 fn parse_store_data(bytes: &[u8]) -> Result<StoreData, String> {
-    let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
-    } else {
-        bytes
-    };
+    let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { bytes };
     serde_json::from_slice::<StoreData>(body).map_err(|e| e.to_string())
 }
 
@@ -601,10 +569,8 @@ fn quarantine_corrupt(file: &Path) -> PathBuf {
 
 /// 半截 tmp 改名留证：`profiles.json.tmp-<pid>` → `profiles.json.tmp-<pid>-broken-<ts>`
 fn quarantine_broken_tmp(p: &Path) -> PathBuf {
-    let name = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "profiles.json.tmp".to_string());
+    let name =
+        p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "profiles.json.tmp".to_string());
     let q = p.with_file_name(format!("{}-broken-{}", name, unix_secs()));
     let _ = fs::rename(p, &q);
     q
@@ -612,11 +578,7 @@ fn quarantine_broken_tmp(p: &Path) -> PathBuf {
 
 enum RecoverOutcome {
     None,
-    Restored {
-        data: StoreData,
-        from: PathBuf,
-        backup: Option<PathBuf>,
-    },
+    Restored { data: StoreData, from: PathBuf, backup: Option<PathBuf> },
     Failed(String),
 }
 
@@ -654,10 +616,7 @@ fn recover_from_tmp(file: &Path) -> RecoverOutcome {
             Err(_) => {
                 // 半截 tmp：绝不恢复，改名留证
                 let q = quarantine_broken_tmp(&p);
-                log_to_file(
-                    file,
-                    &format!("发现无法解析的临时文件，已留证不恢复：{}", q.display()),
-                );
+                log_to_file(file, &format!("发现无法解析的临时文件，已留证不恢复：{}", q.display()));
             }
         }
     }
@@ -684,10 +643,7 @@ fn recover_from_tmp(file: &Path) -> RecoverOutcome {
         };
         match atomic_write(file, &bytes) {
             Ok(()) => {
-                log_to_file(
-                    file,
-                    &format!("已从临时文件恢复配置：{}", p.display()),
-                );
+                log_to_file(file, &format!("已从临时文件恢复配置：{}", p.display()));
                 return RecoverOutcome::Restored { data: d, from: p, backup };
             }
             Err(e) => {
@@ -748,12 +704,7 @@ fn is_dir_writable(dir: &std::path::Path) -> bool {
             let _ = fs::remove_file(&probe);
         }
     }
-    let ok = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&probe)
-        .is_ok();
+    let ok = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe).is_ok();
     if ok {
         let _ = fs::remove_file(&probe);
     }
@@ -784,9 +735,7 @@ impl Store {
             .unwrap_or_default()
     }
     pub fn s_set_str_list(&mut self, key: &str, list: &[String]) {
-        self.data
-            .settings
-            .insert(key.into(), serde_json::json!(list));
+        self.data.settings.insert(key.into(), serde_json::json!(list));
     }
 
     /// 动作内容编号：0=悬停 1=左键 2=右键（默认：悬停=详情 1，左键=入口 2，右键=切换 0）
@@ -848,25 +797,58 @@ pub struct ContentCfg {
 impl Default for ContentCfg {
     fn default() -> Self {
         ContentCfg {
-            show_ip: true, show_mask: true, show_gw: true, show_dns: true,
-            show_mac: true, show_down: true,
-            sw_grouped: true, sw_max: 0, sw_per: 0, sw_show_exit: true,
-            menu_main: true, menu_tools: true, menu_multiping: true, menu_mask: true,
-            menu_portscan: true, menu_cam: true, menu_ipscan: true, menu_win: true, menu_ncpa: true, menu_netsharing: true,
-            menu_panel: true, menu_devmgr: true, menu_status: false, menu_about: true,
+            show_ip: true,
+            show_mask: true,
+            show_gw: true,
+            show_dns: true,
+            show_mac: true,
+            show_down: true,
+            sw_grouped: true,
+            sw_max: 0,
+            sw_per: 0,
+            sw_show_exit: true,
+            menu_main: true,
+            menu_tools: true,
+            menu_multiping: true,
+            menu_mask: true,
+            menu_portscan: true,
+            menu_cam: true,
+            menu_ipscan: true,
+            menu_win: true,
+            menu_ncpa: true,
+            menu_netsharing: true,
+            menu_panel: true,
+            menu_devmgr: true,
+            menu_status: false,
+            menu_about: true,
             menu_exit: true,
         }
     }
 }
 
 const BOOL_KEYS: [(&str, bool); 23] = [
-    ("showIp", true), ("showMask", true), ("showGw", true), ("showDns", true),
-    ("showMac", true), ("showDown", true),
-    ("swGrouped", true), ("swShowExit", true),
-    ("menuMain", true), ("menuTools", true), ("menuMultiPing", true), ("menuMask", true),
-    ("menuPortScan", true), ("menuCam", true), ("menuIpScan", true), ("menuWin", true), ("menuNcpa", true),
+    ("showIp", true),
+    ("showMask", true),
+    ("showGw", true),
+    ("showDns", true),
+    ("showMac", true),
+    ("showDown", true),
+    ("swGrouped", true),
+    ("swShowExit", true),
+    ("menuMain", true),
+    ("menuTools", true),
+    ("menuMultiPing", true),
+    ("menuMask", true),
+    ("menuPortScan", true),
+    ("menuCam", true),
+    ("menuIpScan", true),
+    ("menuWin", true),
+    ("menuNcpa", true),
     ("menuNetSharing", true),
-    ("menuPanel", true), ("menuDevMgr", true), ("menuStatus", false), ("menuAbout", true),
+    ("menuPanel", true),
+    ("menuDevMgr", true),
+    ("menuStatus", false),
+    ("menuAbout", true),
     ("menuExit", true),
 ];
 
@@ -949,10 +931,7 @@ mod tests {
     // ---------- 测试脚手架 ----------
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let d = std::env::temp_dir().join(format!("np-store-{}-{}-{}", tag, std::process::id(), nanos));
         fs::create_dir_all(&d).expect("创建临时目录失败");
         d
@@ -977,12 +956,7 @@ mod tests {
     }
 
     fn store_of(dir: &Path, data: StoreData) -> Store {
-        Store {
-            data_file: dir.join("profiles.json"),
-            data,
-            state: LoadState::Loaded,
-            notice: None,
-        }
+        Store { data_file: dir.join("profiles.json"), data, state: LoadState::Loaded, notice: None }
     }
 
     // ---------- 原子写 / 编码 ----------
@@ -1064,24 +1038,12 @@ mod tests {
             s => panic!("应判定为 Corrupt，实际={:?}", s),
         };
         assert!(backup.exists(), "留证文件必须真实存在：{}", backup.display());
-        assert!(
-            backup.to_string_lossy().contains("corrupt-"),
-            "留证文件名应带 corrupt- 标记：{}",
-            backup.display()
-        );
+        assert!(backup.to_string_lossy().contains("corrupt-"), "留证文件名应带 corrupt- 标记：{}", backup.display());
         assert!(!f.exists(), "损坏原文件应被改名留证");
         assert!(st.write_protected(), "Corrupt 必须进入写保护状态");
         let msg = st.startup_message().expect("Corrupt 必须弹窗");
-        assert!(
-            msg.0.contains(&backup.display().to_string()),
-            "弹窗必须给出留证文件的真实路径，实际={}",
-            msg.0
-        );
-        assert!(
-            !msg.0.contains(".bak 备份或导入恢复"),
-            "弹窗不能再指向不存在的 .bak 备份，实际={}",
-            msg.0
-        );
+        assert!(msg.0.contains(&backup.display().to_string()), "弹窗必须给出留证文件的真实路径，实际={}", msg.0);
+        assert!(!msg.0.contains(".bak 备份或导入恢复"), "弹窗不能再指向不存在的 .bak 备份，实际={}", msg.0);
         let err = st.save().expect_err("Corrupt 状态必须拒绝写入");
         assert!(err.contains("拒绝写入"), "错误文案应说明拒绝写入，实际={}", err);
     }
@@ -1194,11 +1156,7 @@ mod tests {
         let ts = backup_timestamp();
         assert_eq!(ts.len(), 15, "备份时间戳应为 yyyyMMdd-HHmmss 格式，实际={}", ts);
         assert_eq!(ts.as_bytes()[8], b'-', "第 9 位应是分隔符 '-'，实际={}", ts);
-        assert!(
-            ts.chars().all(|c| c.is_ascii_digit() || c == '-'),
-            "只能含数字与分隔符，实际={}",
-            ts
-        );
+        assert!(ts.chars().all(|c| c.is_ascii_digit() || c == '-'), "只能含数字与分隔符，实际={}", ts);
         let y: i64 = ts[0..4].parse().expect("年份应可解析");
         assert!(y >= 2024, "年份应合理，实际={}", ts);
     }
@@ -1208,11 +1166,7 @@ mod tests {
         let dir = temp_dir("bak-name");
         let src = dir.join("profiles.json");
         let a = backup_file_path(&src);
-        assert!(
-            a.to_string_lossy().contains(".bak-"),
-            "备份名应含 .bak-，实际={}",
-            a.display()
-        );
+        assert!(a.to_string_lossy().contains(".bak-"), "备份名应含 .bak-，实际={}", a.display());
         fs::write(&a, b"x").expect("写备份失败");
         let b = backup_file_path(&src);
         assert_ne!(a, b, "同秒内两次备份不能同名：{} / {}", a.display(), b.display());

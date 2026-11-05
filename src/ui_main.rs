@@ -9,25 +9,19 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HFONT,
-};
+use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HFONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ETCHEDFRAME, SS_ETCHEDVERT};
 use windows_sys::Win32::UI::Controls::{
-    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
-    EM_REPLACESEL, EM_SETSEL, NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO,
-    TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_DROPHILITE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_ROOT,
-    TVIF_PARAM, TVIF_TEXT, TVI_LAST,
-    TVI_ROOT, TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVM_DELETEITEM, TVM_EXPAND,
-    TVM_GETITEMRECT, TVM_GETITEMSTATE, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST,
-    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETINSERTMARK, TVM_SETITEMW, TVN_BEGINDRAGW,
-    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT, EM_REPLACESEL, EM_SETSEL,
+    NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
+    TVGN_DROPHILITE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT, TVI_LAST, TVI_ROOT,
+    TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT, TVM_GETITEMSTATE,
+    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETINSERTMARK, TVM_SETITEMW,
+    TVN_BEGINDRAGW, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
     TVN_SELCHANGEDW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -117,11 +111,7 @@ pub fn create() -> HWND {
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
         let hicon = LoadIconW(hinst, 1 as *const u16); // 资源 ID 1 = app.ico
-        wc.hIcon = if hicon.is_null() {
-            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
-        } else {
-            hicon
-        };
+        wc.hIcon = if hicon.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { hicon };
         wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
         wc.hbrBackground = theme::bg_brush();
         wc.lpszClassName = class.as_ptr();
@@ -161,17 +151,7 @@ pub fn create() -> HWND {
     }
 }
 
-unsafe fn ctl(
-    class: &str,
-    text: &str,
-    style: u32,
-    ex: u32,
-    x: i32,
-    y: i32,
-    wd: i32,
-    ht: i32,
-    id: i32,
-) -> HWND {
+unsafe fn ctl(class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, wd: i32, ht: i32, id: i32) -> HWND {
     let hinst = GetModuleHandleW(null());
     let h = CreateWindowExW(
         ex,
@@ -217,17 +197,20 @@ unsafe fn build_controls() {
 
     // ===== 左列：配置列表 =====
     ctl("STATIC", "配置列表（双击应用 • 右键更多）", 0, 0, 10, 54, 288, 20, -1);
-    let search = ctl(
-        "EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 8, 78, 292, 25, IDC_SEARCH,
-    );
+    let search = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 8, 78, 292, 25, IDC_SEARCH);
     set_cue(search, "搜索配置名、分组、IP、备注");
 
     let tree = ctl(
-        "SysTreeView32", "",
+        "SysTreeView32",
+        "",
         // TVS_HASBUTTONS：分组前显示 +/−，点击即可收起/展开（两者互斥由树控件自带）
-        TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT
-            | WS_TABSTOP,
-        WS_EX_CLIENTEDGE, 8, 110, 292, 480, IDC_TREE,
+        TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | WS_TABSTOP,
+        WS_EX_CLIENTEDGE,
+        8,
+        110,
+        292,
+        480,
+        IDC_TREE,
     );
     // 子类化：拖动分组时接管鼠标消息（树控件本身不支持拖放排序）
     let old = SetWindowLongPtrW(tree, GWLP_WNDPROC, tree_proc as *const () as isize);
@@ -263,7 +246,17 @@ unsafe fn build_controls() {
     label(646, 206, 52, "DNS");
     ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 706, 202, 266, 25, IDC_DNS);
     label(320, 238, 52, "备注");
-    ctl("EDIT", "", ES_MULTILINE as u32 | ES_WANTRETURN as u32 | WS_VSCROLL, WS_EX_CLIENTEDGE, 372, 234, 600, 46, IDC_NOTE);
+    ctl(
+        "EDIT",
+        "",
+        ES_MULTILINE as u32 | ES_WANTRETURN as u32 | WS_VSCROLL,
+        WS_EX_CLIENTEDGE,
+        372,
+        234,
+        600,
+        46,
+        IDC_NOTE,
+    );
 
     button(320, 296, 86, "应用配置", IDC_APPLY);
     button(410, 296, 86, "保存修改", IDC_SAVE);
@@ -289,9 +282,15 @@ unsafe fn build_controls() {
     // ===== 运行日志 =====
     ctl("STATIC", "运行日志", 0, 0, 322, 462, 300, 20, -1);
     ctl(
-        "EDIT", "",
+        "EDIT",
+        "",
         ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
-        WS_EX_CLIENTEDGE, 320, 484, 660, 116, IDC_LOG,
+        WS_EX_CLIENTEDGE,
+        320,
+        484,
+        660,
+        116,
+        IDC_LOG,
     );
 
     // 模式下拉
@@ -328,11 +327,7 @@ pub fn store() -> &'static mut Store {
 /// 导入前备份当前数据文件
 pub fn backup_current() -> Result<String, String> {
     let src = store().data_file.clone();
-    let bak = std::path::PathBuf::from(format!(
-        "{}.bak-{}",
-        src.display(),
-        now_full().replace(['-', ' ', ':'], "")
-    ));
+    let bak = std::path::PathBuf::from(format!("{}.bak-{}", src.display(), now_full().replace(['-', ' ', ':'], "")));
     std::fs::copy(&src, &bak).map_err(|e| e.to_string())?;
     Ok(bak.display().to_string())
 }
@@ -375,10 +370,7 @@ fn snap_file() -> std::path::PathBuf {
 fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "snapshot".into());
+    let stem = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "snapshot".into());
     // 临时名带 PID：并发/重入不会互相覆盖
     let tmp = dir.join(format!("{}.tmp-{}", stem, std::process::id()));
     {
@@ -411,9 +403,7 @@ unsafe fn write_snapshot(state: &netinfo::NicState) {
 /// 从快照 JSON 构造一条 Profile —— 撤销走与"应用"完全相同的事务路径。
 fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     let mut p = Profile::default();
-    let get_str = |k: &str| -> String {
-        snap.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-    };
+    let get_str = |k: &str| -> String { snap.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string() };
     let get_vec = |k: &str| -> Vec<String> {
         snap.get(k)
             .and_then(|x| x.as_array())
@@ -431,11 +421,7 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     p.ips = ips;
     // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
     let mask0 = masks.first().cloned().unwrap_or_default();
-    p.mask = if crate::tools::mask_to_bits(&mask0) > 0 {
-        mask0
-    } else {
-        "255.255.255.0".into()
-    };
+    p.mask = if crate::tools::mask_to_bits(&mask0).is_some() { mask0 } else { "255.255.255.0".into() };
     p.gateway = get_str("gateway");
     // 多个 DNS 用 `;` 串起来 —— 执行层会拆开并按 index 递增写入
     p.dns1 = dns.join(";");
@@ -492,11 +478,8 @@ unsafe fn refresh_adapters() -> bool {
     let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
     SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
     let nics = netinfo::get_nics();
-    let sig = nics
-        .iter()
-        .map(|n| format!("{}|{}|{}", n.name, n.up as u8, n.disabled as u8))
-        .collect::<Vec<_>>()
-        .join(";");
+    let sig =
+        nics.iter().map(|n| format!("{}|{}|{}", n.name, n.up as u8, n.disabled as u8)).collect::<Vec<_>>().join(";");
     let changed = sig != LAST_NIC_SIG;
     LAST_NIC_SIG = sig;
     // 差异写日志（新增/移除），首次加载不记
@@ -543,7 +526,7 @@ unsafe fn refresh_adapters() -> bool {
             continue;
         }
         let mut s = format!("{}  {}", n.name, n.ips[0]);
-        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m)).unwrap_or(0);
+        let bits = n.masks.first().map(|m| crate::tools::mask_to_bits(m).unwrap_or(0)).unwrap_or(0);
         if bits > 0 {
             s.push_str(&format!("/{}", bits));
         }
@@ -898,10 +881,9 @@ unsafe fn drag_finish(tree: HWND) {
         let tgt_name = tree_item_text(tree, tgt as HWND);
         let keep = ui().current;
         let mut order = ui().store.groups();
-        let (Some(si), Some(mut ti)) = (
-            order.iter().position(|x| *x == src_name),
-            order.iter().position(|x| *x == tgt_name),
-        ) else {
+        let (Some(si), Some(mut ti)) =
+            (order.iter().position(|x| *x == src_name), order.iter().position(|x| *x == tgt_name))
+        else {
             return;
         };
         order.remove(si);
@@ -962,11 +944,7 @@ unsafe fn drag_finish(tree: HWND) {
                 Some(at) => outcome = Some(at),
                 None => return,
             }
-            let dest = if tg_group.is_empty() {
-                "未分组".to_string()
-            } else {
-                format!("分组「{}」", tg_group)
-            };
+            let dest = if tg_group.is_empty() { "未分组".to_string() } else { format!("分组「{}」", tg_group) };
             let neighbor = &ui().store.data.profiles[outcome.unwrap()];
             log_append(&format!(
                 "[{}] 已把「{}」移到 {} 的{}「{}」",
@@ -1092,17 +1070,10 @@ pub fn drag_test(cmd: &str) {
     };
     out.push_str("\r\n\r\n当前顺序：\r\n");
     for (i, p) in store.data.profiles.iter().enumerate() {
-        out.push_str(&format!(
-            "[{}] {} (group={})\r\n",
-            i,
-            p.name,
-            if p.group.is_empty() { "-" } else { &p.group }
-        ));
+        out.push_str(&format!("[{}] {} (group={})\r\n", i, p.name, if p.group.is_empty() { "-" } else { &p.group }));
     }
-    let dir = Store::resolve_data_file()
-        .parent()
-        .map(|d| d.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir =
+        Store::resolve_data_file().parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
     let _ = std::fs::write(dir.join("dragtest_result.txt"), out);
 }
 
@@ -1280,11 +1251,7 @@ unsafe fn collect_editor(p: &mut Profile) {
     p.adapter = adapter_name();
     p.dhcp = SendMessageW(GetDlgItem(u.hwnd, IDC_MODE), CB_GETCURSEL, 0, 0) == 1;
     let ip_text = get_text(GetDlgItem(u.hwnd, IDC_IPS));
-    p.ips = ip_text
-        .split([';', '；'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    p.ips = ip_text.split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     p.mask = get_text(GetDlgItem(u.hwnd, IDC_MASK));
     p.gateway = get_text(GetDlgItem(u.hwnd, IDC_GW));
     p.dns1 = get_text(GetDlgItem(u.hwnd, IDC_DNS));
@@ -1376,12 +1343,7 @@ fn spawn_net_job(kind: u8, idx: usize, label: String, adapter: String, p: Profil
         let hwnd = ui().hwnd as usize;
         std::thread::spawn(move || {
             let outcome = netinfo::apply_profile(&adapter, &p);
-            let job = Box::new(NetJob {
-                kind,
-                idx,
-                label,
-                outcome,
-            });
+            let job = Box::new(NetJob { kind, idx, label, outcome });
             PostMessageW(hwnd as HWND, WM_APPLY_RESULT, 0, Box::into_raw(job) as LPARAM);
         });
     }
@@ -1435,7 +1397,12 @@ fn apply_profile_flow(idx: usize) {
         let p = ui().store.data.profiles[idx].clone();
         let adapter = if p.adapter.is_empty() { adapter_name() } else { p.adapter.clone() };
         if adapter.is_empty() {
-            MessageBoxW(ui().hwnd, w("这条配置没有指定网卡，请先在编辑区选择网卡。").as_ptr(), w("应用配置").as_ptr(), MB_ICONINFORMATION);
+            MessageBoxW(
+                ui().hwnd,
+                w("这条配置没有指定网卡，请先在编辑区选择网卡。").as_ptr(),
+                w("应用配置").as_ptr(),
+                MB_ICONINFORMATION,
+            );
             return;
         }
         // 应用前白名单校验全部字段：确认框显示什么就应用什么，畸形值一律挡在 netsh 之前
@@ -1445,7 +1412,7 @@ fn apply_profile_flow(idx: usize) {
                 errs.push(format!("IP 地址不合法: {}", ip));
             }
         }
-        if !p.dhcp && crate::tools::mask_to_bits(&p.mask) == 0 {
+        if !p.dhcp && crate::tools::mask_to_bits(&p.mask).is_none() {
             errs.push(format!("子网掩码不合法: {}", p.mask));
         }
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
@@ -1453,10 +1420,7 @@ fn apply_profile_flow(idx: usize) {
         }
         // DNS 拆分必须与执行层共用同一个函数（netinfo::split_dns_list），
         // 否则"8.8.8.8;8.8.4.4"这里能过、netsh 却收到带分号的非法参数
-        for d in netinfo::split_dns_list(&p.dns1)
-            .into_iter()
-            .chain(netinfo::split_dns_list(&p.dns2))
-        {
+        for d in netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)) {
             if crate::tools::parse_ipv4(&d).is_none() {
                 errs.push(format!("DNS 不合法: {}", d));
             }
@@ -1472,15 +1436,9 @@ fn apply_profile_flow(idx: usize) {
         }
         // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
         // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
-        let dns_all = netinfo::split_dns_list(&p.dns1)
-            .into_iter()
-            .chain(netinfo::split_dns_list(&p.dns2))
-            .collect::<Vec<_>>();
-        let dns_show = if dns_all.is_empty() {
-            "无".to_string()
-        } else {
-            dns_all.join(" / ")
-        };
+        let dns_all =
+            netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)).collect::<Vec<_>>();
+        let dns_show = if dns_all.is_empty() { "无".to_string() } else { dns_all.join(" / ") };
         let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
         let detail = if p.dhcp {
             format!("获取方式: 自动获取（DHCP）\nDNS: {}", dns_show)
@@ -1495,11 +1453,7 @@ fn apply_profile_flow(idx: usize) {
         };
         let r = MessageBoxW(
             ui().hwnd,
-            w(&format!(
-                "即将修改网卡【{}】\n\n{}\n\n网络会短暂中断几秒，确定继续？",
-                adapter, detail
-            ))
-            .as_ptr(),
+            w(&format!("即将修改网卡【{}】\n\n{}\n\n网络会短暂中断几秒，确定继续？", adapter, detail)).as_ptr(),
             w(&format!("应用配置 - {}", p.name)).as_ptr(),
             MB_OKCANCEL | MB_ICONQUESTION,
         );
@@ -1657,7 +1611,12 @@ unsafe fn do_probe() {
     let ip = get_text(GetDlgItem(ui().hwnd, IDC_IPS));
     let ip = ip.split([';', '；']).next().unwrap_or("").trim().to_string();
     if crate::tools::parse_ipv4(&ip).is_none() {
-        MessageBoxW(ui().hwnd, w("IP 地址栏不是合法的 IPv4 地址").as_ptr(), w("查 IP 占用").as_ptr(), MB_ICONINFORMATION);
+        MessageBoxW(
+            ui().hwnd,
+            w("IP 地址栏不是合法的 IPv4 地址").as_ptr(),
+            w("查 IP 占用").as_ptr(),
+            MB_ICONINFORMATION,
+        );
         return;
     }
     let _ = netinfo::ping(&ip);
@@ -1702,7 +1661,14 @@ unsafe fn open_path(path: &str) {
 unsafe fn open_control(args: &str) {
     let f = w(&crate::netinfo::sys_exe("control.exe"));
     let a = w(args);
-    ShellExecuteW(ui().hwnd, null(), f.as_ptr(), if args.is_empty() { null() } else { a.as_ptr() }, null(), SW_SHOWNORMAL);
+    ShellExecuteW(
+        ui().hwnd,
+        null(),
+        f.as_ptr(),
+        if args.is_empty() { null() } else { a.as_ptr() },
+        null(),
+        SW_SHOWNORMAL,
+    );
 }
 
 pub unsafe fn init_after_show() {
@@ -1838,11 +1804,7 @@ unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
                 // 树的节点顺序 = 真实分组 + 末尾可选的"未分组"伪节点；
                 // 超出真实分组数量时说明点的是未分组，真实分组名是空串
                 let gs = ui().store.groups();
-                hit_group = if gi < gs.len() {
-                    Some(gs[gi].clone())
-                } else {
-                    Some(String::new())
-                };
+                hit_group = if gi < gs.len() { Some(gs[gi].clone()) } else { Some(String::new()) };
             } else {
                 hit_cfg = true;
             }
@@ -1868,15 +1830,7 @@ unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
     }
     // 缺 SetForegroundWindow 时点菜单外部菜单不消失
     SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        x.max(0),
-        y.max(0),
-        0,
-        hwnd,
-        null(),
-    );
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x.max(0), y.max(0), 0, hwnd, null());
     DestroyMenu(menu);
     if cmd != 0 {
         SendMessageW(hwnd, WM_COMMAND, (cmd as usize) & 0xFFFF, 0);
@@ -1927,7 +1881,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         if g.is_empty() {
                             log_append(&format!("[{}] 分组名不能为空", now()));
                         } else if ui().store.groups().iter().any(|x| *x == g) {
-                            MessageBoxW(ui().hwnd, w(&format!("分组【{}】已存在。", g)).as_ptr(), w("新建分组").as_ptr(), MB_ICONINFORMATION);
+                            MessageBoxW(
+                                ui().hwnd,
+                                w(&format!("分组【{}】已存在。", g)).as_ptr(),
+                                w("新建分组").as_ptr(),
+                                MB_ICONINFORMATION,
+                            );
                         } else {
                             *std::ptr::addr_of_mut!(NEW_IN_GROUP) = Some(g.clone());
                             do_new();

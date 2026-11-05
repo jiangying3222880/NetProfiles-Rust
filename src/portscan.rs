@@ -12,16 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    InvalidateRect, SetBkMode, SetTextColor, HDC, TRANSPARENT,
-};
+use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, SetBkMode, SetTextColor, HDC, TRANSPARENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVM_SETITEMCOUNT, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK, NMHDR, PBM_SETRANGE32,
-    PBM_SETPOS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEM, LVM_SETITEMCOUNT, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK,
+    NMHDR, PBM_SETRANGE32, PBM_SETPOS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -50,8 +47,8 @@ const CH: i32 = 620;
 const CLR_GRAY: u32 = 0x008C_8C8C;
 
 const COMMON_PORTS: &[u16] = &[
-    21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 1521, 3306, 3389, 5432,
-    5900, 6379, 8080, 8443, 9000, 27017,
+    21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 8080,
+    8443, 9000, 27017,
 ];
 const WEB_PORTS: &str = "80,443,8000,8008,8080,8081,8443,8888,9000,9090";
 
@@ -156,8 +153,14 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x, y, wd, ht,
-        h(), id as *mut c_void, hinst, null() as *const c_void,
+        x,
+        y,
+        wd,
+        ht,
+        h(),
+        id as *mut c_void,
+        hinst,
+        null() as *const c_void,
     );
     apply_font(c, crate::ui_main::ui_font());
     c
@@ -196,35 +199,19 @@ unsafe fn build() {
         0, 16, 46, 748, 20, IDC_HINT,
     );
 
-    ctl(
-        "BUTTON", "TCP",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        16, 76, 64, 24, IDC_TCP,
-    );
-    ctl(
-        "BUTTON", "UDP",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        88, 76, 64, 24, IDC_UDP,
-    );
+    ctl("BUTTON", "TCP", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 16, 76, 64, 24, IDC_TCP);
+    ctl("BUTTON", "UDP", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 88, 76, 64, 24, IDC_UDP);
     SendDlgItemMessageW(h(), IDC_TCP, BM_SETCHECK, 1, 0);
     SendDlgItemMessageW(h(), IDC_UDP, BM_SETCHECK, 1, 0);
 
     let preset = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 160, 74, 200, 200, IDC_PRESET);
-    for t in [
-        "预设：常用 25 个端口",
-        "预设：1 - 1024",
-        "预设：1 - 10000",
-        "预设：1 - 65535（慢）",
-        "预设：Web 常用端口",
-    ] {
+    for t in
+        ["预设：常用 25 个端口", "预设：1 - 1024", "预设：1 - 10000", "预设：1 - 65535（慢）", "预设：Web 常用端口"]
+    {
         SendMessageW(preset, CB_ADDSTRING, 0, w(t).as_ptr() as isize);
     }
 
-    ctl(
-        "BUTTON", "只显示开放端口",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        376, 78, 140, 24, IDC_ONLYOPEN,
-    );
+    ctl("BUTTON", "只显示开放端口", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 376, 78, 140, 24, IDC_ONLYOPEN);
     ctl("BUTTON", "开始扫描", BS_PUSHBUTTON as u32 | WS_TABSTOP, 528, 74, 84, 28, IDC_START);
     ctl("BUTTON", "停止", BS_PUSHBUTTON as u32 | WS_TABSTOP, 616, 74, 64, 28, IDC_STOP);
     ctl("BUTTON", "导出", BS_PUSHBUTTON as u32 | WS_TABSTOP, 684, 74, 64, 28, IDC_CSV);
@@ -238,8 +225,14 @@ unsafe fn build() {
         w("SysListView32").as_ptr(),
         w("").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
-        16, 160, 748, 440,
-        h(), IDC_LIST as *mut c_void, GetModuleHandleW(null()), null() as *const c_void,
+        16,
+        160,
+        748,
+        440,
+        h(),
+        IDC_LIST as *mut c_void,
+        GetModuleHandleW(null()),
+        null() as *const c_void,
     );
     apply_font(lv, crate::ui_main::ui_font());
     let cols = [("端口", 110), ("协议", 80), ("状态", 110), ("耗时(ms)", 110), ("说明", 330)];
@@ -418,13 +411,8 @@ unsafe fn start() {
                 };
                 (st.label(), note.to_string())
             };
-            let row = Box::new(Row {
-                port,
-                proto,
-                status: status.to_string(),
-                ms: t0.elapsed().as_millis() as u32,
-                note,
-            });
+            let row =
+                Box::new(Row { port, proto, status: status.to_string(), ms: t0.elapsed().as_millis() as u32, note });
             unsafe {
                 PostMessageW(hwnd as HWND, WM_SCAN_RESULT, 0, Box::into_raw(row) as LPARAM);
             }
@@ -454,7 +442,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 IDC_CSV => export_csv(),
                 IDC_ONLYOPEN => rebuild(),
                 IDC_PRESET => {
-                    if code == 1 /* CBN_SELCHANGE */ {
+                    if code == 1
+                    /* CBN_SELCHANGE */
+                    {
                         let sel = SendDlgItemMessageW(hwnd, IDC_PRESET, CB_GETCURSEL, 0, 0);
                         let text = match sel {
                             0 => COMMON_PORTS.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","),
@@ -490,11 +480,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DONE += 1;
             SendMessageW(GetDlgItem(hwnd, IDC_PROG), PBM_SETPOS, DONE as usize, 0);
-            let (d, t, on) = (
-                *std::ptr::addr_of!(DONE),
-                *std::ptr::addr_of!(TOTAL),
-                *std::ptr::addr_of!(OPEN),
-            );
+            let (d, t, on) = (*std::ptr::addr_of!(DONE), *std::ptr::addr_of!(TOTAL), *std::ptr::addr_of!(OPEN));
             if d % 20 == 0 || d == t {
                 set_stat(&format!("正在扫描… 已完成 {}/{}，开放 {}", d, t, on));
             }
@@ -511,20 +497,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut guessed = 0usize;
             {
                 // 临时诊断：确认 DONE 时机的行数据（验证后删除）
-                let dump: Vec<String> = rows()
-                    .iter()
-                    .map(|r| format!("{} p{} {}", r.port, r.proto, r.status))
-                    .collect();
+                let dump: Vec<String> =
+                    rows().iter().map(|r| format!("{} p{} {}", r.port, r.proto, r.status)).collect();
                 let _ = std::fs::write("scan_dbg.txt", format!("closed_n={} rows:\n{}\n", closed_n, dump.join("\n")));
             }
             if closed_n >= 3 && !CANCEL.load(Ordering::SeqCst) {
                 for r in rows().iter_mut() {
                     if r.proto == 1 && r.status == "无响应" {
                         r.status = "开放(推测)".to_string();
-                        r.note = format!(
-                            "同批 {} 个端口都回了 ICMP，唯独此端口沉默 → 很可能有服务静默监听",
-                            closed_n
-                        );
+                        r.note = format!("同批 {} 个端口都回了 ICMP，唯独此端口沉默 → 很可能有服务静默监听", closed_n);
                         guessed += 1;
                     }
                 }
@@ -541,10 +522,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     on, guessed, t
                 ));
             } else {
-                set_stat(&format!(
-                    "扫描完成：开放 {} / 共 {} 个端口。双击一行可复制端口。",
-                    on, t
-                ));
+                set_stat(&format!("扫描完成：开放 {} / 共 {} 个端口。双击一行可复制端口。", on, t));
             }
             0
         }
@@ -592,15 +570,12 @@ unsafe fn export_csv() {
     if rows().is_empty() {
         return;
     }
-    let path = match save_file_dialog(
-        h(),
-        "导出扫描结果",
-        "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*",
-        "portscan.csv",
-    ) {
-        Some(p) => p,
-        None => return,
-    };
+    let path =
+        match save_file_dialog(h(), "导出扫描结果", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "portscan.csv")
+        {
+            Some(p) => p,
+            None => return,
+        };
     let mut out = String::from("端口,协议,状态,耗时ms,说明\r\n");
     for r in rows().iter() {
         out.push_str(&format!(

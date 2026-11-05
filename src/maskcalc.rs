@@ -10,9 +10,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, HDC, TRANSPARENT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_ETCHEDHORZ;
-use windows_sys::Win32::UI::Controls::{
-    TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ,
-};
+use windows_sys::Win32::UI::Controls::{TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const IDC_IP: i32 = 10;
@@ -104,8 +102,14 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x, y, wd, ht,
-        h(), id as *mut c_void, hinst, null() as *const c_void,
+        x,
+        y,
+        wd,
+        ht,
+        h(),
+        id as *mut c_void,
+        hinst,
+        null() as *const c_void,
     );
     apply_font(c, crate::ui_main::ui_font());
     c
@@ -122,11 +126,8 @@ unsafe fn build() {
     lbl("掩码", 310, 24, 40, 18, -1);
     ctl("EDIT", "255.255.255.0", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 352, 20, 180, 25, IDC_MASK);
     // 滑块：0..32，每 4 格一个刻度
-    let s = ctl(
-        "msctls_trackbar32", "",
-        TBS_AUTOTICKS as u32 | TBS_HORZ as u32 | WS_TABSTOP,
-        14, 56, 532, 45, IDC_SLIDER,
-    );
+    let s =
+        ctl("msctls_trackbar32", "", TBS_AUTOTICKS as u32 | TBS_HORZ as u32 | WS_TABSTOP, 14, 56, 532, 45, IDC_SLIDER);
     SendMessageW(s, TBM_SETRANGE, 1, ((32 << 16) | 0) as isize);
     SendMessageW(s, TBM_SETTICFREQ, 4, 0);
     SendMessageW(s, TBM_SETPAGESIZE, 0, 1);
@@ -172,12 +173,8 @@ fn mask_text_to_bits(s: &str) -> Option<u32> {
     if v == 0 {
         return Some(0); // 0.0.0.0 是合法的 /0
     }
-    let b = tools::mask_to_bits(t);
-    if b == 0 {
-        None // 非连续掩码
-    } else {
-        Some(b)
-    }
+    // mask_to_bits 返回 None = 非连续/非法掩码
+    tools::mask_to_bits(t)
 }
 
 unsafe fn recalc() {
@@ -186,10 +183,7 @@ unsafe fn recalc() {
     let mask: u32 = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
 
     set_text(GetDlgItem(h(), IDC_BIG), &format!("{}    /{}", mask_dotted, bits));
-    set_text(
-        GetDlgItem(h(), IDC_WILD),
-        &format!("反掩码（通配符，配 ACL 常用）:   {}", tools::u32_to_ip(!mask)),
-    );
+    set_text(GetDlgItem(h(), IDC_WILD), &format!("反掩码（通配符，配 ACL 常用）:   {}", tools::u32_to_ip(!mask)));
 
     let hosts: u64 = match bits {
         32 => 1,
@@ -214,22 +208,11 @@ unsafe fn recalc() {
         GetDlgItem(h(), IDC_RANGE),
         &match bits {
             32 => format!("地址范围:   {}（单主机）", tools::u32_to_ip(net)),
-            31 => format!(
-                "地址范围:   {}  ~  {}（点对点，两个都可用）",
-                tools::u32_to_ip(net),
-                tools::u32_to_ip(bc)
-            ),
-            _ => format!(
-                "可用范围:   {}  ~  {}",
-                tools::u32_to_ip(net + 1),
-                tools::u32_to_ip(bc - 1)
-            ),
+            31 => format!("地址范围:   {}  ~  {}（点对点，两个都可用）", tools::u32_to_ip(net), tools::u32_to_ip(bc)),
+            _ => format!("可用范围:   {}  ~  {}", tools::u32_to_ip(net + 1), tools::u32_to_ip(bc - 1)),
         },
     );
-    set_text(
-        GetDlgItem(h(), IDC_CIDR),
-        &format!("CIDR 写法:   {}/{}", tools::u32_to_ip(net), bits),
-    );
+    set_text(GetDlgItem(h(), IDC_CIDR), &format!("CIDR 写法:   {}/{}", tools::u32_to_ip(net), bits));
 }
 
 /// 1234567 → 1,234,567（可用主机数可能很大，加千分位更好读）

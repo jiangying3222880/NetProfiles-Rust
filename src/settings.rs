@@ -13,9 +13,8 @@ use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_ETCHEDHORZ;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, LVIS_STATEIMAGEMASK, LVM_DELETEALLITEMS,
-    LVM_GETITEMCOUNT, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
+    BST_CHECKED, LVIS_STATEIMAGEMASK, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
     LVS_REPORT,
 };
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
@@ -94,7 +93,8 @@ pub fn debug_select_page(p: usize) {
     }
 }
 
-pub fn show(parent: HWND) {    unsafe {
+pub fn show(parent: HWND) {
+    unsafe {
         if !h().is_null() {
             SetForegroundWindow(h());
             return;
@@ -133,7 +133,10 @@ pub fn show(parent: HWND) {    unsafe {
             class.as_ptr(),
             w("设置").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            0, 0, wd, ht,
+            0,
+            0,
+            wd,
+            ht,
             parent,
             std::ptr::null_mut(),
             hinst,
@@ -149,10 +152,15 @@ pub fn show(parent: HWND) {    unsafe {
         let ht = rc.bottom - rc.top;
         let mut pr: RECT = zeroed();
         GetWindowRect(parent, &mut pr);
-        SetWindowPos(hwnd, std::ptr::null_mut(),
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
             pr.left + ((pr.right - pr.left) - wd) / 2,
             pr.top + ((pr.bottom - pr.top) - ht) / 2,
-            wd, ht, SWP_NOZORDER);
+            wd,
+            ht,
+            SWP_NOZORDER,
+        );
         ShowWindow(hwnd, SW_SHOW);
     }
 }
@@ -167,8 +175,14 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x, y, wd, ht,
-        h(), id as *mut c_void, hinst, null() as *const c_void,
+        x,
+        y,
+        wd,
+        ht,
+        h(),
+        id as *mut c_void,
+        hinst,
+        null() as *const c_void,
     );
     apply_font(h, crate::ui_main::ui_font());
     h
@@ -199,9 +213,18 @@ unsafe fn load_page_controls() {
     fill_nic_list();
     // 快捷入口（12 项，顺序必须与控件 ID 一一对应）
     let flags = [
-        c.menu_main, c.menu_multiping, c.menu_mask, c.menu_portscan, c.menu_cam,
-        c.menu_ipscan, c.menu_ncpa, c.menu_netsharing, c.menu_panel, c.menu_devmgr,
-        c.menu_about, c.menu_exit,
+        c.menu_main,
+        c.menu_multiping,
+        c.menu_mask,
+        c.menu_portscan,
+        c.menu_cam,
+        c.menu_ipscan,
+        c.menu_ncpa,
+        c.menu_netsharing,
+        c.menu_panel,
+        c.menu_devmgr,
+        c.menu_about,
+        c.menu_exit,
     ];
     for (i, f) in flags.iter().enumerate() {
         set_check(IDC_MENU_BASE + i as i32, *f);
@@ -293,7 +316,17 @@ unsafe fn show_panel_ids(ids: &[i32], show: bool) {
 unsafe fn show_panels(content: usize) {
     // 三个面板的控件逐个切显隐（平铺布局后没有组框可切）
     let sw_ids = [IDC_SW_GROUPED, IDC_SW_MAX, IDC_SW_PER, IDC_SW_EXIT, IDC_LBL_SW_MAX, IDC_LBL_SW_PER];
-    let dt_ids = [IDC_SHOW_IP, IDC_SHOW_MASK, IDC_SHOW_GW, IDC_SHOW_DNS, IDC_SHOW_MAC, IDC_SHOW_DOWN, IDC_NICLIST, IDC_LBL_NIC, IDC_LBL_NICTIP];
+    let dt_ids = [
+        IDC_SHOW_IP,
+        IDC_SHOW_MASK,
+        IDC_SHOW_GW,
+        IDC_SHOW_DNS,
+        IDC_SHOW_MAC,
+        IDC_SHOW_DOWN,
+        IDC_NICLIST,
+        IDC_LBL_NIC,
+        IDC_LBL_NICTIP,
+    ];
     let mu_ids: [i32; 12] = std::array::from_fn(|i| IDC_MENU_BASE + i as i32);
     let decor_ids: [i32; 5] = std::array::from_fn(|i| IDC_MENU_DECOR + i as i32);
     show_panel_ids(&sw_ids, content == 0);
@@ -351,7 +384,16 @@ unsafe fn save() {
     // 不用 CFG.iter()/CFG.len()：对 static mut 取共享引用是 UB 风险（static_mut_refs）
     for i in 0..3usize {
         if let Some(c) = CFG[i].clone() {
-            c.save(&mut store, if i == 0 { "hover" } else if i == 1 { "left" } else { "right" });
+            c.save(
+                &mut store,
+                if i == 0 {
+                    "hover"
+                } else if i == 1 {
+                    "left"
+                } else {
+                    "right"
+                },
+            );
         }
         store.set_content_of(i, CONTENT[i]);
     }
@@ -379,7 +421,11 @@ unsafe fn save() {
 unsafe fn log_any(_s: &str) {}
 
 unsafe fn do_import() {
-    let path = match open_file_dialog(h(), "导入全部配置（将替换当前配置与设置）", "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*") {
+    let path = match open_file_dialog(
+        h(),
+        "导入全部配置（将替换当前配置与设置）",
+        "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*",
+    ) {
         Some(p) => p,
         None => return,
     };
@@ -404,7 +450,12 @@ unsafe fn do_import() {
         }
     }
     if json.is_empty() {
-        MessageBoxW(h(), w("这不是本程序的备份文件（没找到 [Data] 节的 json 数据）。").as_ptr(), w("导入配置").as_ptr(), 0x40);
+        MessageBoxW(
+            h(),
+            w("这不是本程序的备份文件（没找到 [Data] 节的 json 数据）。").as_ptr(),
+            w("导入配置").as_ptr(),
+            0x40,
+        );
         return;
     }
     let v: serde_json::Value = match serde_json::from_str(&json) {
@@ -461,12 +512,22 @@ unsafe fn do_import() {
     let n = store.data.profiles.len();
     if let Err(e) = store.save() {
         // 此前 let _ = 吞掉保存失败，用户以为导入成功
-        MessageBoxW(h(), w(&format!("导入完成但写盘失败：{}\n\n请检查磁盘空间后重新导出/导入。", e)).as_ptr(), w("导入配置").as_ptr(), 0x10);
+        MessageBoxW(
+            h(),
+            w(&format!("导入完成但写盘失败：{}\n\n请检查磁盘空间后重新导出/导入。", e)).as_ptr(),
+            w("导入配置").as_ptr(),
+            0x10,
+        );
         crate::ui_main::on_data_imported();
         return;
     }
     crate::ui_main::on_data_imported();
-    MessageBoxW(h(), w(&format!("导入完成：共 {} 条配置（含分组、托盘显示设置等全部内容）。", n)).as_ptr(), w("导入配置").as_ptr(), 0x40);
+    MessageBoxW(
+        h(),
+        w(&format!("导入完成：共 {} 条配置（含分组、托盘显示设置等全部内容）。", n)).as_ptr(),
+        w("导入配置").as_ptr(),
+        0x40,
+    );
     DestroyWindow(h());
 }
 
@@ -477,7 +538,7 @@ fn profile_content_valid(p: &crate::store::Profile) -> bool {
             return false;
         }
     }
-    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+    if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
         return false;
     }
     if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
@@ -497,10 +558,12 @@ fn profile_content_valid(p: &crate::store::Profile) -> bool {
 #[allow(dead_code)]
 /// 导入 CSV 配置（列格式与 C# 版 IP配置模板.csv 一致，追加导入，重名跳过）
 unsafe fn do_import_csv() {
-    let path = match open_file_dialog(h(), "导入 CSV 配置（追加，重名跳过）", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*") {
-        Some(p) => p,
-        None => return,
-    };
+    let path =
+        match open_file_dialog(h(), "导入 CSV 配置（追加，重名跳过）", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*")
+        {
+            Some(p) => p,
+            None => return,
+        };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => {
@@ -529,7 +592,7 @@ unsafe fn do_import_csv() {
                         ok = false;
                     }
                 }
-                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask) == 0 {
+                if !p.dhcp && !p.mask.is_empty() && crate::tools::mask_to_bits(&p.mask).is_none() {
                     ok = false;
                 }
                 if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
@@ -553,7 +616,12 @@ unsafe fn do_import_csv() {
         }
     }
     if ps.is_empty() {
-        MessageBoxW(h(), w("没有从 CSV 解析出任何有效配置（请确认列格式：分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注）。").as_ptr(), w("导入 CSV").as_ptr(), 0x30);
+        MessageBoxW(
+            h(),
+            w("没有从 CSV 解析出任何有效配置（请确认列格式：分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注）。").as_ptr(),
+            w("导入 CSV").as_ptr(),
+            0x30,
+        );
         return;
     }
     let store = crate::ui_main::store();
@@ -588,7 +656,8 @@ unsafe fn do_import_csv() {
 #[allow(dead_code)]
 /// 导出 CSV 配置（Excel 可直接打开；列格式与 C# 版模板一致）
 unsafe fn do_export_csv() {
-    let path = match save_file_dialog(h(), "导出 CSV 配置", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "配置.csv") {
+    let path = match save_file_dialog(h(), "导出 CSV 配置", "CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*", "配置.csv")
+    {
         Some(p) => p,
         None => return,
     };
@@ -598,13 +667,23 @@ unsafe fn do_export_csv() {
     let mut bytes = vec![0xEF, 0xBB, 0xBF]; // UTF-8 BOM，Excel 不乱码
     bytes.extend_from_slice(csv.as_bytes());
     match std::fs::write(&path, bytes) {
-        Ok(_) => MessageBoxW(h(), w(&format!("已导出 {} 条配置到\r\n{}", count, path)).as_ptr(), w("导出 CSV").as_ptr(), 0x40),
+        Ok(_) => MessageBoxW(
+            h(),
+            w(&format!("已导出 {} 条配置到\r\n{}", count, path)).as_ptr(),
+            w("导出 CSV").as_ptr(),
+            0x40,
+        ),
         Err(e) => MessageBoxW(h(), w(&format!("导出失败: {}", e)).as_ptr(), w("导出 CSV").as_ptr(), 0x10),
     };
 }
 
 unsafe fn do_export() {
-    let path = match save_file_dialog(h(), "导出全部配置（含所有配置项、分组、托盘设置）", "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*", "config.ini") {
+    let path = match save_file_dialog(
+        h(),
+        "导出全部配置（含所有配置项、分组、托盘设置）",
+        "配置备份文件 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*",
+        "config.ini",
+    ) {
         Some(p) => p,
         None => return,
     };
@@ -621,7 +700,12 @@ unsafe fn do_export() {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(content.as_bytes());
     match std::fs::write(&path, bytes) {
-        Ok(_) => MessageBoxW(h(), w(&format!("已导出全部配置到\r\n{}（{} 条配置）", path, count)).as_ptr(), w("导出配置").as_ptr(), 0x40),
+        Ok(_) => MessageBoxW(
+            h(),
+            w(&format!("已导出全部配置到\r\n{}（{} 条配置）", path, count)).as_ptr(),
+            w("导出配置").as_ptr(),
+            0x40,
+        ),
         Err(e) => MessageBoxW(h(), w(&format!("导出失败: {}", e)).as_ptr(), w("导出配置").as_ptr(), 0x10),
     };
 }
@@ -686,8 +770,14 @@ unsafe fn build() {
         w("SysListView32").as_ptr(),
         w("").as_ptr(),
         WS_CHILD | WS_VISIBLE | LVS_REPORT | WS_TABSTOP as u32,
-        220, 232, 234, 180,
-        h(), IDC_NICLIST as *mut c_void, GetModuleHandleW(null()), null() as *const c_void,
+        220,
+        232,
+        234,
+        180,
+        h(),
+        IDC_NICLIST as *mut c_void,
+        GetModuleHandleW(null()),
+        null() as *const c_void,
     );
     apply_font(lv, crate::ui_main::ui_font());
     let mut col: windows_sys::Win32::UI::Controls::LVCOLUMNW = zeroed();
@@ -701,7 +791,12 @@ unsafe fn build() {
     let tip = ctl(
         "STATIC",
         "名单是全局设置：取消勾选的网卡不会出现在悬停/菜单的网卡详情里。",
-        0, 26, 436, CW - 44, 18, IDC_LBL_NICTIP,
+        0,
+        26,
+        436,
+        CW - 44,
+        18,
+        IDC_LBL_NICTIP,
     );
     let _ = tip;
 

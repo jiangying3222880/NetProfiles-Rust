@@ -1,0 +1,12 @@
+# NetProfiles clippy 配置
+#
+# msrv = "1.75"
+#   声明项目最低支持的 Rust 版本。声明后 clippy 不会建议"更高版本才有"的 API，
+#   避免工具链一升级 CI 就冒出一批新 lint 把门禁打红。
+#   代码里用到的较新语法（let-else，1.65 稳定；edition 2021）与之相容。
+#
+# too-many-lines-threshold = 400
+#   src/ui_main.rs 约 2000 行、src/netinfo.rs 约 1000 行，默认阈值 100 会把整份文件
+#   标成一个巨型 lint，对代码审查零信息量。阈值 400 只保留"真的失控"的告警。
+msrv = "1.75"
+too-many-lines-threshold = 400

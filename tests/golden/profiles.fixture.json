@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "lastAdapter": "以太网",
+  "startMinimized": false,
+  "settings": {
+    "hover.swGrouped": true,
+    "hover.swMaxRows": 3,
+    "hover.swRowsPerGroup": 0,
+    "hover.menuCam": false,
+    "hover.menuStatus": false,
+    "left.swGrouped": true,
+    "left.swMaxRows": 0,
+    "left.swRowsPerGroup": 0,
+    "right.swGrouped": false,
+    "right.swMaxRows": 0,
+    "right.swRowsPerGroup": 0
+  },
+  "profiles": [
+    {
+      "id": "g-headquarters",
+      "group": "总部",
+      "name": "总部静态",
+      "adapter": "以太网",
+      "ips": ["192.168.10.5"],
+      "mask": "255.255.255.0",
+      "gateway": "192.168.10.1",
+      "dns1": "192.168.10.2",
+      "dns2": "",
+      "note": "",
+      "lastUsed": "",
+      "dhcp": false
+    },
+    {
+      "id": "g-headquarters-2",
+      "group": "总部",
+      "name": "总部双IP",
+      "adapter": "以太网",
+      "ips": ["192.168.10.5", "192.168.10.6"],
+      "mask": "255.255.255.0",
+      "gateway": "192.168.10.1",
+      "dns1": "192.168.10.2",
+      "dns2": "",
+      "note": "",
+      "lastUsed": "",
+      "dhcp": false
+    },
+    {
+      "id": "g-branch",
+      "group": "分公司",
+      "name": "分公司多DNS",
+      "adapter": "以太网 2",
+      "ips": ["10.8.0.21"],
+      "mask": "255.255.255.0",
+      "gateway": "10.8.0.1",
+      "dns1": "223.5.5.5",
+      "dns2": "119.29.29.29",
+      "note": "",
+      "lastUsed": "",
+      "dhcp": false
+    },
+    {
+      "id": "g-dhcp",
+      "group": "",
+      "name": "自动获取",
+      "adapter": "WLAN",
+      "ips": [],
+      "mask": "",
+      "gateway": "",
+      "dns1": "",
+      "dns2": "",
+      "note": "",
+      "lastUsed": "",
+      "dhcp": true
+    }
+  ],
+  "groupOrder": ["总部", "分公司"]
+}

@@ -89,11 +89,7 @@ pub fn row_to_profile(r: &[String]) -> Option<Profile> {
     p.group = g(0);
     p.name = g(1);
     p.adapter = g(2);
-    p.ips = r[3]
-        .split([';', '；'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    p.ips = r[3].split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     p.mask = g(4);
     p.gateway = g(5);
     p.dns1 = g(6);
