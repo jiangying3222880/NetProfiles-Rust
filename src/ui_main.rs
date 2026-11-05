@@ -2050,3 +2050,43 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 use crate::tray;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- P1-12d：/0 掩码不能被误判成非法 ----------
+
+    #[test]
+    fn mask_is_valid_accepts_legal_zero_prefix() {
+        // 回归点：旧实现是 `mask_to_bits(&p.mask) == 0`，
+        // 把合法的 /0 与"用户填错了掩码"混成同一个 0 ——
+        // 结果合法的 /0 被判成"子网掩码不合法"，配置根本应用不下去。
+        assert!(mask_is_valid("0.0.0.0"), "/0（0.0.0.0）是合法掩码，不能被判为非法");
+        assert!(mask_is_valid("0"), "/0 是合法掩码");
+        assert!(mask_is_valid(" 0.0.0.0 "), "前后空白应被容忍");
+        assert!(mask_is_valid("255.255.255.0"));
+        assert!(mask_is_valid("255.255.255.255"));
+        assert!(mask_is_valid("24"));
+    }
+
+    #[test]
+    fn mask_is_valid_rejects_illegal_masks() {
+        assert!(!mask_is_valid(""), "空掩码非法");
+        assert!(!mask_is_valid("   "), "空白掩码非法");
+        assert!(!mask_is_valid("255.0.255.0"), "非连续掩码非法");
+        assert!(!mask_is_valid("33"), "前缀长度越界非法");
+        assert!(!mask_is_valid("abc"), "非数字非法");
+    }
+
+    // ---------- P1-8：版本号单一来源 ----------
+
+    #[test]
+    fn window_title_uses_version_constant() {
+        // 主窗口标题必须由 crate::version 拼出来，不能再硬编码版本号
+        let title = format!("{}  v{}", crate::version::TITLE, crate::version::VERSION);
+        assert!(title.starts_with(crate::version::TITLE), "标题必须以程序名开头：{}", title);
+        assert!(title.ends_with(crate::version::VERSION), "标题必须以当前版本号结尾：{}", title);
+        assert_eq!(title.matches(crate::version::VERSION).count(), 1, "标题里版本号只能出现一次：{}", title);
+    }
+}

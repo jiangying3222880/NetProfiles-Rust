@@ -2295,4 +2295,145 @@ mod tests {
         assert_eq!(fake.call_count(), 1);
         assert_eq!(fake.calls()[0], vec!["interface", "ip", "show", "config"], "参数必须原样保留，不能被拼接或截断");
     }
+
+    // ---------- P1-10a：网卡去重（O(n²) → HashSet） ----------
+
+    #[test]
+    fn dedup_by_name_keeps_first_occurrence() {
+        // 注册表里同一个连接名可能出现多条（换驱动/重装网卡会留下重复条目）。
+        // 旧实现是 O(n²) 线性扫描，语义是"保留第一次出现的那条"。
+        let items = vec![
+            ("以太网".to_string(), "USB\\VID_1&PID_1".to_string()),
+            ("以太网 2".to_string(), "USB\\VID_2&PID_2".to_string()),
+            ("以太网".to_string(), "USB\\VID_3&PID_3".to_string()),
+            ("以太网 2".to_string(), "USB\\VID_4&PID_4".to_string()),
+        ];
+        let out = dedup_by_name(items);
+        assert_eq!(out.len(), 2, "重名网卡必须被去掉：{:?}", out);
+        assert_eq!(out[0].0, "以太网");
+        assert_eq!(out[1].0, "以太网 2");
+        // 关键：保留的是**第一次**出现的那条（PnP ID 不是后出现的那条）
+        assert_eq!(out[0].1, "USB\\VID_1&PID_1", "必须保留首次出现的条目");
+        assert_eq!(out[1].1, "USB\\VID_2&PID_2", "必须保留首次出现的条目");
+    }
+
+    #[test]
+    fn dedup_by_name_preserves_order() {
+        // 去重不能改变顺序（界面下拉顺序 = 注册表枚举顺序）
+        let items = vec![
+            ("B".to_string(), "1".to_string()),
+            ("A".to_string(), "2".to_string()),
+            ("B".to_string(), "3".to_string()),
+            ("C".to_string(), "4".to_string()),
+        ];
+        let names: Vec<String> = dedup_by_name(items).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["B".to_string(), "A".to_string(), "C".to_string()], "去重后顺序必须不变");
+    }
+
+    #[test]
+    fn dedup_by_name_handles_empty_and_no_dupes() {
+        assert!(dedup_by_name(Vec::new()).is_empty(), "空输入应返回空");
+        let one = vec![("以太网".to_string(), "x".to_string())];
+        assert_eq!(dedup_by_name(one).len(), 1, "无重名时原样返回");
+    }
+
+    // ---------- P1-11：ping 双实现统一（域名解析路径） ----------
+
+    #[test]
+    fn resolve_ipv4_rejects_empty_host() {
+        // 空串会被 getaddrinfo 当成"本机名"解析出本机 IP（实测如此），
+        // 必须在这里挡住，否则空网关会被 ping 成"可达"。
+        assert!(resolve_ipv4("").is_none(), "空目标不能被解析成本机地址");
+        assert!(resolve_ipv4("   ").is_none(), "纯空白不能被解析成本机地址");
+    }
+
+    #[test]
+    fn resolve_ipv4_resolves_literal_loopback() {
+        let v4 = resolve_ipv4("127.0.0.1").expect("回环地址必须能解析");
+        assert_eq!(v4.to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn resolve_ipv4_fails_fast_on_garbage_host() {
+        // 这些串在 getaddrinfo 层就被拒（实测 0~2ms 返回，不走 DNS 查询），
+        // 所以这个用例离线可跑、不会拖慢 CI。
+        for bad in ["999.999.999.999", "a..b", "bad host"] {
+            assert!(resolve_ipv4(bad).is_none(), "{} 不该被解析成 IPv4", bad);
+        }
+    }
+
+    #[test]
+    fn ping_host_reports_unresolvable_instead_of_unreachable() {
+        // 关键：域名解析不了 ≠ 目标不可达。旧实现只有一个 Option，
+        // 两者混在一起，用户填错域名时会被告知"网关不可达"，
+        // 于是去查网络、查防火墙 —— 而真实原因只是域名写错了。
+        match ping_host("999.999.999.999", 200) {
+            PingOutcome::Unresolvable(why) => assert!(!why.is_empty(), "必须给出失败原因"),
+            other => panic!("解析失败必须报 Unresolvable，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_host_rejects_option_like_target() {
+        // 防参数注入：目标以 '-' 开头（ping 的 -t 等选项）必须被挡住
+        match ping_host("-t", 200) {
+            PingOutcome::Unresolvable(why) => assert!(why.contains('-'), "错误信息应说明原因：{}", why),
+            other => panic!("以 '-' 开头的目标必须被拒，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_host_reports_empty_target() {
+        match ping_host("   ", 200) {
+            PingOutcome::Unresolvable(_) => {}
+            other => panic!("空目标必须报 Unresolvable，实际：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn ping_outcome_distinguishes_three_states() {
+        // 三态语义：可达 / 不可达 / 解析不了，界面要能分别给出不同文案
+        assert_ne!(PingOutcome::Reachable(12), PingOutcome::Unreachable, "可达与不可达必须可区分");
+        assert_ne!(
+            PingOutcome::Unreachable,
+            PingOutcome::Unresolvable("x".into()),
+            "不可达与解析不了必须可区分"
+        );
+    }
+
+    // ---------- P1-12d：/0 掩码在执行层不被误判 ----------
+
+    #[test]
+    fn mask_to_bits_zero_prefix_is_legal() {
+        // 回归点：/0 是合法掩码（Some(0)），None 才是非法
+        assert_eq!(crate::tools::mask_to_bits("0.0.0.0"), Some(0), "/0 是合法掩码");
+        assert_eq!(crate::tools::mask_to_bits("0"), Some(0), "/0 是合法掩码");
+        assert_eq!(crate::tools::mask_to_bits("255.255.255.0"), Some(24));
+        assert_eq!(crate::tools::mask_to_bits("255.0.255.0"), None, "非连续掩码非法");
+    }
+
+    #[test]
+    fn apply_with_zero_mask_reports_prefix_zero() {
+        // 旧写法 `Some(b) if b > 0` 把 /0 渲染成"IP x.x.x.x"（看着像没掩码）。
+        // 现在按 Option 语义分开处理：Some(0) 也要显示 /0。
+        let mut p = static_profile();
+        p.mask = "0".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+        assert!(out.failed.is_empty(), "不该有失败项：{:?}", out.failed);
+        assert!(
+            applied_contains(&out, "IP 192.168.1.10/0"),
+            "/0 必须原样显示前缀 0，实际生效项：{:?}",
+            out.applied
+        );
+    }
+
+    #[test]
+    fn nic_summary_keeps_zero_prefix() {
+        let mut n = NicInfo::default();
+        n.name = "以太网".into();
+        n.ips = vec!["192.168.1.5".into()];
+        n.masks = vec!["0.0.0.0".into()];
+        assert_eq!(nic_summary(&n), "192.168.1.5/0", "/0 必须保留，不能显示成没有前缀");
+    }
 }
