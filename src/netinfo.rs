@@ -201,13 +201,32 @@ pub fn registry_adapters() -> Vec<(String, String)> {
             if hidden {
                 continue;
             }
-            if !out.iter().any(|(n, _)| n == &name) {
-                out.push((name, pnp));
-            }
+            out.push((name, pnp));
         }
         RegCloseKey(hroot);
-        out
+        dedup_by_name(out)
     }
+}
+
+/// 按连接名去重（保留**首次出现**的那条）。
+///
+/// 旧实现是 `out.iter().any(|(n, _)| n == &name)` 的 O(n²) 线性扫描。
+/// 这段代码在托盘刷新定时器里每 8 秒跑一次 —— 网卡数量少（<20）时影响有限，
+/// 但它属于"白烧 CPU、且随时可能被复制到更热的路径上"的那类债，
+/// 换成 HashSet 后是 O(n)。语义完全不变：保留第一次出现的条目。
+///
+/// 单独抽成纯函数是为了能写单元测试 —— `registry_adapters()` 依赖注册表，
+/// CI 上没有稳定的网卡环境可断言。
+pub fn dedup_by_name(items: Vec<(String, String)>) -> Vec<(String, String)> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut out: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for (name, pnp) in items {
+        if seen.insert(name.clone()) {
+            out.push((name, pnp));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
