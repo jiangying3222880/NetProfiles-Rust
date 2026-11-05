@@ -102,6 +102,9 @@ mod multiping;
 mod netinfo;
 mod portscan;
 mod settings;
+// 开发期自截图模块：只被 /shotwindow= 调试参数用到，
+// 正式版不需要它（省掉 PrintWindow 的 extern 声明与一整套位图代码）。
+#[cfg(feature = "devtools")]
 mod shot;
 mod store;
 mod theme;
@@ -137,6 +140,118 @@ fn exe_dir_file(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(name))
 }
 
+// ---------- 单实例互斥体 ----------
+
+/// 互斥体名，**与 C# 版完全一致**（老版本/src/AppCore.cs:316）。
+///
+/// 为什么必须一致：Rust 版与 C# 版共用同一个 `profiles.json.tmp`
+/// （C# 的 Profile.cs:453 用 `DataFile + ".tmp"`，Rust 版的 store.rs 同名）。
+/// 互斥体名不一致 → 两版可以同时运行 → 两个进程并发写同一个临时文件 →
+/// 数据层实测过 interleaving 会让**整份 profiles.json 消失**（不是写坏一个字段）。
+///
+/// 开发期需要与已装版本并行调试时，用 NP_MUTEX 环境变量覆盖这个名字。
+const MUTEX_NAME: &str = "NetProfiles_SingleInstance_2026";
+
+// ---------- 自启任务自检的降频标记 ----------
+
+/// 自启自检标记文件（放在 exe 同目录）。
+///
+/// 背景：自启自检每次启动都会 spawn 一个**管理员** schtasks.exe /Query，
+/// 必要时还要写 %TEMP%\*.xml 再用 schtasks /Create 改计划任务。
+/// "提权进程 + 每次启动查计划任务 + 管理员改计划任务"是杀软启发式最敏感的组合之一，
+/// 而这个查询在绝大多数启动里得到的是同一个答案（任务没变）。
+///
+/// 做法：用一个小标记文件记住"上次查过、当时 exe 在哪"。
+/// 路径一致且距上次检查 < 7 天 → 直接跳过，**连 schtasks 都不调**（正常启动零子进程）。
+const AUTOSTART_MARK_FILE: &str = ".autostart.ok";
+
+/// 自检间隔：7 天。
+const AUTOSTART_MARK_TTL_SEC: u64 = 7 * 24 * 60 * 60;
+
+/// 标记文件的首行（格式版本号，将来改格式时靠它识别旧文件）
+const AUTOSTART_MARK_MAGIC: &str = "NP-AUTOSTART-CHECK v1";
+
+/// 当前 Unix 秒
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 读自启自检标记 → (上次检查时间, 当时的 exe 路径)
+fn read_autostart_mark() -> Option<(u64, String)> {
+    let s = std::fs::read_to_string(exe_dir_file(AUTOSTART_MARK_FILE)).ok()?;
+    let mut lines = s.lines();
+    if lines.next()?.trim() != AUTOSTART_MARK_MAGIC {
+        return None;
+    }
+    let ts: u64 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    Some((ts, path))
+}
+
+/// 写自启自检标记（记录当前 exe 路径与检查时间）
+fn write_autostart_mark() {
+    let path = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let body = format!("{}\n{}\n{}\n", AUTOSTART_MARK_MAGIC, unix_now(), path);
+    // 写不进去不是错误：exe 目录不可写（如放在 Program Files）时退化成
+    // "每次启动都完整自检"，即改动前的行为，不会更糟。
+    let _ = std::fs::write(exe_dir_file(AUTOSTART_MARK_FILE), body);
+}
+
+/// 本次启动是否需要做自启任务自检
+fn autostart_check_due() -> bool {
+    let Some((ts, path)) = read_autostart_mark() else {
+        return true; // 没有标记 / 标记坏了 → 查
+    };
+    let cur = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    if cur.is_empty() {
+        return true;
+    }
+    // exe 被移动或改名 → 计划任务里记的旧路径一定过期，必须重查并重建
+    if !path.eq_ignore_ascii_case(&cur) {
+        return true;
+    }
+    // 超过 7 天 → 重新查一次
+    unix_now().saturating_sub(ts) >= AUTOSTART_MARK_TTL_SEC
+}
+
+/// 自启任务自检：只在需要时跑，且必须跑在后台线程里（schtasks 可能挂住）。
+///
+/// **已知局限（取舍，写在这里以免日后当成 bug 查）**：
+/// ① 用户手工在任务计划里删掉了自启任务，程序在 7 天内不会重建它。
+///    （注：现有 repair_auto_start_if_needed 本身也只修"存在但过期"的任务，
+///    被删掉的任务本来就不会重建 —— 这不是本次降频新增的行为）
+/// ② schtasks 查询偶发失败（比如被安全软件拦）时也会写标记，
+///    最长 7 天内不再自检；用户可以用 `/autostart=status` 手动查。
+/// ③ exe 目录不可写时标记写不进去 → 每次启动都完整自检（退化成改动前的行为）。
+fn spawn_autostart_repair() {
+    if !autostart_check_due() {
+        return; // 命中 7 天窗口 → 连 schtasks 都不调，正常启动零子进程
+    }
+    std::thread::spawn(|| {
+        netinfo::repair_auto_start_if_needed();
+        // 二次确认：只有当自启任务确实处于正确状态（或用户压根没开自启）时才写标记。
+        // 否则（修复失败）不写 → 下次启动还会查，不会把问题藏起来 7 天。
+        let ok = match netinfo::auto_start_info() {
+            Some(info) => {
+                let cur = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+                !cur.is_empty() && info.command.eq_ignore_ascii_case(&cur) && info.modern
+            }
+            // 查不到任务：可能是"用户没开自启"（正常状态），也可能是"查询失败"。
+            // 两者从外面看一样，这里按正常处理（写标记）。
+            None => true,
+        };
+        if ok {
+            write_autostart_mark();
+        }
+    });
+}
+
 fn main() {
     // panic 日志（windows_subsystem 无控制台，崩溃信息写文件）
     std::panic::set_hook(Box::new(|info| {
@@ -166,7 +281,15 @@ fn main() {
             let _ = std::fs::write(exe_dir_file("autostart_result.txt"), msg);
             return;
         }
-        // /list 调试参数：把注册表名单与 GAA 枚举结果写入 NetProfiles_list.txt 后退出
+        // ---------- 调试参数区（仅 devtools 构建存在） ----------
+        //
+        // 下面这一整块在**正式版里根本不存在**（不是"存在但不常用"，是"根本不在"）：
+        // 正式版 exe 的二进制里连 "/list" "/menudump" 这些字符串都没有。
+        // 原因见 Cargo.toml 的 [features] 注释：这些分支全部跑在提权进程下，
+        // /shotwindow= 还能把命令行里的路径直接拼进 exe 目录写文件。
+        //
+        // /list：把注册表名单与 GAA 枚举结果写入 NetProfiles_list.txt 后退出
+        #[cfg(feature = "devtools")]
         if std::env::args().any(|a| a == "/list") {
             let reg = netinfo::registry_adapter_names();
             let mut report = format!("[注册表名单（ncpa.cpl 口径）] {} 项:\r\n", reg.len());
@@ -178,8 +301,9 @@ fn main() {
             return;
         }
 
-        // /nicdetail 调试参数：把悬停"网卡详情"实际要渲染的文本写到 nic_detail.txt 后退出
+        // /nicdetail：把悬停"网卡详情"实际要渲染的文本写到 nic_detail.txt 后退出
         // （排查"悬停面板只显示 IP / 勾选的字段不出现"：一次看清 hover 配置、隐藏名单与最终文本）
+        #[cfg(feature = "devtools")]
         if std::env::args().any(|a| a == "/nicdetail") {
             let st = store::Store::load();
             let cs = store::ContentCfg::load(&st, "hover");
@@ -201,6 +325,10 @@ fn main() {
         }
         // 单实例（开发期可用 NP_MUTEX 环境变量改名，便于与已装版本并行调试；
         // 截图/预览参数直接跳过单实例检查，避免被常驻实例挡住）
+        //
+        // 正式版没有调试参数，所以正式版**永远**走互斥检查：
+        // 下面这段参数清单在正式版里连字符串都不存在。
+        #[cfg(feature = "devtools")]
         let dev_shot = std::env::args().any(|a| {
             a == "/mask"
                 || a == "/ping"
@@ -216,14 +344,16 @@ fn main() {
                 || a.starts_with("/dragtest=")
                 || a.starts_with("/iptarget")
         });
+        #[cfg(not(feature = "devtools"))]
+        let dev_shot = false;
         if !dev_shot {
-            let mutex_name = std::env::var("NP_MUTEX").unwrap_or_else(|_| "NetProfiles_Rust_DevMutex".to_string());
+            let mutex_name = std::env::var("NP_MUTEX").unwrap_or_else(|_| MUTEX_NAME.to_string());
             let name = w(&mutex_name);
             let mutex: HANDLE = CreateMutexW(std::ptr::null(), 0i32, name.as_ptr());
             if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
                 MessageBoxW(
                     std::ptr::null_mut(),
-                    w("网络配置管理器已经在运行中（右下角托盘图标）。").as_ptr(),
+                    w("检测到另一个版本正在运行（右下角托盘图标）。请先退出它，再启动本版本。").as_ptr(),
                     w("提示").as_ptr(),
                     MB_ICONINFORMATION,
                 );
@@ -240,6 +370,7 @@ fn main() {
         // /menudump：把托盘各页真正要渲染的菜单/悬停文字写进 menu_dump.txt 后退出。
         // 弹窗菜单截不了图，核对"某区块是否已删除""● 激活标记是否打对"只能看这份文本。
         // 必须放在自启自检线程之前：那个线程会调 schtasks，在受限环境里会被安全策略拦掉
+        #[cfg(feature = "devtools")]
         if std::env::args().any(|a| a == "/menudump") {
             let s = tray::debug_dump();
             let _ = std::fs::write(exe_dir_file("menu_dump.txt"), s);
@@ -248,14 +379,46 @@ fn main() {
 
         // /dragtest：无窗口环境直接驱动树拖拽的数据操作（out:/into:/adj:）并落盘，
         // 结果写 dragtest_result.txt。与 drag_finish 共用同一组纯函数，验证数据层。
+        #[cfg(feature = "devtools")]
         if let Some(t) = std::env::args().find(|a| a.starts_with("/dragtest=")) {
             ui_main::drag_test(&t["/dragtest=".len()..]);
             return;
         }
 
-        // 自启任务自检：exe 被移动/改名或任务还是旧定义时按当前路径重建
-        std::thread::spawn(|| netinfo::repair_auto_start_if_needed());
+        // 自启任务自检：exe 被移动/改名或任务还是旧定义时按当前路径重建。
+        // 外面包了一层降频标记：命中 7 天窗口时连 schtasks 都不调（见 spawn_autostart_repair）。
+        spawn_autostart_repair();
 
+        // 调试参数（截图/预览/工具窗口）：仅 devtools 构建存在
+        #[cfg(feature = "devtools")]
+        if devtools_dispatch(hwnd) {
+            return;
+        }
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            // 交给对话框管理器：Tab 在输入框间跳转、回车触发默认按钮、方向键操作下拉
+            let main = ui_main::main_hwnd();
+            if !main.is_null() && IsDialogMessageW(main, &mut msg) != 0 {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// 调试参数（截图 / 预览 / 工具窗口）：**只在 devtools 构建里存在**。
+///
+/// 正式版（default features）不编译这个函数 —— 二进制里连 "/shot" "/shotwindow="
+/// 这些字符串都没有。这不是"藏起来不让人用"，是**根本不存在**：
+/// 这些分支全部跑在提权进程下，而 /shotwindow= 还能把命令行里的路径
+/// 直接拼进 exe 目录写文件（`../` 可越目录），放在正式版里是实打实的风险。
+///
+/// 返回 true = 已处理完并需要退出主流程（目前只有 /shotwindow= 是这个语义）。
+#[cfg(feature = "devtools")]
+fn devtools_dispatch(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    unsafe {
         // /shot 调试参数：置顶定位，便于自动化截图
         let shot = std::env::args().any(|a| a == "/shot");
         if shot {
@@ -387,18 +550,10 @@ fn main() {
                 };
                 let _ = std::fs::write(exe_dir_file("shot_debug.txt"), dbg);
             }
-            return;
-        }
-
-        let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            // 交给对话框管理器：Tab 在输入框间跳转、回车触发默认按钮、方向键操作下拉
-            let main = ui_main::main_hwnd();
-            if !main.is_null() && IsDialogMessageW(main, &mut msg) != 0 {
-                continue;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            return true;
         }
     }
+
+    false
 }
+

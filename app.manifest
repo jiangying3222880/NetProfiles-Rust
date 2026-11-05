@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.2.0.0" processorArchitecture="*" name="NetProfiles" type="win32"/>
+  <!-- 版本号由 build.rs 从 Cargo.toml 的 version 注入（单一来源）。
+       这里的 @NP_ASSEMBLY_VERSION@ 是占位符：build.rs 找不到它就会让构建失败，
+       不会让一个写死的版本号悄悄留在发布版里。 -->
+  <assemblyIdentity version="@NP_ASSEMBLY_VERSION@" processorArchitecture="*" name="NetProfiles" type="win32"/>
   <description>网络配置管理器</description>
 
   <!-- netsh 改 IP 必须管理员：与 C# 版 requireAdministrator 行为一致 -->

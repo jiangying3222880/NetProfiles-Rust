@@ -1,6 +1,23 @@
+// NetProfiles 资源脚本
+//
+// 这里的路径解析依赖 build.rs 传给 windres 的两个 include 目录：
+//   -I <包目录>    → app.ico
+//   -I <OUT_DIR>   → app.gen.manifest / app.gen.ver（build.rs 生成）
+//
+// 生成的文件名刻意与源文件不同名（app.gen.* vs app.*），
+// 避免 include 路径搜索时"同名取到了源模板"——那会让版本号模板化静默失效。
+
 1 ICON "app.ico"
 
 // RT_MANIFEST(24)：嵌入清单 —— comctl32 v6 现代主题 + requireAdministrator + DPI 感知。
 // 注意：mingw gcc 的 endfile 规格会无条件链入系统 asInvoker 默认清单，
 // 项目用 mingw-endfile-nomanifest.specs（build.rs 经 -specs 传入）把它摘掉，避免双清单冲突。
-1 24 "app.manifest"
+//
+// app.gen.manifest 由 build.rs 从 app.manifest 模板生成：
+// 清单里的 assemblyIdentity version 取自 Cargo.toml 的 version（单一来源），
+// 改版本号只需要改 Cargo.toml，漏改清单的事故从根上消失。
+1 24 "app.gen.manifest"
+
+// VS_VERSIONINFO：右键 exe → 属性 → 详细信息 里显示的版本信息。
+// 内容由 build.rs 从 Cargo.toml 的 version 生成（app.gen.ver）。
+#include "app.gen.ver"
