@@ -1097,7 +1097,7 @@ pub fn adapter_present(adapter: &str) -> bool {
 ///
 /// 主路径走 SetupAPI 设备实例（等同设备管理器），能处理 netsh 根本不认识的
 /// USB 共享网卡 / 蓝牙 PAN；只有拿不到 PnP 实例 ID 时才退回 netsh。
-pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
+pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<crate::devctl::DevChange, String> {
     if let Some(id) = adapter_pnp_id(adapter) {
         return crate::devctl::set_enabled(&id, enable);
     }
@@ -1108,7 +1108,7 @@ pub fn set_adapter_enabled(adapter: &str, enable: bool) -> Result<(), String> {
     let a = format!("name=\"{}\"", adapter);
     let verb = if enable { "enable" } else { "disable" };
     match run_netsh(&["interface", "set", "interface", &a, "admin", verb]) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(crate::devctl::DevChange::Applied),
         Err(e) => Err(e.to_string()),
     }
 }

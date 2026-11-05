@@ -1603,13 +1603,31 @@ unsafe fn do_toggle_nic() {
     let disabled = netinfo::adapter_disabled(&name);
     let enable = disabled;
     log_append(&format!("[{}] 正在{} {} ...", now(), if enable { "启用" } else { "禁用" }, name));
+    let verb = if enable { "启用" } else { "禁用" };
     match netinfo::set_adapter_enabled(&name, enable) {
-        Ok(_) => {
-            log_append(&format!("[{}] ✔ 已{}「{}」", now(), if enable { "启用" } else { "禁用" }, name));
+        Ok(outcome) => {
+            // 3010 是"已生效但需重启"，不是失败。原来它和真正的拒绝一起被
+            // 归进 Err → 设备其实已启用，用户却看到"设备管理器拒绝该操作
+            // （错误码 3010）"，然后反复重试。
+            let needs_reboot = outcome == crate::devctl::DevChange::NeedsReboot;
+            log_append(&format!(
+                "[{}] ✔ 已{verb}「{}」{}",
+                now(),
+                name,
+                if needs_reboot { "（需重启后完全生效）" } else { "" }
+            ));
             // 立刻回读真实状态：设备状态切换有延迟，刷新一下按钮才能正确互斥
             refresh_adapters();
             select_adapter(&name);
             update_toggle_text();
+            if needs_reboot {
+                MessageBoxW(
+                    ui().hwnd,
+                    w("操作已生效。\n\nWindows 提示该设备的更改需要重启才能完全生效。").as_ptr(),
+                    w("已生效，需重启").as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+            }
         }
         Err(e) => {
             log_append(&format!("[{}] ✘ {}", now(), e));

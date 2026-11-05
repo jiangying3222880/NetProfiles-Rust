@@ -12,7 +12,9 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_PRESENT, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER,
     SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_REQUIRED,
+};
 
 /// 一次枚举得到的设备条目
 struct Dev {
@@ -84,8 +86,22 @@ pub fn dev_state(pnp_id: &str) -> DevState {
     }
 }
 
-/// 启用/禁用网卡设备。成功返回 Ok；失败返回中文原因。
-pub fn set_enabled(pnp_id: &str, enable: bool) -> Result<(), String> {
+/// 启用/禁用的结果。
+///
+/// 为什么不是 `Result<(), _>`：Windows 有一条**成功但需重启**的返回路径
+/// （3010 = ERROR_SUCCESS_REBOOT_REQUIRED）。原来的实现把它和真正的失败
+/// 一起归进 `Err` → 设备其实已经启用了，用户却看到
+/// "设备管理器拒绝该操作（错误码 3010）"，然后反复重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevChange {
+    /// 已立即生效。
+    Applied,
+    /// 已生效，但完全生效需要重启。
+    NeedsReboot,
+}
+
+/// 启用/禁用网卡设备。成功返回 [`DevChange`]；失败返回中文原因。
+pub fn set_enabled(pnp_id: &str, enable: bool) -> Result<DevChange, String> {
     let d = match find(pnp_id) {
         Some(d) => d,
         None => {
@@ -107,18 +123,50 @@ pub fn set_enabled(pnp_id: &str, enable: bool) -> Result<(), String> {
             size_of::<SP_PROPCHANGE_PARAMS>() as u32,
         ) == 0
         {
-            return Err(format!("设置设备参数失败（错误码 {}）", GetLastError()));
+            let e = GetLastError();
+            return Err(format!("设置设备参数失败（错误码 {e}{}）", win32_code_hint(e)));
         }
         if SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, d.set, &d.info) == 0 {
             let e = GetLastError();
-            // 3010 = ERROR_SUCCESS_REBOOT_REQUIRED，其实已经生效，只是要重启
-            if e != ERROR_SUCCESS {
-                return Err(match e {
-                    5 => "需要管理员权限才能启用/禁用网卡。".to_string(),
-                    _ => format!("设备管理器拒绝该操作（错误码 {}）", e),
-                });
+            match e {
+                // GetLastError 在成功时可能残留上一次的值，0 一律按成功处理
+                ERROR_SUCCESS => {}
+                // 3010：操作**已经生效**，只是要重启才完全生效。
+                // 这是成功路径，不是失败 —— 必须与真正的拒绝区分开。
+                ERROR_SUCCESS_REBOOT_REQUIRED => return Ok(DevChange::NeedsReboot),
+                ERROR_ACCESS_DENIED => {
+                    return Err("需要管理员权限才能启用/禁用网卡。".to_string());
+                }
+                _ => {
+                    return Err(format!(
+                        "设备管理器拒绝该操作（错误码 {e}{}）",
+                        win32_code_hint(e)
+                    ));
+                }
             }
         }
     }
-    Ok(())
+    Ok(DevChange::Applied)
+}
+
+/// 给常见 Windows 错误码补一句人话，避免用户只看到一个裸数字。
+///
+/// 模式与 [`set_enabled`] 里对 5/3010 的处理一致：错误码本身照旧保留
+/// （方便搜索和上报），后面追加可操作的说明。
+/// 5（权限不足）与 3010（已生效需重启）在调用方已单独处理，不在此表内。
+fn win32_code_hint(code: u32) -> String {
+    let hint = match code {
+        2 => "：找不到指定的设备，可能已被拔出",
+        3 => "：找不到指定路径",
+        13 => "：数据无效",
+        31 => "：设备无法启动（驱动异常）",
+        32 => "：服务或驱动启动失败",
+        37 => "：设备未就绪",
+        87 => "：参数错误",
+        1051 => "：设备当前不在位",
+        1052 => "：设备已被禁用",
+        1060 => "：指定的服务不存在",
+        _ => "",
+    };
+    hint.to_string()
 }
