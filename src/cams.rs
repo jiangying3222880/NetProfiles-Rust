@@ -351,8 +351,11 @@ fn onvif_worker(deadline: Instant) {
 // ---------- 解析 ----------
 
 /// 取 XML 标签内容（大小写不敏感，标签都是 ASCII）
-fn tag(xml: &str, name: &str) -> String {
-    let low = xml.to_ascii_lowercase();
+///
+/// `low` 必须是 `xml` 的 ASCII 小写副本。调用方算一次、多次查询复用。
+/// 原来这个函数内部每次调用都 `xml.to_ascii_lowercase()` —— 一台设备的回复
+/// 要查 6~8 个标签，等于把整份 XML 复制 6~8 遍（P1-10 的性能债）。
+fn tag(xml: &str, low: &str, name: &str) -> String {
     let open = format!("<{}>", name.to_ascii_lowercase());
     let close = format!("</{}>", name.to_ascii_lowercase());
     let Some(i) = low.find(&open) else {
@@ -403,18 +406,20 @@ fn first_mac(text: &str) -> String {
 }
 
 fn parse_sadp(xml: &str) -> Option<Cam> {
-    let mut ip = tag(xml, "IPv4Address");
+    // 一次小写化，供下面全部标签查询复用（原来每个 tag() 各复制一遍整份 XML）
+    let low = xml.to_ascii_lowercase();
+    let mut ip = tag(xml, &low, "IPv4Address");
     if !looks_like_ip(&ip) {
         ip = first_ip(xml);
     }
     if !looks_like_ip(&ip) {
         return None;
     }
-    let model = tag(xml, "DeviceDescription");
+    let model = tag(xml, &low, "DeviceDescription");
     let mut c = Cam {
         ip,
         mac: {
-            let m = tag(xml, "MAC");
+            let m = tag(xml, &low, "MAC");
             if m.is_empty() {
                 first_mac(xml)
             } else {
@@ -423,17 +428,17 @@ fn parse_sadp(xml: &str) -> Option<Cam> {
         },
         model: model.clone(),
         name: {
-            let n = tag(xml, "DeviceName");
+            let n = tag(xml, &low, "DeviceName");
             if n.is_empty() {
                 model.clone()
             } else {
                 n
             }
         },
-        sn: tag(xml, "DeviceSN"),
-        port: tag(xml, "HttpPort").parse().unwrap_or(80),
+        sn: tag(xml, &low, "DeviceSN"),
+        port: tag(xml, &low, "HttpPort").parse().unwrap_or(80),
         source: "SADP".to_string(),
-        vendor: if model.to_ascii_uppercase().contains("DS-") || xml.to_ascii_uppercase().contains("HIKVISION") {
+        vendor: if model.to_ascii_uppercase().contains("DS-") || low.contains("hikvision") {
             "海康".to_string()
         } else {
             "海康?".to_string()
@@ -531,13 +536,15 @@ fn url_decode(s: &str) -> String {
 }
 
 fn parse_onvif(xml: &str) -> Option<Cam> {
-    if !xml.contains("ProbeMatch") && !xml.contains("XAddrs") {
+    // 一次小写化，供下面全部标签查询复用
+    let low = xml.to_ascii_lowercase();
+    if !low.contains("probematch") && !low.contains("xaddrs") {
         return None;
     }
-    let addrs = tag(xml, "d:XAddrs");
+    let addrs = tag(xml, &low, "d:XAddrs");
     let addrs = if addrs.is_empty() {
         // 有些设备不写前缀
-        tag(xml, "XAddrs")
+        tag(xml, &low, "XAddrs")
     } else {
         addrs
     };
@@ -552,8 +559,8 @@ fn parse_onvif(xml: &str) -> Option<Cam> {
     if !looks_like_ip(&ip) {
         return None;
     }
-    let scopes = tag(xml, "d:Scopes");
-    let scopes = if scopes.is_empty() { tag(xml, "Scopes") } else { scopes };
+    let scopes = tag(xml, &low, "d:Scopes");
+    let scopes = if scopes.is_empty() { tag(xml, &low, "Scopes") } else { scopes };
     let mut name = String::new();
     let mut hardware = String::new();
     for s in scopes.split_whitespace() {
