@@ -89,13 +89,55 @@ pub fn adapter_pnp_id(name: &str) -> Option<String> {
     registry_adapters().into_iter().find(|(n, _)| n == name).map(|(_, id)| id)
 }
 
+/// 一块网卡的注册表身份。
+///
+/// `guid` 是 `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` 形式的接口 GUID。
+/// 它是**网卡的稳定身份**：改连接名（「以太网」→「办公网」）、换 PCIe 插槽、
+/// USB 网卡换口，GUID 都不变；而连接名会变。
+///
+/// 这正是 P1-1 要的东西：配置里存的是连接名，一旦改名就"集体失效"，
+/// 用户看到「此网络连接不存在」。绑定 GUID 之后就能跨改名找到同一块网卡。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterInfo {
+    /// 连接名（与 ncpa.cpl 一致）
+    pub name: String,
+    /// PnP 实例 ID（设备管理器口径，启停网卡用）
+    pub pnp: String,
+    /// 接口 GUID（含大括号，38 字符）
+    pub guid: String,
+}
+
 /// ncpa.cpl 口径的 (连接名, PnP 实例 ID) 列表
 pub fn registry_adapters() -> Vec<(String, String)> {
+    registry_adapters_full().into_iter().map(|a| (a.name, a.pnp)).collect()
+}
+
+/// 按连接名取接口 GUID。
+///
+/// 应用配置成功后用它把「配置 → 网卡」的绑定记进 sidecar。
+/// 只在应用/绑定这类低频路径调用，不进每 8 秒的刷新定时器。
+pub fn adapter_guid(name: &str) -> Option<String> {
+    registry_adapters_full().into_iter().find(|a| a.name == name).map(|a| a.guid)
+}
+
+/// 按接口 GUID 反查当前的连接名（网卡被改名后仍能找到）。
+pub fn adapter_name_by_guid(guid: &str) -> Option<String> {
+    if guid.is_empty() {
+        return None;
+    }
+    registry_adapters_full()
+        .into_iter()
+        .find(|a| a.guid.eq_ignore_ascii_case(guid))
+        .map(|a| a.name)
+}
+
+/// ncpa.cpl 口径的完整网卡列表（含 GUID）
+pub fn registry_adapters_full() -> Vec<AdapterInfo> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     };
     unsafe {
-        let mut out: Vec<(String, String)> = Vec::new();
+        let mut out: Vec<AdapterInfo> = Vec::new();
         let net_base = "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
         let cls_base = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
 
@@ -201,10 +243,14 @@ pub fn registry_adapters() -> Vec<(String, String)> {
             if hidden {
                 continue;
             }
-            out.push((name, pnp));
+            out.push(AdapterInfo { name, pnp, guid });
         }
         RegCloseKey(hroot);
-        dedup_by_name(out)
+        // 按连接名去重（保留首次出现）。原来复用 dedup_by_name，但那版只处理
+        // (name, pnp) 二元组；这里要多带 GUID，去重逻辑等价。
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(out.len());
+        out.retain(|a| seen.insert(a.name.clone()));
+        out
     }
 }
 

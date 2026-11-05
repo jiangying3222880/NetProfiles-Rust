@@ -92,6 +92,7 @@
 // **待数据层负责人确认后按上面的说明修掉。**
 
 mod about;
+mod bindings;
 mod cams;
 mod csvio;
 mod devctl;

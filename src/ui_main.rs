@@ -1315,7 +1315,35 @@ unsafe fn save_current() -> Result<(), String> {
         read_profile(i);
         (i, false)
     };
+    // 老配置可能没有 id（C# 早期版本写的）。补一个再保存：
+    // 「配置 → 网卡」绑定用 id 作 key，id 为空就只能退回用名字，
+    // 而用户改配置名后 key 会漂移 → 绑定丢失。
+    if ui().store.data.profiles[idx].id.is_empty() {
+        ui().store.data.profiles[idx].id = Profile::new_id();
+    }
     ui().store.save()?;
+    // P1-1：保存时记录「配置 → 网卡 GUID」绑定。
+    //
+    // 为什么必须在这里记，而不是等应用成功后再记：
+    // 用户的典型路径是**先建好一批配置、很久以后才把网卡改名**。
+    // 如果只在"应用成功"时记，那份配置在改名前从未成功应用过 → 永远没有绑定
+    // → 改名后照样报「此网络连接不存在」，功能等于没生效。
+    //
+    // 主配置写成功之后才写 sidecar（顺序不能反：主配置失败时不该留下绑定）。
+    {
+        let saved_adapter = ui().store.data.profiles[idx].adapter.clone();
+        if !saved_adapter.is_empty() {
+            if let Some(guid) = netinfo::adapter_guid(&saved_adapter) {
+                let (key, data_file) = {
+                    let st = &ui().store;
+                    let p = &st.data.profiles[idx];
+                    let key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
+                    (key, st.data_file.clone())
+                };
+                crate::bindings::remember(&data_file, &key, &guid, &saved_adapter);
+            }
+        }
+    }
     refresh_tree("");
     let tree = GetDlgItem(ui().hwnd, IDC_TREE);
     let node = find_cfg_node(tree, idx);
@@ -1353,6 +1381,8 @@ struct NetJob {
     idx: usize,
     /// 日志/标题用的名字
     label: String,
+    /// 实际作用的网卡连接名（应用成功后用它记录 GUID 绑定）
+    adapter: String,
     outcome: netinfo::ApplyOutcome,
 }
 
@@ -1367,7 +1397,7 @@ fn spawn_net_job(kind: u8, idx: usize, label: String, adapter: String, p: Profil
         let hwnd = ui().hwnd as usize;
         std::thread::spawn(move || {
             let outcome = netinfo::apply_profile(&adapter, &p);
-            let job = Box::new(NetJob { kind, idx, label, outcome });
+            let job = Box::new(NetJob { kind, idx, label, adapter, outcome });
             PostMessageW(hwnd as HWND, WM_APPLY_RESULT, 0, Box::into_raw(job) as LPARAM);
         });
     }
@@ -1388,6 +1418,22 @@ unsafe fn on_net_job_done(job: NetJob) {
     if o.is_success() {
         log_append(&format!("[{}] ✔ {}", now(), o.summary().replace('\n', " ")));
         MessageBoxW(ui().hwnd, w(&o.summary()).as_ptr(), w(&title).as_ptr(), MB_ICONINFORMATION);
+        // P1-1：应用成功后记录「配置 → 网卡 GUID」绑定。
+        //
+        // 只在成功时写：失败/回滚时网卡可能压根没变，记下来的身份未必对。
+        // 不批量迁移老配置（批量写盘有风险），而是"用一次就补一条"——
+        // 用户常用的配置会自然完成绑定，不常用的保持原状也不影响使用。
+        if job.kind == JOB_APPLY && job.idx < ui().store.data.profiles.len() {
+            if let Some(guid) = netinfo::adapter_guid(&job.adapter) {
+                let (key, data_file) = {
+                    let st = &ui().store;
+                    let p = &st.data.profiles[job.idx];
+                    let key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
+                    (key, st.data_file.clone())
+                };
+                crate::bindings::remember(&data_file, &key, &guid, &job.adapter);
+            }
+        }
     } else if o.is_partial() {
         // 部分成功 ≠ 失败：绝不能再弹红色"应用失败"
         log_append(&format!("[{}] ⚠ {}", now(), o.summary().replace('\n', " ")));
@@ -1419,7 +1465,25 @@ fn apply_profile_flow(idx: usize) {
             read_profile(idx);
         }
         let p = ui().store.data.profiles[idx].clone();
-        let adapter = if p.adapter.is_empty() { adapter_name() } else { p.adapter.clone() };
+        let data_file = ui().store.data_file.clone();
+        // P1-1：优先用「配置 → 网卡 GUID」的绑定反查**当前**连接名。
+        //
+        // 背景：配置里存的是连接名，用户改名 / USB 网卡换口（Windows 会生成
+        // 「以太网 3」这种新名字）之后，所有旧配置一起报「此网络连接不存在」。
+        // GUID 随硬件不变，所以按 GUID 反查能跨改名继续工作。
+        //
+        // 绑定 key 用 Profile.id；老配置 id 为空时退回 name（名字本身可能变，
+        // 但这类配置本来也没有绑定，行为与改动前一致）。
+        let bind_key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
+        let resolved = if p.adapter.is_empty() {
+            crate::bindings::ResolvedAdapter {
+                name: adapter_name(),
+                matched_by: crate::bindings::MatchKind::SavedName,
+            }
+        } else {
+            crate::bindings::resolve_adapter(&data_file, &bind_key, &p.adapter)
+        };
+        let adapter = resolved.name.clone();
         if adapter.is_empty() {
             MessageBoxW(
                 ui().hwnd,
@@ -1475,9 +1539,20 @@ fn apply_profile_flow(idx: usize) {
                 dns_show
             )
         };
+        // 网卡被改过名时明确告诉用户对应关系，否则用户看到的是一个
+        // 自己没选过的网卡名，会怀疑程序搞错了对象
+        let renamed_hint = if resolved.matched_by == crate::bindings::MatchKind::Guid && resolved.name != p.adapter {
+            format!("\n（该配置原绑定「{}」，网卡已改名，现按网卡身份自动对应到「{}」）", p.adapter, resolved.name)
+        } else {
+            String::new()
+        };
         let r = MessageBoxW(
             ui().hwnd,
-            w(&format!("即将修改网卡【{}】\n\n{}\n\n网络会短暂中断几秒，确定继续？", adapter, detail)).as_ptr(),
+            w(&format!(
+                "即将修改网卡【{}】{}\n\n{}\n\n网络会短暂中断几秒，确定继续？",
+                adapter, renamed_hint, detail
+            ))
+            .as_ptr(),
             w(&format!("应用配置 - {}", p.name)).as_ptr(),
             MB_OKCANCEL | MB_ICONQUESTION,
         );
