@@ -32,6 +32,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_Devices_DeviceAndDriverInstallation",
+    # Job Object：把 netsh 等子进程放进作业对象，主进程被杀时整棵子进程树
+    # 跟着结束（否则用户强杀主进程后，netsh 可能仍在改网卡配置）。
+    "Win32_System_JobObjects",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
