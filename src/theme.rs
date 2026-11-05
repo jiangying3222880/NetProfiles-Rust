@@ -11,7 +11,13 @@ pub const CLR_TEXT: u32 = 0x00_29_23_1F;
 /// 强调色（当前网络信息条）#2563EB
 pub const CLR_ACCENT: u32 = 0x00_EB_63_25;
 /// 成功/已生效色（配置列表里"当前激活"的那条）#16A34A
-pub const CLR_OK: u32 = 0x00_4A_A3_16;
+///
+/// 写成 `0x004AA316` 而不是 `0x00_4A_A3_16`：
+/// 后者会被词法分析读成"十六进制 0x004AA3 + 数字后缀 16"，触发
+/// `clippy::mistyped_literal_suffixes`（deny-by-default，直接让 clippy 编译失败）。
+/// 数值完全相同（COLORREF = 0x00BBGGRR → R=0x16 G=0xA3 B=0x4A → #16A34A），
+/// 渲染结果不变；改成单组 8 位十六进制后也不再触发 `unusual_byte_groupings`。
+pub const CLR_OK: u32 = 0x004AA316;
 
 static mut BG_BRUSH: isize = 0;
 
