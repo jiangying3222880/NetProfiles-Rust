@@ -11,7 +11,7 @@ use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HFONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::{SS_ETCHEDFRAME, SS_ETCHEDVERT};
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDFRAME, SS_ETCHEDVERT, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::{
     CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT, EM_REPLACESEL, EM_SETSEL,
     NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
@@ -32,6 +32,8 @@ const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 /// 网卡热插拔补刷定时器（与托盘提示定时器 1 区分）
 const TIMER_NIC: usize = 2;
+/// 公网 IP 定时刷新（10 分钟一次，够用且不打扰接口）
+const TIMER_PUBIP: usize = 4;
 /// 补刷阶段：0=800ms 1=2500ms 2=6000ms，覆盖 USB 网卡驱动加载/注册表条目生成的时间差
 static mut NIC_STAGE: u8 = 0;
 /// 上次刷新时的网卡签名（名字|连接|禁用），用于判定是否真的变化
@@ -76,6 +78,8 @@ const IDC_PORTSCAN: i32 = 153;
 const IDC_CAMFIND: i32 = 156;
 const IDC_ABOUT: i32 = 154;
 const IDC_IPSUM: i32 = 155;
+/// 顶部右侧的公网 IP 标签
+const IDC_PUBIP: i32 = 157;
 const IDC_NCPA: i32 = 160;
 const IDC_SHARE: i32 = 161;
 const IDC_CTRL: i32 = 162;
@@ -198,8 +202,11 @@ unsafe fn separator(x: i32, y: i32, wd: i32, ht: i32) {
 
 unsafe fn build_controls() {
     // 顶部
+    // "当前网络"保持原宽度：双网卡时这行本来就长，压窄它会提前裁掉后半段。
+    // 公网 IP 用右侧按钮组前面那 126px 空档单独显示，只放 IP（归属地进日志）。
     ctl("STATIC", "", 0, 0, 10, 12, 620, 20, IDC_IPSUM);
     apply_font(GetDlgItem(ui().hwnd, IDC_IPSUM), make_bold_font());
+    ctl("STATIC", "", SS_RIGHT | SS_ENDELLIPSIS, 0, 624, 15, 120, 18, IDC_PUBIP);
     // 客户区宽 980（窗宽 996 含边框），右边距留 14px，避免「关于」贴边
     button(980 - 14 - 60 - 10 - 74, 9, 74, "刷新", IDC_REFRESH);
     button(980 - 14 - 60 - 10 - 74 - 10 - 64, 9, 64, "设置", IDC_SETTINGS);
@@ -1478,6 +1485,61 @@ unsafe fn save_current() -> Result<(), String> {
     Ok(())
 }
 
+// ---------- 公网 IP：后台查询 + PostMessage 回传 ----------
+
+/// 公网 IP 结果消息（WM_APP + 21）
+const WM_PUBIP_RESULT: u32 = WM_APP + 21;
+/// 当前显示的公网 IP（None = 还没查到 / 查不到）
+static mut PUB_IP: Option<crate::pubip::PubIp> = None;
+/// 是否已有一次查询在飞，避免刷新按钮连点把接口打爆
+static mut PUBIP_BUSY: bool = false;
+/// 是否已经把完整结果（含归属地）写过日志，避免每 10 分钟刷一条
+static mut PUBIP_LOGGED: bool = false;
+/// 上次写进日志的 IP，变化了才再记一条（换网络、换出口时才有价值）
+static mut PUBIP_LOGGED_IP: String = String::new();
+
+/// 查一次公网 IP（后台线程）。**永不阻塞、永不弹框**：查不到就当没有。
+unsafe fn refresh_pubip() {
+    if PUBIP_BUSY {
+        return;
+    }
+    PUBIP_BUSY = true;
+    let hwnd = ui().hwnd as usize;
+    std::thread::spawn(move || {
+        let r = crate::pubip::query();
+        // 结果交给 UI 线程处理：HWND 只是数值，跨线程传递安全
+        PostMessageW(hwnd as HWND, WM_PUBIP_RESULT, 0, Box::into_raw(Box::new(r)) as LPARAM);
+    });
+}
+
+/// 把公网 IP 写进顶部右侧标签。查不到时标签留空——不显示"查询失败"，
+/// 现场工程师看到一句红字报错只会更困惑。
+unsafe fn render_pubip() {
+    let lbl = GetDlgItem(ui().hwnd, IDC_PUBIP);
+    let text = match &*std::ptr::addr_of!(PUB_IP) {
+        Some(v) => v.short_text(),
+        None => String::new(),
+    };
+    set_text(lbl, &text);
+}
+
+/// UI 线程侧处理查询结果
+unsafe fn on_pubip_done(r: Option<crate::pubip::PubIp>) {
+    PUBIP_BUSY = false;
+    PUB_IP = r.clone();
+    render_pubip();
+    if let Some(v) = r {
+        // 只在第一次查到、或出口 IP 变化时记日志（含归属地/运营商）
+        let last = std::ptr::addr_of!(PUBIP_LOGGED_IP);
+        let changed = !PUBIP_LOGGED || (*last) != v.ip;
+        if changed {
+            log_append(&format!("[{}] {}", now(), v.full_text()));
+            PUBIP_LOGGED = true;
+            PUBIP_LOGGED_IP = v.ip.clone();
+        }
+    }
+}
+
 // ---------- 改网卡：工作线程 + PostMessage 回传 ----------
 
 /// 应用/撤销结果消息（WM_APP + 20）。
@@ -1583,6 +1645,8 @@ unsafe fn on_net_job_done(job: NetJob) {
     refresh_adapters();
     // 应用后立即重算"激活"标记：不等 8 秒轮询，用户点完确认框就能看到条目变绿加 ●
     refresh_active_marks();
+    // 刚换完网段，出口很可能也变了——顺手重查公网 IP（后台跑，不拖慢收尾）
+    refresh_pubip();
     // 作业彻底结束（含弹框、绑定记录），释放槽位，允许下一次应用/撤销
     NET_JOB_BUSY = false;
 }
@@ -1970,6 +2034,9 @@ pub unsafe fn init_after_show() {
     }
     log_append("网络配置管理器已启动（Rust 原生版）。双击树里的配置即可应用；窗口关闭会缩到托盘。");
     SetTimer(ui().hwnd, 1, 8000, None);
+    // 公网 IP：启动时查一次（后台线程，界面不等它），之后每 10 分钟自动对一次
+    refresh_pubip();
+    SetTimer(ui().hwnd, TIMER_PUBIP, 10 * 60 * 1000, None);
 }
 
 pub unsafe fn new_instance(hwnd: HWND) {
@@ -2169,6 +2236,8 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 IDC_REFRESH => {
                     refresh_adapters();
                     refresh_tree("");
+                    // 顺手重查公网 IP：用户点"刷新"通常就是刚换完网络，想立刻看到新出口
+                    refresh_pubip();
                     log_append(&format!("[{}] 已刷新", now()));
                 }
                 IDC_NEW => do_new(),
@@ -2270,6 +2339,9 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             } else if wp == crate::tray::TIMER_TRAY_CLICK {
                 // 托盘左键单击的延迟弹菜单定时器（双击会在 DBLCLK 里取消它）
                 crate::tray::on_click_timer(hwnd);
+            } else if wp == TIMER_PUBIP {
+                // 公网 IP 每 10 分钟对一次：换网络/换出口后能自动跟上，又不至于频繁打接口
+                refresh_pubip();
             }
             0
         }
@@ -2287,6 +2359,12 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // 工作线程回传的应用/撤销结果（模式同 multiping 的 WM_PING_RESULT）
             let job = Box::from_raw(lp as *mut NetJob);
             on_net_job_done(*job);
+            0
+        }
+        WM_PUBIP_RESULT => {
+            // 公网 IP 查询结果。失败时传进来的是 None，安静地不显示
+            let r = *Box::from_raw(lp as *mut Option<crate::pubip::PubIp>);
+            on_pubip_done(r);
             0
         }
         WM_CONTEXTMENU => {

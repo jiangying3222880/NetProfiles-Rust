@@ -102,6 +102,7 @@ mod maskcalc;
 mod multiping;
 mod netinfo;
 mod portscan;
+mod pubip;
 mod settings;
 // 开发期自截图模块：只被 /shotwindow= 调试参数用到，
 // 正式版不需要它（省掉 PrintWindow 的 extern 声明与一整套位图代码）。
@@ -376,6 +377,7 @@ fn main() {
                 || a == "/nicdump"
                 || a == "/menudump"
                 || a == "/wifidump"
+                || a == "/pubipdump"
                 || a == "/tipshot"
                 || a.starts_with("/wifipwd=")
                 || a.starts_with("/dragtest=")
@@ -419,6 +421,17 @@ fn main() {
         #[cfg(feature = "devtools")]
         if let Some(t) = std::env::args().find(|a| a.starts_with("/dragtest=")) {
             ui_main::drag_test(&t["/dragtest=".len()..]);
+            return;
+        }
+
+        // /pubipdump：查一次公网 IP 写 pubip_dump.txt 后退出（验证接口与 WinHTTP 链路）
+        #[cfg(feature = "devtools")]
+        if std::env::args().any(|a| a == "/pubipdump") {
+            let s = match pubip::query() {
+                Some(v) => format!("{}\nIP={}\nLOC={}\n", v.full_text(), v.ip, v.location),
+                None => "QUERY_FAILED\n".to_string(),
+            };
+            let _ = std::fs::write(exe_dir_file("pubip_dump.txt"), s);
             return;
         }
 
