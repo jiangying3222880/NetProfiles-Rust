@@ -204,9 +204,9 @@ unsafe fn ctl_in(
         hinst,
         null() as *const c_void,
     );
-    if id != -1 {
-        apply_font(hctl, crate::ui_main::ui_font());
-    }
+    // 无条件设字体：之前按 id != -1 过滤，导致说明文字这类标签用系统默认宋体，
+    // 与本窗口其余控件、以及主界面的微软雅黑不一致。
+    apply_font(hctl, crate::ui_main::ui_font());
     hctl
 }
 

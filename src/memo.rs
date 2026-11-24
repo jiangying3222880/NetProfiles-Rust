@@ -534,9 +534,9 @@ unsafe fn ctl_in(
         hinst,
         null() as *const c_void,
     );
-    if id != -1 {
-        apply_font(hctl, crate::ui_main::ui_font());
-    }
+    // 无条件设字体：之前按 id != -1 过滤，导致所有纯文字标签（字段名、提示语）
+    // 落到系统默认的宋体上，和按钮/输入框的微软雅黑混在一起，一眼就能看出不一致。
+    apply_font(hctl, crate::ui_main::ui_font());
     hctl
 }
 
