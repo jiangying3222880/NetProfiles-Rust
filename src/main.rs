@@ -109,6 +109,7 @@ mod settings;
 mod shot;
 mod store;
 mod theme;
+mod wifi;
 mod tools;
 mod tray;
 mod traytip;
@@ -136,10 +137,7 @@ pub fn time_hms(unix: u64) -> (u32, u32, u32) {
 /// 日志类文件统一写到 exe 同目录：写 CWD 的话，开机自启时 CWD 可能是 System32，
 /// 提权进程会污染系统目录（或写不进导致日志静默丢失）
 fn exe_dir_file(name: &str) -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)))
-        .unwrap_or_else(|| std::path::PathBuf::from(name))
+    util::exe_dir_file(name)
 }
 
 // ---------- 单实例互斥体 ----------
@@ -325,6 +323,40 @@ fn main() {
             let _ = std::fs::write(exe_dir_file("nic_detail.txt"), report);
             return;
         }
+        // /tipshot：渲染一次托盘悬停窗并自截图（tip_shot.bmp），验证网卡名加粗/分隔线版式。
+        // 弹出的悬停窗是置顶的普通窗口，PrintWindow 能抓到。
+        #[cfg(feature = "devtools")]
+        if std::env::args().any(|a| a == "/tipshot") {
+            let st = store::Store::load();
+            let cs = store::ContentCfg::load(&st, "hover");
+            let hidden = st.hidden_nics();
+            traytip::show_text(&netinfo::nic_detail_text(&cs, &hidden));
+            // 把窗口挪到一个固定可见位置，并泵消息让它真正绘制（否则 PrintWindow 抓到空白）
+            {
+                let hw = traytip::window_handle();
+                if !hw.is_null() {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST};
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+                    SetWindowPos(hw, HWND_TOPMOST, 400, 250, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            }
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, TranslateMessage, DispatchMessageW, MSG};
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+            let mut msg: MSG = std::mem::zeroed();
+            while std::time::Instant::now() < deadline {
+                if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let hwnd = traytip::window_handle();
+            if !hwnd.is_null() {
+                let p = exe_dir_file("tip_shot.bmp");
+                let ok = shot::save_window_bmp(hwnd, &p);
+                let _ = ok;
+            }
+            return;
+        }
         // 单实例（开发期可用 NP_MUTEX 环境变量改名，便于与已装版本并行调试；
         // 截图/预览参数直接跳过单实例检查，避免被常驻实例挡住）
         //
@@ -343,6 +375,9 @@ fn main() {
                 || a == "/ipscan"
                 || a == "/nicdump"
                 || a == "/menudump"
+                || a == "/wifidump"
+                || a == "/tipshot"
+                || a.starts_with("/wifipwd=")
                 || a.starts_with("/dragtest=")
                 || a.starts_with("/iptarget")
         });
@@ -384,6 +419,29 @@ fn main() {
         #[cfg(feature = "devtools")]
         if let Some(t) = std::env::args().find(|a| a.starts_with("/dragtest=")) {
             ui_main::drag_test(&t["/dragtest=".len()..]);
+            return;
+        }
+
+        // /wifidump：把 WLAN API 读到的接口/SSID/口令写 wifi_dump.txt 后退出。
+        // 用它验证"读 WiFi 名称和密码"这条链路在各台机器上都通。
+        #[cfg(feature = "devtools")]
+        if std::env::args().any(|a| a == "/wifidump") {
+            let s = wifi::debug_dump();
+            let _ = std::fs::write(exe_dir_file("wifi_dump.txt"), s);
+            return;
+        }
+
+        // /wifipwd=名称：读某个已存 WiFi 配置的明文口令，写 wifi_pwd.txt 后退出。
+        #[cfg(feature = "devtools")]
+        if let Some(t) = std::env::args().find(|a| a.starts_with("/wifipwd=")) {
+            let name = &t["/wifipwd=".len()..];
+            let mut s = String::new();
+            for (iname, guid, state) in wifi::interfaces() {
+                s.push_str(&format!("接口 {} (guid={} state={})\r\n", iname, guid.to_braced_upper_for_debug(), state));
+                let (pwd, note) = wifi::password_of_profile(&guid.to_braced_upper_for_debug(), name);
+                s.push_str(&format!("  配置「{}」密码 = {}{}\r\n", name, pwd.unwrap_or_else(|| "（无）".into()), note.map(|n| format!("  [{}]", n)).unwrap_or_default()));
+            }
+            let _ = std::fs::write(exe_dir_file("wifi_pwd.txt"), s);
             return;
         }
 

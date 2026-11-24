@@ -18,7 +18,6 @@ pub const CLR_ACCENT: u32 = 0x00_EB_63_25;
 /// 数值完全相同（COLORREF = 0x00BBGGRR → R=0x16 G=0xA3 B=0x4A → #16A34A），
 /// 渲染结果不变；改成单组 8 位十六进制后也不再触发 `unusual_byte_groupings`。
 pub const CLR_OK: u32 = 0x004AA316;
-
 static mut BG_BRUSH: isize = 0;
 
 pub fn bg_brush() -> windows_sys::Win32::Graphics::Gdi::HBRUSH {

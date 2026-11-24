@@ -6,6 +6,8 @@
 # ===== 开发期临时产物 =====
 /_dev/
 /_shot/
+# 桌面整理/注入技术的验证工程（含各自 target，67M），属实验资产不入库
+/.poc/
 /_build.log
 /result.txt
 /NetProfiles_list.txt
@@ -50,3 +52,19 @@ trace.log
 # ===== AI 助手工作目录（工具状态，不是项目资产）=====
 /.workbuddy/
 /.gstack/
+
+# ===== 外部 AI 工具产物 =====
+# Craft Anything 等"研究—重建"工具若把本项目当目标目录，会在根目录写它自己的
+# 项目数据（craft.json / 捕获 / 证据 / 执行日志）。这些不是 NetProfiles 资产，
+# 2026-11-23 曾发生一次，导致工作区被混入 6 个无关模块。
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
+/inbox/
+/pinned/
+/capture/
+/investigation.cany/
+/reference/
+/_ref/
+/build-activity.log

@@ -89,7 +89,8 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 
-[lints.clippy]
+[lints.rust]
 # profiles.json 的 camelCase 字段名（lastUsed / lastAdapter / startMinimized）
 # 是与 C# 版互导的硬约束，不能改名 —— 必须 allow。
+# 注意：non_snake_case 是 rustc 的 lint，放进 [lints.clippy] 会报 unknown lint。
 non_snake_case = "allow"

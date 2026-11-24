@@ -48,6 +48,9 @@ const IDC_SETTINGS: i32 = 101;
 const IDC_SEARCH: i32 = 110;
 const IDC_TREE: i32 = 111;
 const IDC_NEW: i32 = 120;
+/// "在此分组新建配置"专用命令：只有真正点了它才写入 NEW_IN_GROUP，
+/// 避免右键分组后点普通"新建配置"或按 ESC 取消时分组名残留、污染下一次新建
+const IDC_NEW_IN_GROUP: i32 = 125;
 const IDC_RENAME: i32 = 121;
 const IDC_DEL: i32 = 122;
 const IDC_NEWGROUP: i32 = 124;
@@ -80,7 +83,6 @@ const IDC_DEVMGR: i32 = 163;
 const IDC_LOG: i32 = 170;
 const IDC_TOGGLE: i32 = 180;
 const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
-
 const APP_CLASS: &str = "NetProfilesRustWnd";
 const GROUP_FLAG: usize = 0x4000_0000;
 
@@ -346,7 +348,6 @@ pub fn backup_current() -> Result<String, String> {
 /// 设置保存后：刷新托盘 tooltip
 pub fn on_settings_saved() {
     unsafe {
-        crate::tray::set_tip(&netinfo::tray_tip());
         log_append(&format!("[{}] 设置已保存。", now()));
     }
 }
@@ -356,7 +357,6 @@ pub fn on_data_imported() {
     unsafe {
         refresh_adapters();
         refresh_tree("");
-        crate::tray::set_tip(&netinfo::tray_tip());
         log_append(&format!("[{}] 配置数据已导入并刷新。", now()));
     }
 }
@@ -430,7 +430,9 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
     let dhcp = snap.get("dhcp").and_then(|x| x.as_bool()).unwrap_or(ips.is_empty());
     p.dhcp = dhcp;
     p.ips = ips;
+    // 保存完整的一一对应掩码，撤销多 IP 不同掩码时能各自还原。
     // 快照里 masks 可能缺失/为空（畸形快照直接索引 masks[0] 会 panic，panic=abort 下静默退出）
+    p.masks = masks.clone();
     let mask0 = masks.first().cloned().unwrap_or_default();
     p.mask = if mask_is_valid(&mask0) { mask0 } else { "255.255.255.0".into() };
     p.gateway = get_str("gateway");
@@ -443,36 +445,51 @@ fn profile_from_snapshot(snap: &serde_json::Value) -> Profile {
 /// 撤销上次修改（读快照 → 构造 Profile → 走同一条应用事务路径）
 fn do_undo() {
     unsafe {
-        let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-        {
-            Some(v) => v,
-            None => {
-                MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
-                return;
-            }
-        };
-        let p = profile_from_snapshot(&snap);
-        let adapter = p.adapter.clone();
-        if adapter.is_empty() {
-            MessageBoxW(ui().hwnd, w("快照缺少网卡信息。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+        if !try_begin_net_job() {
             return;
         }
-        let time = snap.get("time").and_then(|x| x.as_str()).unwrap_or("");
-        let r = MessageBoxW(
-            ui().hwnd,
-            w(&format!("撤销网卡【{}】到 {} 的状态？\n\n网络会短暂中断几秒。", adapter, time)).as_ptr(),
-            w("撤销上次").as_ptr(),
-            MB_OKCANCEL | MB_ICONQUESTION,
-        );
-        if r != IDOK {
-            return;
+        // 下面任何一个提前 return 分支都要释放槽位，否则界面永久卡在"忙碌"
+        if !undo_prechecks_ok() {
+            NET_JOB_BUSY = false;
         }
-        log_append(&format!("[{}] 正在撤销到快照状态 ...", now()));
-        // 与"应用配置"走同一条路径：同样的超时、同样的三态、同样的回滚
-        spawn_net_job(JOB_UNDO, usize::MAX, format!("撤销到 {}", time), adapter, p);
+        // undo_prechecks_ok 成功时已投递工作线程，槽位由 on_net_job_done 释放；
+        // 失败/取消时上面已释放。这里无需再做任何事。
     }
+}
+
+/// 撤销的前置校验（读快照 + 确认框），通过后直接投递工作线程。
+/// 返回 false 表示用户取消或数据不可用——调用方据此释放忙碌槽位。
+unsafe fn undo_prechecks_ok() -> bool {
+    let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+    {
+        Some(v) => v,
+        None => {
+            MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+            return false;
+        }
+    };
+    let p = profile_from_snapshot(&snap);
+    let adapter = p.adapter.clone();
+    if adapter.is_empty() {
+        MessageBoxW(ui().hwnd, w("快照缺少网卡信息。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+        return false;
+    }
+    let time = snap.get("time").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let r = MessageBoxW(
+        ui().hwnd,
+        w(&format!("撤销网卡【{}】到 {} 的状态？\n\n网络会短暂中断几秒。", adapter, time)).as_ptr(),
+        w("撤销上次").as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if r != IDOK {
+        return false;
+    }
+    log_append(&format!("[{}] 正在撤销到快照状态 ...", now()));
+    // 与"应用配置"走同一条路径：同样的超时、同样的三态、同样的回滚
+    spawn_net_job(JOB_UNDO, usize::MAX, format!("撤销到 {}", time), adapter, p);
+    true
 }
 
 unsafe fn log_append(s: &str) {
@@ -485,9 +502,18 @@ unsafe fn log_append(s: &str) {
 
 /// 刷新网卡下拉。返回 true 表示网卡集合/状态相对上次确实发生了变化。
 /// 变化判定只比"名字+连接状态+禁用状态"，避免无意义的定时轮询造成下拉闪烁、选中项跳动。
+///
+/// ## 为什么不能在刷新时重置用户的选择（2026-11-19 严重 bug）
+/// 8 秒兜底定时器会周期性走到这里。旧实现**无条件** RESETCONTENT 重建下拉，
+/// 再 `select_adapter(lastAdapter)` 强制选回上次应用的网卡（通常是默认以太网）。
+/// 用户选好 WiFi、IP 填到一半时，下拉被偷偷跳回以太网——点应用时
+/// `collect_editor` 从下拉读到的是以太网，IP 就改错了对象（WiFi 没改到、
+/// 改到别的网卡上）。修法：重填前记住用户当前选中的网卡，重填后恢复它；
+/// 且网卡集合没变化时不重填，用户的焦点/输入完全不受影响。
 unsafe fn refresh_adapters() -> bool {
     let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
-    SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
+    // 重填前记住用户当前选中的网卡裸名（adapter_name 内部已去掉状态后缀）
+    let cur_sel = adapter_name();
     let nics = netinfo::get_nics();
     let sig =
         nics.iter().map(|n| format!("{}|{}|{}", n.name, n.up as u8, n.disabled as u8)).collect::<Vec<_>>().join(";");
@@ -518,20 +544,28 @@ unsafe fn refresh_adapters() -> bool {
         LAST_NIC_NAMES = nics.iter().map(|n| n.name.clone()).collect();
     }
     FIRST_NIC_REFRESH = false;
-    for n in &nics {
-        let mut text = n.name.clone();
-        if n.disabled {
-            text.push_str("  [已禁用]");
-        } else if !n.up {
-            text.push_str("  [未连接]");
+    // 只有网卡集合"确实变了"才重建下拉；没变就一个控件都不碰——
+    // 用户正在填 IP 时，下拉的焦点/选中项/展开状态必须保持原样。
+    if changed {
+        SendMessageW(cbo, CB_RESETCONTENT, 0, 0);
+        for n in &nics {
+            let mut text = n.name.clone();
+            if n.disabled {
+                text.push_str("  [已禁用]");
+            } else if !n.up {
+                text.push_str("  [未连接]");
+            }
+            SendMessageW(cbo, CB_ADDSTRING, 0, w(&text).as_ptr() as isize);
         }
-        SendMessageW(cbo, CB_ADDSTRING, 0, w(&text).as_ptr() as isize);
-    }
-    // 下拉列表按收窄后的控件宽度展开会被截断，这里把展开宽度补回 620
-    SendMessageW(cbo, 0x0160 /* CB_SETDROPPEDWIDTH */, 620, 0);
-    let last = ui().store.data.lastAdapter.clone();
-    if !last.is_empty() {
-        select_adapter(&last);
+        // 下拉列表按收窄后的控件宽度展开会被截断，这里把展开宽度补回 620
+        SendMessageW(cbo, 0x0160 /* CB_SETDROPPEDWIDTH */, 620, 0);
+        // 恢复选中：优先用户当前选的那块网卡（改名前后的裸名都能匹配），
+        // 只有它不在新列表里（真被拔掉了）才退回上次应用的 lastAdapter。
+        // ui() 返回 &'static mut，两次调用会有别名 UB——先 clone 再判断。
+        let last = ui().store.data.lastAdapter.clone();
+        if !select_adapter(&cur_sel) && !last.is_empty() {
+            select_adapter(&last);
+        }
     }
     if SendMessageW(cbo, CB_GETCURSEL, 0, 0) == -1 && SendMessageW(cbo, CB_GETCOUNT, 0, 0) > 0 {
         SendMessageW(cbo, CB_SETCURSEL, 0, 0);
@@ -569,8 +603,12 @@ fn strip_nic_suffix(s: &str) -> String {
 }
 
 /// 按裸连接名选中下拉项：项文本可能带 [未连接]/[已禁用] 后缀，
-/// 所以不能用 CB_FINDSTRINGEXACT（永远匹配不上，配置里的网卡会"丢"）
-unsafe fn select_adapter(name: &str) {
+/// 所以不能用 CB_FINDSTRINGEXACT（永远匹配不上，配置里的网卡会"丢"）。
+/// 返回是否找到了并选中——刷新时靠它判断用户当前选的网卡是否还在列表里。
+unsafe fn select_adapter(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
     let cbo = GetDlgItem(ui().hwnd, IDC_ADAPTER);
     let cnt = SendMessageW(cbo, CB_GETCOUNT, 0, 0);
     for i in 0..cnt {
@@ -582,9 +620,10 @@ unsafe fn select_adapter(name: &str) {
         SendMessageW(cbo, CB_GETLBTEXT, i as usize, buf.as_mut_ptr() as isize);
         if strip_nic_suffix(&from_wide(buf.as_ptr())) == name {
             SendMessageW(cbo, CB_SETCURSEL, i as usize, 0);
-            return;
+            return true;
         }
     }
+    false
 }
 
 unsafe fn adapter_name() -> String {
@@ -694,6 +733,12 @@ pub unsafe fn refresh_active_marks() {
 /// 重建配置树（按搜索过滤）
 unsafe fn refresh_tree(filter: &str) {
     let tree = GetDlgItem(ui().hwnd, IDC_TREE);
+    // 重建前记住当前选中的配置。旧实现无条件 `ui().current = None`，
+    // 导致编辑区明明显示着配置 A，点"应用/保存"却弹"请先双击左侧配置"——
+    // selected_cfg() 读树的选中项，树被清空后就是 None，ui().current 也没了。
+    // 重建后按同一 index 恢复选中节点；若该配置被搜索过滤掉了（树里找不到），
+    // 保留 ui().current 兜底，仍符合"所见即所改"。
+    let keep = selected_cfg().or_else(|| ui().current);
     // 重建前记下哪些分组是收起的，重建后原样恢复——
     // 否则任何一次保存/刷新都会把用户手动收起的分组重新展开
     let mut collapsed: Vec<String> = Vec::new();
@@ -713,7 +758,6 @@ unsafe fn refresh_tree(filter: &str) {
 
     SendMessageW(tree, WM_SETREDRAW, 0, 0);
     SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT as isize);
-    ui().current = None;
 
     // 建树前先算一次"激活"集合：条目文字里的「● 」前缀与后面逐帧绘制的颜色都吃它
     let marks = compute_active_marks();
@@ -760,6 +804,23 @@ unsafe fn refresh_tree(filter: &str) {
     // 结果旧像素残留，新条目和别的分组文字叠在一起
     InvalidateRect(tree, std::ptr::null(), 0);
     UpdateWindow(tree);
+
+    // 恢复重建前的选中项：树里能找到就重新选中并同步 current；
+    // 被搜索过滤掉时保留 ui().current 不动（编辑区内容不变）。
+    if let Some(i) = keep {
+        if i < ui().store.data.profiles.len() {
+            let n = find_cfg_node(tree, i);
+            if !n.is_null() {
+                SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, n as isize);
+                ui().current = Some(i);
+            }
+            // 找不到（被过滤掉）时不改 ui().current——编辑区仍显示这条配置
+        } else {
+            ui().current = None;
+        }
+    } else {
+        ui().current = None;
+    }
 }
 
 /// 搜索过滤：名称/分组/IP/备注/网卡任一命中
@@ -1217,7 +1278,29 @@ unsafe fn load_profile(i: usize) {
     set_text(cbo, if p.group.is_empty() { GROUP_NONE } else { &p.group });
     set_text(GetDlgItem(ui().hwnd, IDC_NAME), &p.name);
     if !p.adapter.is_empty() {
-        select_adapter(&p.adapter);
+        let picked = select_adapter(&p.adapter);
+        // 旧名找不到（网卡改名/换口）时，下拉还停在上次那块卡上。
+        // 若直接保存/应用，会把这块"错误的网卡"写回配置并改错对象。
+        // 先按 GUID 绑定反查当前名字；仍找不到就清空选择，强制用户重新选。
+        if !picked {
+            let bind_key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
+            let data_file = ui().store.data_file.clone();
+            let resolved = crate::bindings::resolve_adapter(&data_file, &bind_key, &p.adapter);
+            if resolved.matched_by == crate::bindings::MatchKind::Guid && select_adapter(&resolved.name) {
+                log_append(&format!(
+                    "[{}] 配置「{}」原网卡「{}」已改名，按网卡身份对应到「{}」",
+                    now(), p.name, p.adapter, resolved.name
+                ));
+            } else {
+                // 下拉清空：adapter_name() 返回空，保存会写空网卡、应用会明确提示"请选择网卡"，
+                // 都比带着上次那块错误网卡去改对象安全。
+                SendMessageW(GetDlgItem(ui().hwnd, IDC_ADAPTER), CB_SETCURSEL, usize::MAX, 0);
+                log_append(&format!(
+                    "[{}] 配置「{}」的网卡「{}」已不在，请重新选择网卡后再保存/应用",
+                    now(), p.name, p.adapter
+                ));
+            }
+        }
     }
     SendMessageW(GetDlgItem(ui().hwnd, IDC_MODE), CB_SETCURSEL, if p.dhcp { 1 } else { 0 }, 0);
     set_text(GetDlgItem(ui().hwnd, IDC_IPS), &p.ip_text());
@@ -1226,6 +1309,19 @@ unsafe fn load_profile(i: usize) {
     set_text(GetDlgItem(ui().hwnd, IDC_DNS), &p.dns1);
     set_text(GetDlgItem(ui().hwnd, IDC_NOTE), &p.note);
     update_toggle_text();
+    sync_mode_inputs(ui().hwnd);
+}
+
+/// 获取方式与输入框的联动：
+/// DHCP 模式下 IP/掩码/网关是静态参数、根本不生效，置灰避免误导用户以为"填了就能改"。
+/// DNS 框保持可编辑——本程序支持"IP 自动获取 + DNS 手工指定"（如 114.114.114.114）。
+unsafe fn sync_mode_inputs(hwnd: HWND) {
+    let dhcp = SendMessageW(GetDlgItem(hwnd, IDC_MODE), CB_GETCURSEL, 0, 0) == 1;
+    let en = if dhcp { 0 } else { 1 };
+    for id in [IDC_IPS, IDC_MASK, IDC_GW] {
+        EnableWindow(GetDlgItem(hwnd, id), en);
+    }
+    EnableWindow(GetDlgItem(hwnd, IDC_DNS), 1);
 }
 
 unsafe fn update_toggle_text() {
@@ -1285,9 +1381,19 @@ unsafe fn collect_editor(p: &mut Profile) {
 unsafe fn read_profile(i: usize) {
     let mut p = Profile::default();
     collect_editor(&mut p);
-    // 保留原条目的 id 与 dns2（编辑区没有这两项）
-    p.id = ui().store.data.profiles[i].id.clone();
-    p.dns2 = ui().store.data.profiles[i].dns2.clone();
+    // 编辑区没有这些字段，必须从原条目原样保留，否则一次"保存修改"就悄悄抹掉：
+    // - id：网卡 GUID 绑定的 key，丢了绑定漂移
+    // - dns2：第二 DNS 输入框不存在于编辑区
+    // - lastUsed：最近使用时间（应用后显示/排序用）
+    // - masks：多 IP 的独立掩码（仅在 ips 未变时保留；改了 IP 就作废旧掩码，
+    //   否则旧掩码会按 index 错配到新 IP 上）
+    let old = &ui().store.data.profiles[i];
+    p.id = old.id.clone();
+    p.dns2 = old.dns2.clone();
+    p.lastUsed = old.lastUsed.clone();
+    if p.ips == old.ips {
+        p.masks = old.masks.clone();
+    }
     ui().store.data.profiles[i] = p;
 }
 
@@ -1309,6 +1415,14 @@ unsafe fn save_current() -> Result<(), String> {
         let mut p = Profile::default();
         p.id = Profile::new_id();
         collect_editor(&mut p);
+        // 另存为也应继承原条目的非编辑区字段，否则新建的那条 dns2/lastUsed/masks 全空
+        // （先克隆出原条目，避免 push 后再借 ui() 造成别名 UB）
+        let src = ui().store.data.profiles[i].clone();
+        p.dns2 = src.dns2;
+        p.lastUsed = src.lastUsed;
+        if p.ips == src.ips {
+            p.masks = src.masks;
+        }
         ui().store.data.profiles.push(p);
         (ui().store.data.profiles.len() - 1, true)
     } else {
@@ -1373,6 +1487,26 @@ const WM_APPLY_RESULT: u32 = WM_APP + 20;
 const JOB_APPLY: u8 = 1;
 /// 任务类型：撤销上次
 const JOB_UNDO: u8 = 2;
+
+/// 是否有 netsh 作业正在执行。netsh 在工作线程跑，UI 仍可点，
+/// 若不拦 repeats，连点两次"应用"就会两个线程同时改同一网卡，
+/// 命令交错、快照互相覆盖。应用/撤销入口一律先过这一关，结果回来再清。
+static mut NET_JOB_BUSY: bool = false;
+
+/// 尝试占用 netsh 作业槽位；已在跑则弹提示并返回 false。
+unsafe fn try_begin_net_job() -> bool {
+    if NET_JOB_BUSY {
+        MessageBoxW(
+            ui().hwnd,
+            w("上一次修改还在进行中，请等它完成后再操作。").as_ptr(),
+            w("请稍候").as_ptr(),
+            MB_ICONINFORMATION,
+        );
+        return false;
+    }
+    NET_JOB_BUSY = true;
+    true
+}
 
 /// 工作线程回传给 UI 线程的结果
 struct NetJob {
@@ -1446,18 +1580,35 @@ unsafe fn on_net_job_done(job: NetJob) {
         ui().store.data.profiles[job.idx].lastUsed = now_full();
         let _ = ui().store.save();
     }
-    crate::tray::set_tip(&netinfo::tray_tip());
     refresh_adapters();
     // 应用后立即重算"激活"标记：不等 8 秒轮询，用户点完确认框就能看到条目变绿加 ●
     refresh_active_marks();
+    // 作业彻底结束（含弹框、绑定记录），释放槽位，允许下一次应用/撤销
+    NET_JOB_BUSY = false;
 }
 
 /// 完整应用流程（主界面双击/按钮与托盘菜单共用）：确认 → 快照 → netsh → 记录
 fn apply_profile_flow(idx: usize) {
     unsafe {
-        if idx >= ui().store.data.profiles.len() {
+        // 忙碌检查放在最前面（确认框之前）：netsh 作业在工作线程跑时界面仍可点，
+        // 连点两次会两个线程同时改同一网卡，命令交错、快照互相覆盖。
+        if !try_begin_net_job() {
             return;
         }
+        // 下面任何提前 return 分支都要释放槽位，否则界面永久卡在"忙碌"。
+        // 走到 spawn_net_job 的分支由 on_net_job_done 在结果回来时释放。
+        if !apply_profile_prechecks_ok(idx) {
+            NET_JOB_BUSY = false;
+        }
+    }
+}
+
+/// 应用的全部前置校验（回读编辑框 → 解析网卡 → 字段白名单 → 确认框 → 快照 → 投递线程）。
+/// 返回 false 表示取消/校验失败/数据不可用，调用方负责释放忙碌槽位。
+unsafe fn apply_profile_prechecks_ok(idx: usize) -> bool {
+    if idx >= ui().store.data.profiles.len() {
+        return false;
+    }
         // 仅当主窗口当前选中的就是这条配置时才从编辑框回读。
         // 无条件回读会把编辑框里"另一条配置"的内容写进本条并保存——
         // 托盘应用配置 B 时编辑框里是配置 A，结果 A 的数据覆盖 B（已实测复现的严重 bug）。
@@ -1491,7 +1642,7 @@ fn apply_profile_flow(idx: usize) {
                 w("应用配置").as_ptr(),
                 MB_ICONINFORMATION,
             );
-            return;
+            return false;
         }
         // 应用前白名单校验全部字段：确认框显示什么就应用什么，畸形值一律挡在 netsh 之前
         let mut errs: Vec<String> = Vec::new();
@@ -1520,7 +1671,7 @@ fn apply_profile_flow(idx: usize) {
                 w("应用配置").as_ptr(),
                 MB_ICONERROR,
             );
-            return;
+            return false;
         }
         // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
         // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
@@ -1557,14 +1708,14 @@ fn apply_profile_flow(idx: usize) {
             MB_OKCANCEL | MB_ICONQUESTION,
         );
         if r != IDOK {
-            return;
+            return false;
         }
         ui().store.data.lastAdapter = adapter.clone();
         log_append(&format!("[{}] 正在应用「{}」到 {} ...", now(), p.name, adapter));
         let _ = ui().store.save();
         // netsh 整段放到工作线程：UI 线程只负责弹确认框与收结果
-        spawn_net_job(JOB_APPLY, idx, p.name.clone(), adapter, p);
-    }
+    spawn_net_job(JOB_APPLY, idx, p.name.clone(), adapter, p);
+    true
 }
 
 unsafe fn apply_current() {
@@ -1819,7 +1970,6 @@ pub unsafe fn init_after_show() {
     }
     log_append("网络配置管理器已启动（Rust 原生版）。双击树里的配置即可应用；窗口关闭会缩到托盘。");
     SetTimer(ui().hwnd, 1, 8000, None);
-    crate::tray::set_tip(&netinfo::tray_tip());
 }
 
 pub unsafe fn new_instance(hwnd: HWND) {
@@ -1944,9 +2094,10 @@ unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
         AppendMenuW(menu, MF_SEPARATOR as u32, 0, null());
         AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("新建配置").as_ptr());
         AppendMenuW(menu, MF_STRING as u32, IDC_NEWGROUP as usize, w("新建分组…").as_ptr());
-    } else if let Some(g) = hit_group {
-        *std::ptr::addr_of_mut!(NEW_IN_GROUP) = Some(g);
-        AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("在此分组新建配置").as_ptr());
+    } else if hit_group.is_some() {
+        // 只用专用 ID 标记菜单项；分组名在下面 cmd 真正命中时才写入，
+        // 避免"右键了分组但没点这项"时残留分组名污染下次新建
+        AppendMenuW(menu, MF_STRING as u32, IDC_NEW_IN_GROUP as usize, w("在此分组新建配置").as_ptr());
         AppendMenuW(menu, MF_STRING as u32, IDC_NEWGROUP as usize, w("新建分组…").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR as u32, 0, null());
         AppendMenuW(menu, MF_STRING as u32, IDC_NEW as usize, w("新建配置").as_ptr());
@@ -1959,7 +2110,15 @@ unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x.max(0), y.max(0), 0, hwnd, null());
     DestroyMenu(menu);
     if cmd != 0 {
-        SendMessageW(hwnd, WM_COMMAND, (cmd as usize) & 0xFFFF, 0);
+        // 只有真的点了"在此分组新建配置"才写入暂存分组名；
+        // 点别的项/按 ESC 都不会污染下一次新建
+        if cmd == IDC_NEW_IN_GROUP {
+            *std::ptr::addr_of_mut!(NEW_IN_GROUP) = hit_group.clone();
+        } else {
+            *std::ptr::addr_of_mut!(NEW_IN_GROUP) = None;
+        }
+        let dispatch = if cmd == IDC_NEW_IN_GROUP { IDC_NEW } else { cmd };
+        SendMessageW(hwnd, WM_COMMAND, (dispatch as usize) & 0xFFFF, 0);
     }
 }
 
@@ -1989,6 +2148,18 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 refresh_tree(&f);
                 return 0;
             }
+            // 获取方式切换：IP/掩码/网关框随之启用或置灰；DNS 框始终可编辑
+            if id == IDC_MODE && code == CBN_SELCHANGE as i32 {
+                sync_mode_inputs(hwnd);
+                return 0;
+            }
+            // 网卡切换：联动"禁用/启用"按钮文案与可用状态。
+            // 否则从启用的以太网切到已禁用的 WLAN，按钮还写"禁用网卡"，
+            // 点下去实际执行启用——文案和动作相反。
+            if id == IDC_ADAPTER && code == CBN_SELCHANGE as i32 {
+                update_toggle_text();
+                return 0;
+            }
             // 托盘菜单命令区间（配置项 3001..4999，固定命令 5000+）
             if id >= crate::tray::CMD_PROFILE_BASE && id < crate::tray::CMD_PROFILE_END {
                 handle_tray_cmd(id);
@@ -1998,7 +2169,6 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 IDC_REFRESH => {
                     refresh_adapters();
                     refresh_tree("");
-                    crate::tray::set_tip(&netinfo::tray_tip());
                     log_append(&format!("[{}] 已刷新", now()));
                 }
                 IDC_NEW => do_new(),
@@ -2032,7 +2202,6 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 IDC_NICREF => {
                     // 网卡下拉右侧的刷新按钮：只重读网卡列表，不动配置树
                     refresh_adapters();
-                    crate::tray::set_tip(&netinfo::tray_tip());
                 }
                 IDC_PINGGW => do_ping_gw(),
                 IDC_PROBE => do_probe(),
@@ -2068,12 +2237,10 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER => {
             if wp == 1 {
-                crate::tray::set_tip(&netinfo::tray_tip());
                 // 兜底轮询：漏收 WM_DEVICECHANGE（休眠唤醒、驱动级热插拔）也能在 8 秒内同步。
                 // 下拉正在展开时不重填，否则会打断选择
                 if SendMessageW(GetDlgItem(hwnd, IDC_ADAPTER), CB_GETDROPPEDSTATE, 0, 0) == 0 {
                     refresh_adapters();
-                    crate::tray::set_tip(&netinfo::tray_tip());
                 }
                 // 主界面隐藏时回收工作集（任务管理器读数下降）
                 if IsWindowVisible(hwnd) == 0 {
@@ -2100,6 +2267,9 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 } else {
                     NIC_STAGE = 0;
                 }
+            } else if wp == crate::tray::TIMER_TRAY_CLICK {
+                // 托盘左键单击的延迟弹菜单定时器（双击会在 DBLCLK 里取消它）
+                crate::tray::on_click_timer(hwnd);
             }
             0
         }

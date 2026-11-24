@@ -36,6 +36,17 @@ pub unsafe fn set_text(hwnd: windows_sys::Win32::Foundation::HWND, s: &str) {
     windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(hwnd, t.as_ptr());
 }
 
+/// exe 同目录下的某个文件路径。
+///
+/// 日志类文件统一放这里：写 CWD 的话，开机自启时 CWD 可能是 System32,
+/// 提权进程会污染系统目录（或写不进导致日志静默丢失）。
+pub fn exe_dir_file(name: &str) -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
 /// 微软雅黑 UI 9pt（-12px）——比"微软雅黑"字面更紧凑现代，是 Win10/11 系统默认 UI 字体
 pub fn make_font() -> HFONT {
     unsafe {

@@ -49,6 +49,8 @@ const IDC_SHOW_DNS: i32 = 33;
 const IDC_SHOW_MAC: i32 = 34;
 const IDC_SHOW_DOWN: i32 = 35;
 const IDC_NICLIST: i32 = 36;
+const IDC_SHOW_WIFI_NAME: i32 = 37;
+const IDC_SHOW_WIFI_PWD: i32 = 38;
 // 快捷入口面板（12 项连续 ID）
 // 40..=51（12 项：4 个独立项 + 快捷工具 5 + Windows 位置 4；「网络状态摘要」已下线）
 const IDC_MENU_BASE: i32 = 40;
@@ -213,6 +215,8 @@ unsafe fn load_page_controls() {
     set_check(IDC_SHOW_DNS, c.show_dns);
     set_check(IDC_SHOW_MAC, c.show_mac);
     set_check(IDC_SHOW_DOWN, c.show_down);
+    set_check(IDC_SHOW_WIFI_NAME, c.show_wifi_name);
+    set_check(IDC_SHOW_WIFI_PWD, c.show_wifi_password);
     fill_nic_list();
     // 快捷入口（12 项，顺序必须与控件 ID 一一对应）
     let flags = [
@@ -326,6 +330,8 @@ unsafe fn show_panels(content: usize) {
         IDC_SHOW_DNS,
         IDC_SHOW_MAC,
         IDC_SHOW_DOWN,
+        IDC_SHOW_WIFI_NAME,
+        IDC_SHOW_WIFI_PWD,
         IDC_NICLIST,
         IDC_LBL_NIC,
         IDC_LBL_NICTIP,
@@ -358,6 +364,8 @@ unsafe fn collect() {
         show_dns: get_check(IDC_SHOW_DNS),
         show_mac: get_check(IDC_SHOW_MAC),
         show_down: get_check(IDC_SHOW_DOWN),
+        show_wifi_name: get_check(IDC_SHOW_WIFI_NAME),
+        show_wifi_password: get_check(IDC_SHOW_WIFI_PWD),
         menu_main: get_check(IDC_MENU_BASE),
         // 组不单设开关：托盘里由子项推导（任一子项勾选就显示该组）
         menu_tools: true,
@@ -499,6 +507,9 @@ unsafe fn do_import() {
     }
     let store = crate::ui_main::store();
     let _ = crate::ui_main::backup_current();
+    // 启动若是"文件损坏/不可读"的写保护状态，不解锁的话下面的 save() 必被拒，
+    // 导入只落在内存、重启又回原样——而弹窗恰恰引导用户走这条路恢复。
+    store.unlock_for_import();
     store.data.lastAdapter = v.get("lastAdapter").and_then(|x| x.as_str()).unwrap_or("").to_string();
     store.data.startMinimized = v.get("startMinimized").and_then(|x| x.as_bool()).unwrap_or(true);
     if let Some(s) = v.get("settings") {
@@ -608,6 +619,9 @@ unsafe fn do_import_csv() {
         return;
     }
     let store = crate::ui_main::store();
+    // CSV 是追加，但同样要防写保护状态把 save() 拒掉（损坏文件恢复场景）
+    let _ = crate::ui_main::backup_current();
+    store.unlock_for_import();
     // 重名跳过（同名同分组视为已有）
     let mut skipped = 0usize;
     let mut added = 0usize;
@@ -781,6 +795,10 @@ unsafe fn build() {
     check("DNS", 24, 282, 130, IDC_SHOW_DNS);
     check("MAC 地址", 24, 306, 130, IDC_SHOW_MAC);
     check("显示未连接的网卡", 24, 330, 180, IDC_SHOW_DOWN);
+    // WiFi 两项：单独勾选。名称人人可读；密码需要管理员权限读明文，
+    // 拿不到时托盘上会显示提示而不是空白
+    check("WiFi 名称", 24, 354, 130, IDC_SHOW_WIFI_NAME);
+    check("WiFi 密码", 24, 378, 180, IDC_SHOW_WIFI_PWD);
     let ln = ctl("STATIC", "要显示的网卡（取消勾选则不显示）:", 0, 220, 210, 210, 18, IDC_LBL_NIC);
     let _ = ln;
     let lv = CreateWindowExW(

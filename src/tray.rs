@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,8 +33,25 @@ pub const CMD_ABOUT: i32 = 5008;
 pub const CMD_EXIT: i32 = 5009;
 pub const CMD_CAM: i32 = 5010;
 pub const CMD_IPSCAN: i32 = 5011;
-
 static mut SUPPRESS_UNTIL: u64 = 0;
+
+/// 左键单击延迟弹菜单的定时器 ID。
+/// 不能一收到 LBUTTONUP 就弹模态菜单——它会吞掉第二次点击，
+/// 导致 WM_LBUTTONDBLCLK 永远到不了，"双击显示主界面"形同虚设。
+/// 与 ui_main 的 TIMER_NIC=2、traytip 的 TIMER_HOVER_WATCH=1 区分。
+pub const TIMER_TRAY_CLICK: usize = 3;
+/// 双击判定时限（Windows 默认 500ms）。单击菜单延迟这么久再弹，
+/// 给 DBLCLK 一个到达的机会；用常量避免依赖未必导出的 GetDoubleClickTime。
+const TRAY_DOUBLECLICK_MS: u32 = 500;
+/// 最近一次双击时刻，用来忽略双击后紧随的那次 LBUTTONUP
+/// （Windows 典型序列：DOWN, UP, DBLCLK, UP——第二次 UP 若再起定时器会误弹菜单）
+static mut LAST_DBLCLK_MS: u64 = 0;
+
+/// 左键单击定时器到点：双击时限内没等到第二次点击，按单击弹菜单
+pub unsafe fn on_click_timer(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_TRAY_CLICK);
+    run_menu("left");
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -46,16 +63,12 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        // ⚠️ 不带 NIF_TIP：原生托盘气泡会压住我们自己的悬停信息窗（见 set_tip 的注释）
+        nid.uFlags = NIF_ICON | NIF_MESSAGE;
         nid.uCallbackMessage = WM_TRAY;
         let hinst = GetModuleHandleW(null());
         let hicon = LoadIconW(hinst, 1 as *const u16);
         nid.hIcon = if hicon.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { hicon };
-        // 版本号来自 crate::version（单一来源 = Cargo.toml 的 package.version）
-        let tip = w(&format!("{}  v{}", crate::version::TITLE, crate::version::VERSION));
-        for (i, c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
-            nid.szTip[i] = *c;
-        }
         nid
     }
 }
@@ -68,24 +81,6 @@ pub unsafe fn add(hwnd: HWND) {
 pub unsafe fn remove(hwnd: HWND) {
     let nid = data(hwnd);
     Shell_NotifyIconW(NIM_DELETE, &nid);
-}
-
-/// 更新托盘 tooltip（实时网卡摘要）
-pub unsafe fn set_tip(text: &str) {
-    let hwnd = crate::ui_main::main_hwnd();
-    if hwnd.is_null() {
-        return;
-    }
-    let mut nid: NOTIFYICONDATAW = zeroed();
-    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_TIP;
-    let tip = w(text);
-    for (i, c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
-        nid.szTip[i] = *c;
-    }
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 // ---------- 内容构建 ----------
@@ -517,7 +512,13 @@ unsafe fn run_menu(kind: &'static str) {
     if cmd > 0 {
         crate::ui_main::handle_tray_cmd(cmd);
     }
-    SUPPRESS_UNTIL = now_ms() + 500;
+    // 菜单关闭后压住悬停窗一会儿，避免它立刻弹出遮挡。
+    // 取 max：不要把调用方（单击/右键）刚设的 4000ms 缩短成 500ms——
+    // 否则菜单一关悬停窗就贴上来，正是用户反馈的"两个窗口打架"。
+    let until = now_ms() + 500;
+    if until > SUPPRESS_UNTIL {
+        SUPPRESS_UNTIL = until;
+    }
 }
 
 /// 开发期自检：把托盘各页实际渲染出来的文字逐行输出（/menudump 参数调用）。
@@ -586,16 +587,26 @@ pub unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_LBUTTONUP => {
+            // 双击后的那次 UP 不再处理（否则会再起一次定时器，菜单在双击后弹出）
+            if now_ms().saturating_sub(LAST_DBLCLK_MS) < 500 {
+                return 0;
+            }
             crate::traytip::hide();
             SUPPRESS_UNTIL = now_ms() + 4000;
-            run_menu("left");
+            // 延迟到"双击时限"后再弹菜单：期间若收到 DBLCLK 就取消定时器、开主界面。
+            // 这样单击弹菜单（略延迟）与双击开界面不再互斥。
+            KillTimer(hwnd, TIMER_TRAY_CLICK);
+            SetTimer(hwnd, TIMER_TRAY_CLICK, TRAY_DOUBLECLICK_MS + 80, None);
         }
         WM_RBUTTONUP => {
             crate::traytip::hide();
+            KillTimer(hwnd, TIMER_TRAY_CLICK); // 右键来了，取消待弹的左键菜单
             SUPPRESS_UNTIL = now_ms() + 4000;
             run_menu("right");
         }
         WM_LBUTTONDBLCLK => {
+            KillTimer(hwnd, TIMER_TRAY_CLICK); // 双击：取消待弹的左键菜单
+            LAST_DBLCLK_MS = now_ms();
             ShowWindow(crate::ui_main::main_hwnd(), SW_SHOW);
             SetForegroundWindow(crate::ui_main::main_hwnd());
         }

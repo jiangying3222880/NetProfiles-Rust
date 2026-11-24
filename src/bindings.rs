@@ -168,13 +168,32 @@ pub fn remember(data_file: &Path, key: &str, guid: &str, name: &str) {
 /// 解析配置应当作用在**哪块网卡**上。
 ///
 /// 优先级（前一个不行才看下一个）：
-/// 1. 绑定里的 GUID → 反查当前连接名（改名/换口也能找到）
-/// 2. 绑定里记录的上一次的连接名（GUID 那台机器换过、但名字没变）
-/// 3. 配置里存的连接名（完全没有绑定的老配置）
+/// 1. **配置里存的连接名，只要当前真实存在** —— 这是用户当下在编辑区明确选的
+///    （`collect_editor` 已从下拉框回读到 p.adapter），或是一条仍然有效的老配置。
+///    必须最高优先：绝不能被历史 GUID 绑定覆盖。见下方 2026-11-19 事故说明。
+/// 2. 绑定里的 GUID → 反查当前连接名（名字确实失效了=网卡改名/换口，才走这条兜底）
+/// 3. 绑定里记录的上一次的连接名（GUID 那台机器换过、但名字没变）
 ///
 /// 都找不到时返回配置里存的名字：让上层照常报「此网络连接不存在」，
 /// 由用户重新选网卡 —— 这比悄悄作用到错误的网卡上安全得多。
+///
+/// ## 2026-11-19：为什么 saved_name 必须排在 GUID 前面
+/// 主人实测：下拉选了「本地连接」（系统里真实存在），确认框却显示「即将修改
+/// WLAN」，还附一句"网卡已改名，按身份自动对应"。原因就是旧实现无条件让 GUID
+/// 绑定优先——一条陈旧绑定（GUID 指向 WLAN）覆盖了用户当下的显式选择。
+/// GUID 绑定的本意只是"名字失效后的兜底"，不该反过来否决一个有效名字。
+/// 改为主名存在就直接用；应用成功后 `on_net_job_done` 会用实际网卡名重写绑定，
+/// 陈旧绑定会被自然纠正（自愈）。
 pub fn resolve_adapter(data_file: &Path, key: &str, saved_name: &str) -> ResolvedAdapter {
+    // ① 用户当下明确选的名字（或配置里存的有效名字）真实存在 → 直接用，
+    //    绝不查绑定。这一条同时保证"改名提示"不会被误触发（matched_by 非 Guid）。
+    if adapter_exists(saved_name) {
+        return ResolvedAdapter {
+            name: saved_name.to_string(),
+            matched_by: MatchKind::SavedName,
+        };
+    }
+    // ② 名字确实失效了，才用 GUID 兜底找改名后的当前名字
     let b = load(data_file);
     if let Some(binding) = b.entries.get(key) {
         if let Some(name) = crate::netinfo::adapter_name_by_guid(&binding.adapterGuid) {
@@ -192,7 +211,7 @@ pub fn resolve_adapter(data_file: &Path, key: &str, saved_name: &str) -> Resolve
     }
     ResolvedAdapter {
         name: saved_name.to_string(),
-        matched_by: if adapter_exists(saved_name) { MatchKind::SavedName } else { MatchKind::NotFound },
+        matched_by: MatchKind::NotFound,
     }
 }
 
@@ -320,6 +339,27 @@ mod tests {
         let r = resolve_adapter(&data, "p1", "不存在的旧名");
         assert_eq!(r.name, real, "GUID 无效时应退回绑定里的名字");
         assert_eq!(r.matched_by, MatchKind::BoundName);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 回归测试：用户在下拉里选的网卡真实存在时，不能被陈旧 GUID 绑定覆盖。
+    /// 复刻 2026-11-19 事故——选了「本地连接」却被旧绑定掰回 WLAN。
+    #[test]
+    fn resolve_existing_saved_name_beats_stale_guid_binding() {
+        let d = tmp_dir("staleguid");
+        let data = d.join("profiles.json");
+        // 拿一块本机真实存在的网卡当"用户当前选的 valid name"
+        let Some((real, real_guid)) = crate::netinfo::registry_adapters().into_iter().next() else {
+            return; // 无网卡环境跳过
+        };
+        // 伪造一条陈旧绑定：GUID 指向另一块网卡的名字，但 key 与本次相同
+        // （用全 0 GUID + 一个假名，模拟"绑定指向别处"）
+        remember(&data, "p1", "{00000000-0000-0000-0000-000000000000}", "陈旧的旧网卡名");
+        let r = resolve_adapter(&data, "p1", &real);
+        assert_eq!(r.name, real, "当前存在的主名必须优先于陈旧绑定，不能被掰到别的网卡");
+        assert_eq!(r.matched_by, MatchKind::SavedName, "不该报成'改名自动对应'");
+        // real_guid 只是确保上面拿到的确实是有身份的真实网卡（无网卡环境已 return）
+        let _ = real_guid;
         let _ = std::fs::remove_dir_all(&d);
     }
 

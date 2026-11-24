@@ -3,10 +3,44 @@
 
 use crate::util::*;
 use std::ffi::c_void;
-use std::mem::zeroed;
+use std::mem::{size_of, zeroed};
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint, HBRUSH, HDC, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO,
+};
+use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+
+// HiDpi feature 未启用，windows-sys 没有导出 GetDpiForWindow；直接声明链接 user32.dll
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+/// windows-sys 0.59 没有导出 RGB 宏，这里等价实现 COLORREF：(B<<16)|(G<<8)|R
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// 窗口所在显示器的 DPI。程序清单是 PerMonitorV2，GDI 的像素坐标不会自动缩放，
+/// 必须自己按 DPI 放大字号和布局，否则 150%/200% 屏上文字只有一半大。
+/// 取不到时退回 96（=100%）。
+unsafe fn dpi() -> u32 {
+    let hwnd = h();
+    if hwnd.is_null() {
+        return 96;
+    }
+    let d = GetDpiForWindow(hwnd);
+    if d == 0 { 96 } else { d }
+}
+
+/// 按 DPI 把 96 基准下的像素值缩放到当前显示器
+unsafe fn scale(px: i32) -> i32 {
+    let d = dpi();
+    // 四舍五入：(px*d + 48) / 96
+    (px * d as i32 + 48) / 96
+}
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -16,7 +50,6 @@ const WS_EX_NOACTIVATE_V: u32 = 0x0800_0000;
 const WS_VISIBLE_V: u32 = 0x1000_0000;
 const WS_BORDER_V: u32 = 0x0080_0000;
 const WS_DISABLED_V: u32 = 0x0800_0000;
-const SS_ETCHEDHORZ_V: u32 = 0x0000_0010;
 const BS_LEFT_V: u32 = 0x0000_0100;
 
 /// windows-sys 0.59 的 WindowsAndMessaging 模块不导出 WM_MOUSELEAVE（在 UI::Controls 里）。
@@ -46,6 +79,14 @@ const ANCHOR_R: i32 = 48;
 static mut HWND: Option<HWND> = None;
 static mut FONT: isize = 0;
 static mut FONT_BOLD: isize = 0;
+/// 当前字体对应的 DPI，跨屏移动（不同缩放）时据此重建字体
+static mut FONT_DPI: u32 = 0;
+/// 统一的扁平底色画刷（白底），所有子控件都刷成同一种背景，避免标题/明细/分隔线出现灰白不一
+static mut BG_BRUSH: isize = 0;
+/// 分隔线画刷（扁平浅灰，无 3D 凹凸），替代原来的 SS_ETCHEDHORZ 立体灰条
+static mut SEP_BRUSH: isize = 0;
+/// 分隔线控件的控件 ID，供 WM_CTLCOLORSTATIC 区分"分隔线"与"文本"
+const SEP_ID: i32 = 0x7000;
 
 unsafe fn h() -> HWND {
     match &*std::ptr::addr_of!(HWND) {
@@ -58,6 +99,11 @@ pub fn is_visible() -> bool {
     unsafe { !h().is_null() && IsWindowVisible(h()) != 0 }
 }
 
+/// 悬停窗句柄（供开发期自截图用；正式版不调用）
+pub fn window_handle() -> HWND {
+    unsafe { h() }
+}
+
 pub fn hide() {
     unsafe {
         if !h().is_null() {
@@ -68,31 +114,74 @@ pub fn hide() {
 }
 
 /// 纯文本模式（网卡详情）
+///
+/// ## 渲染方式：逐行创建控件，而不是一个大 STATIC
+///
+/// 之前是把整段文本塞进一个多行 STATIC，网卡名和下面的 IP/网关 挤在一起，
+/// 网卡一多就分不清哪行是哪块网卡的。现在按行拆：
+/// - **网卡名行**（顶格，含"【已连接】"这类标记）→ **粗体**，前面加一条分隔线
+/// - **明细行**（缩进 4 空格）→ 普通字体
+///
+/// 判据是缩进：顶格 = 网卡标题行，缩进 = 归属该网卡的字段。
+/// 这样不用改 netinfo::nic_detail_text 的输出格式，两边解耦。
 pub fn show_text(text: &str) {
     unsafe {
         build_window();
-        // 清空旧条目（按钮），放一个只读多行 EDIT
+        // 清空旧条目（按钮），改成逐行渲染
         clear_children();
         let hinst = GetModuleHandleW(null());
         let lines: Vec<&str> = text.lines().collect();
-        let wd = 340usize;
-        let ht = (lines.len() * 17 + 22).max(40).min(560) as i32;
-        let e = CreateWindowExW(
-            0,
-            w("STATIC").as_ptr(),
-            w(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            10,
-            8,
-            wd as i32 - 20,
-            ht - 16,
-            h(),
-            std::ptr::null_mut(),
-            hinst,
-            null() as *const c_void,
-        );
-        apply_font(e, font(false));
-        size_and_place(wd as i32, ht);
+        let wd = scale(340);
+        let line_h = scale(17);
+        let mut y = scale(8);
+        let mut first = true;
+        for l in lines {
+            let trimmed = l.trim_start();
+            // 顶格行 = 网卡标题（缩进为 0 且非空）
+            let is_title = !l.starts_with(' ') && !l.starts_with('\t') && !trimmed.is_empty();
+            if is_title && !first {
+                // 两块网卡之间画一条横向分隔线（扁平浅灰，1px，无 3D 凹凸）
+                y += scale(4);
+                let sep = CreateWindowExW(
+                    0,
+                    w("STATIC").as_ptr(),
+                    w("").as_ptr(),
+                    WS_CHILD | WS_VISIBLE_V,
+                    scale(10),
+                    y,
+                    wd - scale(20),
+                    1,
+                    h(),
+                    SEP_ID as *mut c_void,
+                    hinst,
+                    null() as *const c_void,
+                );
+                let _ = sep;
+                y += scale(6);
+            }
+            let e = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                w(l).as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                scale(10),
+                y,
+                wd - scale(20),
+                line_h,
+                h(),
+                std::ptr::null_mut(),
+                hinst,
+                null() as *const c_void,
+            );
+            // 网卡名加粗，明细行用常规字体
+            apply_font(e, font(is_title));
+            y += line_h;
+            first = false;
+        }
+        let ht = (y + scale(10)).max(scale(40));
+        // 不再在这里 min(560) 硬裁：内容多时被切掉看不到。改由 size_and_place
+        // 按当前显示器工作区高度封顶，保证任何屏幕都能完整显示或至少贴近全屏。
+        size_and_place(wd, ht);
         // 与 show_items 相同的三件套：显示 + 置顶 + 跟踪离开（缺了就什么都看不到）
         ShowWindow(h(), SW_SHOWNOACTIVATE);
         SetWindowPos(h(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -109,27 +198,27 @@ pub fn show_items(items: Vec<TipItem>) {
             return;
         }
         let hinst = GetModuleHandleW(null());
-        let wd = 340i32;
-        let mut y = 8i32;
+        let wd = scale(340);
+        let mut y = scale(8);
         for (i, it) in items.iter().enumerate() {
             if it.text == "-" {
-                // 分隔线
+                // 分隔线（扁平浅灰，1px，无 3D 凹凸）
                 let sep = CreateWindowExW(
                     0,
                     w("STATIC").as_ptr(),
                     w("").as_ptr(),
-                    WS_CHILD | WS_VISIBLE_V | SS_ETCHEDHORZ_V,
-                    8,
-                    y + 4,
-                    wd - 16,
-                    2,
+                    WS_CHILD | WS_VISIBLE_V,
+                    scale(8),
+                    y + scale(4),
+                    wd - scale(16),
+                    1,
                     h(),
-                    std::ptr::null_mut(),
+                    SEP_ID as *mut c_void,
                     hinst,
                     null() as *const c_void,
                 );
                 let _ = sep;
-                y += 12;
+                y += scale(12);
                 continue;
             }
             let style: u32 = if it.disabled {
@@ -142,19 +231,19 @@ pub fn show_items(items: Vec<TipItem>) {
                 w("BUTTON").as_ptr(),
                 w(&it.text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                8,
+                scale(8),
                 y,
-                wd - 16,
-                28,
+                wd - scale(16),
+                scale(28),
                 h(),
                 (IDC_ITEM_BASE + i as i32) as *mut c_void,
                 hinst,
                 null() as *const c_void,
             );
             apply_font(b, font(it.bold));
-            y += 30;
+            y += scale(30);
         }
-        size_and_place(wd, y + 8);
+        size_and_place(wd, y + scale(8));
         // 条目内容存到窗口属性，供 WM_COMMAND 查 cmd
         let cmds: Vec<Option<i32>> = items.iter().map(|i| i.cmd).collect();
         store_cmds(cmds);
@@ -165,15 +254,29 @@ pub fn show_items(items: Vec<TipItem>) {
 }
 
 unsafe fn font(bold: bool) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    use windows_sys::Win32::Graphics::Gdi::HFONT;
+    let d = dpi();
+    // 跨屏移动或 DPI 变化：销毁旧字体重建，避免文字大小不跟随显示器
+    if FONT_DPI != d {
+        if FONT != 0 {
+            DeleteObject(FONT as HANDLE);
+        }
+        if FONT_BOLD != 0 {
+            DeleteObject(FONT_BOLD as HANDLE);
+        }
+        FONT = 0;
+        FONT_BOLD = 0;
+        FONT_DPI = d;
+    }
+    // 96 基准下 12px，按 DPI 放大（-px 表示字符高度）
+    let px = scale(12);
     if FONT == 0 {
-        let f = make_font();
-        FONT = f as isize;
+        FONT = make_font_px(px, false) as isize;
     }
     if bold && FONT_BOLD == 0 {
-        let f = crate::util::make_bold_font();
-        FONT_BOLD = f as isize;
+        FONT_BOLD = make_font_px(px, true) as isize;
     }
-    (if bold { FONT_BOLD } else { FONT }) as windows_sys::Win32::Graphics::Gdi::HFONT
+    (if bold { FONT_BOLD } else { FONT }) as HFONT
 }
 
 unsafe fn build_window() {
@@ -181,12 +284,19 @@ unsafe fn build_window() {
         return;
     }
     let hinst = GetModuleHandleW(null());
+    // 统一的扁平底色画刷：窗口与所有子控件都刷成同一种白底，杜绝灰白不一
+    if BG_BRUSH == 0 {
+        BG_BRUSH = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF)) as isize;
+    }
+    if SEP_BRUSH == 0 {
+        SEP_BRUSH = CreateSolidBrush(rgb(0xE3, 0xE3, 0xE3)) as isize;
+    }
     let class = w("NPTrayTipWnd");
     let mut wc: WNDCLASSW = zeroed();
     wc.lpfnWndProc = Some(wndproc);
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-    wc.hbrBackground = (COLOR_WINDOW as usize + 1) as HBRUSH;
+    wc.hbrBackground = BG_BRUSH as HBRUSH;
     wc.lpszClassName = class.as_ptr();
     RegisterClassW(&wc);
     let hwnd = CreateWindowExW(
@@ -241,12 +351,24 @@ unsafe fn take_cmd(id: i32) -> Option<i32> {
 unsafe fn size_and_place(wd: i32, ht: i32) {
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
+    // 用光标所在显示器的工作区，而不是 SPI_GETWORKAREA（只给主屏）。
+    // 副屏在主屏左侧/上方时坐标是负的，用主屏工作区会把窗口钳回主屏。
     let mut wa: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0);
-    let mut x = pt.x + 12;
-    let mut y = pt.y + 12;
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+        wa = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0);
+    }
+    // 高度按当前屏工作区封顶，内容再多也不会顶出屏幕（保证整窗可见）
+    let ht = ht.min(wa.bottom - wa.top - 8).max(scale(40));
+    let gap = scale(12);
+    let mut x = pt.x + gap;
+    let mut y = pt.y + gap;
     if x + wd > wa.right {
-        x = pt.x - wd - 12;
+        x = pt.x - wd - gap;
     }
     if y + ht > wa.bottom {
         y = wa.bottom - ht - 4;
@@ -282,6 +404,27 @@ unsafe fn stop_hover_watch() {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC => {
+            // 统一子控件底色：分隔线刷浅灰，文本刷白底黑字——整窗只有两种一致的扁平色，
+            // 不再出现"标题行灰条 / 明细行白底"的割裂观感。
+            let hdc = wp as HDC;
+            let child = lp as HWND;
+            if GetDlgCtrlID(child) == SEP_ID {
+                SetBkColor(hdc, rgb(0xE3, 0xE3, 0xE3));
+                SEP_BRUSH as LRESULT
+            } else {
+                SetTextColor(hdc, rgb(0, 0, 0));
+                SetBkColor(hdc, rgb(0xFF, 0xFF, 0xFF));
+                BG_BRUSH as LRESULT
+            }
+        }
+        WM_CTLCOLORBTN => {
+            // 条目模式的按钮也要统一成白底黑字，否则和 STATIC 行的白底不一致
+            let hdc = wp as HDC;
+            SetTextColor(hdc, rgb(0, 0, 0));
+            SetBkColor(hdc, rgb(0xFF, 0xFF, 0xFF));
+            BG_BRUSH as LRESULT
+        }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
             if id >= IDC_ITEM_BASE {

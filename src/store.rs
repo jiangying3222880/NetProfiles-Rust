@@ -23,6 +23,10 @@ pub const FILE_FORMAT_VERSION: i64 = 1;
 /// - **高于**当前版本的文件**原样保留版本号、不做降级改写**（避免把未来版本改坏）。
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// tmp 恢复候选的最大年龄（30 天）。超过这个时长的残留 tmp 不再自动恢复，
+/// 避免把用户早已删除的旧配置从一次久远崩溃里"复活"出来。
+const TMP_RECOVER_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// `groupOrder` 的**影子键**（位于 `settings` 节点内，Rust 独有命名空间 `rust.`）
 ///
 /// D7：`groupOrder` 是 Rust 独有的顶层键，C# 版保存时会重建整个文件 → 顶层键消失。
@@ -234,6 +238,10 @@ pub struct Profile {
     /// IP 列表。**兼容 C# 历史文件**：`"ips": "192.168.1.1;10.0.0.1"` 也认。
     #[serde(default, deserialize_with = "deser_ip_list")]
     pub ips: Vec<String>,
+    /// 与 ips 一一对应的独立掩码（回滚/撤销还原"多 IP 不同掩码"用）。
+    /// 正常配置只有一个掩码框，此字段为空 → 退回统一的 `mask`；仅在快照构造时填充，向后兼容。
+    #[serde(default, deserialize_with = "deser_ip_list")]
+    pub masks: Vec<String>,
     #[serde(default, deserialize_with = "deser_string")]
     pub mask: String,
     #[serde(default, deserialize_with = "deser_string")]
@@ -564,7 +572,12 @@ fn migrate_schema(data: &mut StoreData) -> Vec<String> {
 /// 覆盖"顶层键被单独弄丢（手改 / 第三方工具 / 未来 C# 改为保留未知键）"的场景。
 fn normalize_for_write(data: &mut StoreData) {
     data.version = FILE_FORMAT_VERSION;
-    data.schema_version = SCHEMA_VERSION;
+    // 高版本文件读入时 migrate_schema 明确保留其版本号（承诺"不降级改写"）。
+    // 写盘也不能把它压回当前版本——否则任何一次保存都静默降级，未来版本特有的
+    // 字段/语义会被谎报成 v1，后续迁移无从识别来源。
+    if data.schema_version <= SCHEMA_VERSION {
+        data.schema_version = SCHEMA_VERSION;
+    }
     // groupOrder 双写（影子键放在 settings 节点内的 Rust 独有命名空间下）
     data.settings.insert(SHADOW_GROUP_ORDER_KEY.to_string(), serde_json::json!(data.groupOrder.clone()));
     // C# 规范键（幂等：迁过的文件 fmt 已是 3，这里只是把同样的值写回去）
@@ -846,6 +859,20 @@ impl Store {
         self.save_inner(false)
     }
 
+    /// 显式导入配置时解除写保护。
+    ///
+    /// 启动若判定文件损坏/不可读，`state` 会一直处于写保护，`save()` 恒定拒绝——
+    /// 但启动弹窗又明确引导用户"用【导入配置】恢复"。用户照做后导入只落在内存、
+    /// 写盘被拒、重启又回到损坏状态，恢复路径实际走不通。
+    /// 导入是用户明确要用可信数据替换磁盘内容的动作（JSON 导入前已备份），
+    /// 因此这里把状态恢复为 Loaded，让随后的 `save()` 正常落盘。
+    pub fn unlock_for_import(&mut self) {
+        if self.state.is_write_protected() {
+            self.state = LoadState::Loaded;
+            self.notice = None;
+        }
+    }
+
     fn save_inner(&self, guard_empty: bool) -> Result<(), String> {
         if let Err(e) = self.check_writable() {
             log_to_file(&self.data_file, &format!("拒绝写入：{}", e));
@@ -1084,8 +1111,19 @@ fn parse_store_data(bytes: &[u8]) -> Result<StoreData, String> {
 }
 
 /// 损坏文件改名留证：`profiles.json` → `profiles.json.corrupt-<ts>`
+///
+/// 同一秒内可能需要留证多次（连续两次损坏/恢复），Windows 下 `rename` 不会覆盖
+/// 已存在的目标。逐个尝试带序号的后缀，确保原损坏文件一定被挪走，而不是静默留在原地
+/// 继续被当成"当前配置"。
 fn quarantine_corrupt(file: &Path) -> PathBuf {
-    let bak = file.with_extension(format!("json.corrupt-{}", unix_secs()));
+    let ts = unix_secs();
+    let mut bak = file.with_extension(format!("json.corrupt-{}", ts));
+    for n in 1..1000u32 {
+        if !bak.exists() {
+            break;
+        }
+        bak = file.with_extension(format!("json.corrupt-{}-{}", ts, n));
+    }
     let _ = fs::rename(file, &bak);
     bak
 }
@@ -1115,8 +1153,21 @@ fn recover_from_tmp(file: &Path) -> RecoverOutcome {
     let dir = parent_dir(file);
     let stem = file_stem(file);
     let mut cands: Vec<(PathBuf, Vec<u8>, StoreData, u64)> = Vec::new();
+    let now = unix_secs();
 
     for p in list_tmp_candidates(&dir, &stem) {
+        let mt = fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 太旧的 tmp 不恢复：用户可能早就把那些配置删了并正常保存过多次，
+        // 否则一次久远崩溃残留的 tmp 会在主文件日后损坏时"复活"旧配置。
+        // 拿不到 mtime（mt=0）时保守跳过，避免误复活。
+        if mt == 0 || now.saturating_sub(mt) > TMP_RECOVER_MAX_AGE_SECS {
+            continue;
+        }
         let bytes = match fs::read(&p) {
             Ok(b) => b,
             // 读不了（可能正被另一个实例写）→ 跳过，不动它
@@ -1124,12 +1175,6 @@ fn recover_from_tmp(file: &Path) -> RecoverOutcome {
         };
         match parse_store_data(&bytes) {
             Ok(d) if !d.profiles.is_empty() => {
-                let mt = fs::metadata(&p)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
                 cands.push((p, bytes, d, mt));
             }
             Ok(_) => {
@@ -1167,6 +1212,11 @@ fn recover_from_tmp(file: &Path) -> RecoverOutcome {
         match atomic_write(file, &bytes) {
             Ok(()) => {
                 log_to_file(file, &format!("已从临时文件恢复配置：{}", p.display()));
+                // 恢复成功后删掉源 tmp：否则它一直留在磁盘上，日后主文件再损坏时
+                // 又会被当候选恢复一次，形成"反复复活同一批旧配置"。
+                if let Err(e) = fs::remove_file(&p) {
+                    log_to_file(file, &format!("恢复后删除临时文件失败（不影响本次恢复）：{}", e));
+                }
                 return RecoverOutcome::Restored { data: d, from: p, backup };
             }
             Err(e) => {
@@ -1291,6 +1341,10 @@ pub struct ContentCfg {
     pub show_dns: bool,
     pub show_mac: bool,
     pub show_down: bool,
+    /// 显示当前连接的 WiFi 名称（SSID）
+    pub show_wifi_name: bool,
+    /// 显示当前连接的 WiFi 密码（需管理员权限，拿不到时显示提示）
+    pub show_wifi_password: bool,
     pub sw_grouped: bool,
     pub sw_max: i64,
     pub sw_per: i64,
@@ -1324,6 +1378,8 @@ impl Default for ContentCfg {
             show_dns: true,
             show_mac: true,
             show_down: true,
+            show_wifi_name: false,
+            show_wifi_password: false,
             sw_grouped: true,
             sw_max: 0,
             sw_per: 0,
@@ -1390,6 +1446,8 @@ bool_keys! {
     "showDns" => show_dns: true,
     "showMac" => show_mac: true,
     "showDown" => show_down: true,
+    "showWifiName" => show_wifi_name: false,
+    "showWifiPassword" => show_wifi_password: false,
     "swGrouped" => sw_grouped: true,
     "swShowExit" => sw_show_exit: true,
     "menuMain" => menu_main: true,
@@ -2076,11 +2134,11 @@ mod tests {
 
     #[test]
     fn bool_keys_count_matches_content_cfg_bool_fields() {
-        // ContentCfg 共 25 个字段，其中 sw_max / sw_per 是整数 → 布尔字段 23 个
+        // ContentCfg 共 27 个字段，其中 sw_max / sw_per 是整数 → 布尔字段 25 个
         assert_eq!(
             BOOL_KEYS.len(),
-            23,
-            "BOOL_KEYS 必须覆盖 ContentCfg 的全部 23 个布尔字段；新增布尔字段忘了登记 → 该设置项静默失效"
+            25,
+            "BOOL_KEYS 必须覆盖 ContentCfg 的全部 25 个布尔字段；新增布尔字段忘了登记 → 该设置项静默失效"
         );
     }
 

@@ -9,7 +9,11 @@ use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use std::os::windows::process::CommandExt;
 
 /// 排除 ncpa.cpl（网络连接文件夹）不显示的虚拟项：WFP 过滤器、QoS、隧道、虚拟交换机等
-fn is_virtual_junk(name: &str) -> bool {
+///
+/// 监控模块也复用这个判定：`GetIfTable2` 会把 WFP 过滤器、QoS 计划程序这些
+/// **伪接口**一并列出来（实测一台机器上 20 个接口里有 15 个是这类），
+/// 不排除的话用户会看到一长串「WLAN-WFP Native MAC Layer LightWeight Filter-0000」。
+pub fn is_virtual_junk(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains('*')
         || n.contains("wfp ")
@@ -292,6 +296,9 @@ pub struct NicInfo {
     pub dhcp: bool,
     /// 被用户禁用（设备管理器红叉）。注意与"未插网线"区分：禁用时按钮应变成"启用网卡"
     pub disabled: bool,
+    /// 网络连接 GUID（含大括号，形如 "{42CF2D6C-435C-42E7-ACB3-FED44F5EA029}"）。
+    /// 与 WLAN 接口的 GUID 是同一个 → 用来把 WiFi 信息精确挂到对应网卡上。
+    pub guid: String,
 }
 
 pub fn wide_to_string(p: *const u16) -> String {
@@ -365,7 +372,16 @@ pub fn get_nics() -> Vec<NicInfo> {
             return out;
         }
         // 注册表精确名单（ncpa.cpl 数据源）优先；为空才走 GAA 启发式过滤
-        let reg = registry_adapters();
+        // 同时建一张"连接名 → GUID"表：WiFi 信息要靠 GUID 精确配对到网卡
+        let reg_full = registry_adapters_full();
+        let guid_of = |name: &str| -> String {
+            reg_full
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| a.guid.clone())
+                .unwrap_or_default()
+        };
+        let reg: Vec<(String, String)> = reg_full.iter().map(|a| (a.name.clone(), a.pnp.clone())).collect();
         let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !cur.is_null() {
             let a: &IP_ADAPTER_ADDRESSES_LH = &*cur;
@@ -389,6 +405,8 @@ pub fn get_nics() -> Vec<NicInfo> {
                         .find(|(x, _)| x == &name)
                         .map(|(_, id)| crate::devctl::dev_state(id).disabled)
                         .unwrap_or(false),
+                    // 接口 GUID：与 WLAN 接口的 GUID 同一个，用来把 WiFi 信息精确配对
+                    guid: guid_of(&name),
                     ..Default::default()
                 };
                 // PhysicalAddressLength 异常驱动可能给出 >8 的值，钳制防越界 panic
@@ -748,9 +766,43 @@ fn run_text(exe: &str, args: &[&str], timeout_ms: u64) -> Result<String, RunErro
     }
 }
 
+/// netsh 有一类坑人的"失败"：命令其实已经达到目标状态，netsh 却返回**非零退出码**
+/// 并打印一句"已经……了"的说明。最典型的就是把接口切成 DHCP 时它本来就是 DHCP：
+///   简体中文：「已在此接口上启用 DHCP。」
+///   英文：    "DHCP is already enabled on this interface."
+///
+/// 只按退出码判成败会连锁出错：明明已生效却报"应用失败" → 触发回滚 →
+/// 回滚跑的是同一条命令、又"失败" → 用户看到"应用失败 + 回滚未完全成功"的双重误报。
+/// 这类提示代表目标状态已达成，按成功处理是安全的。
+fn is_netsh_already_done_notice(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    // DHCP 本来就已启用（简繁中文 + 英文）
+    if t.contains("已在此接口上启用 dhcp")
+        || t.contains("已在此接口上启用了 dhcp")
+        || t.contains("已在此介面上启用 dhcp")
+        || t.contains("已在此介面上啟用 dhcp")
+        || t.contains("dhcp is already enabled")
+    {
+        return true;
+    }
+    // 追加 IP/DNS 时对象已存在（目标同样已达成）
+    if t.contains("对象已存在")
+        || t.contains("物件已经存在")
+        || t.contains("object already exists")
+    {
+        return true;
+    }
+    false
+}
+
 /// netsh 执行（CREATE_NO_WINDOW + 15s 超时 + 强制中止）
 pub fn run_netsh(args: &[&str]) -> Result<String, RunError> {
-    run_text(&sys_exe("netsh.exe"), args, NETSH_TIMEOUT_MS)
+    match run_text(&sys_exe("netsh.exe"), args, NETSH_TIMEOUT_MS) {
+        Ok(t) => Ok(t),
+        // "已经启用了"这类提示退出码虽非零，实际已成功，绝不能当失败
+        Err(RunError::Failed(t)) if is_netsh_already_done_notice(&t) => Ok(t),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------- 应用配置（三态 + 回滚） ----------
@@ -874,6 +926,8 @@ pub fn state_to_profile(st: &NicState) -> crate::store::Profile {
     p.adapter = st.adapter.clone();
     p.dhcp = st.dhcp;
     p.ips = st.ips.clone();
+    // 保存完整的一一对应掩码；正常配置 masks 为空，run_steps 会退回统一 p.mask。
+    p.masks = st.masks.clone();
     p.mask = st.masks.first().cloned().unwrap_or_default();
     p.gateway = st.gateway.clone();
     // 多个 DNS 用 `;` 串起来 —— split_dns_list 会再拆开，index 递增
@@ -904,6 +958,70 @@ impl NetshRunner for SystemNetsh {
     }
 }
 
+/// 应用 DNS：填了就用手工 DNS，没填才还原为 DHCP 自动获取。
+///
+/// DHCP 模式和静态模式**共用**这段逻辑。关键：DHCP 只该管 IP 地址，
+/// "IP 自动获取 + DNS 手工指定"是合法且常见的组合（Windows 自身也支持）。
+/// 旧实现在 DHCP 分支无条件 `set dns dhcp`，会把用户改的 DNS 悄悄吞掉——
+/// 表现就是"我把 8.8.8.8 改成 114.114.114.114，点应用却没变"。
+fn run_dns_steps(
+    a: &str,
+    p: &crate::store::Profile,
+    runner: &dyn NetshRunner,
+    applied: &mut Vec<String>,
+    failed: &mut Vec<(String, String)>,
+    budget_left: &dyn Fn() -> bool,
+) {
+    // dns1 + dns2 合并成一个有序列表：第一个用 set dns（整表替换），
+    // 其余用 add dns 且 index 从 2 开始**递增**（旧实现固定 index=2，多值会撞号）
+    let dns_list: Vec<String> = split_dns_list(&p.dns1).into_iter().chain(split_dns_list(&p.dns2)).collect();
+    if dns_list.is_empty() {
+        // C# NetUtil.cs:448-452 的 else 分支：DNS 为空 → 还原为 DHCP
+        match runner.run(&["interface", "ip", "set", "dns", a, "dhcp"]) {
+            Ok(_) => applied.push("DNS → 自动获取（DHCP）".into()),
+            Err(e) => failed.push(("DNS 还原为 DHCP".into(), e.to_string())),
+        }
+        return;
+    }
+
+    // validate=no：不对 DNS 服务器做可达性验证（DNS 不可达不该导致设置失败）
+    // register=primary：把主 DNS 注册到系统（仅 set dns 支持，add dns 不支持）
+    let first = dns_list[0].clone();
+    let dns1_ok = match runner.run(&[
+        "interface", "ip", "set", "dns", a, "static", &first, "register=primary", "validate=no",
+    ]) {
+        Ok(_) => {
+            applied.push(format!("DNS {}", first));
+            true
+        }
+        Err(e) => {
+            failed.push((format!("DNS1 {}", first), e.to_string()));
+            false
+        }
+    };
+    if !dns1_ok {
+        // 只有一个 DNS 时不存在"DNS2"，别报一条不存在的失败项误导用户
+        if dns_list.len() > 1 {
+            failed.push(("DNS2 及后续".into(), "DNS1 未生效，已跳过（否则会写到一张空的 DNS 表上）".into()));
+        }
+        return;
+    }
+    for (i, d) in dns_list.iter().skip(1).enumerate() {
+        if !budget_left() {
+            failed.push((
+                format!("DNS{}", i + 2),
+                format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS),
+            ));
+            break;
+        }
+        let idx = (i + 2).to_string();
+        match runner.run(&["interface", "ip", "add", "dns", a, d, &format!("index={}", idx), "validate=no"]) {
+            Ok(_) => applied.push(format!("DNS {}（第 {} 个）", d, i + 2)),
+            Err(e) => failed.push((format!("DNS{} {}", i + 2, d), e.to_string())),
+        }
+    }
+}
+
 /// 实际执行一组 netsh 命令，返回 (生效项, 失败项, 是否执行过任何命令)
 ///
 /// `ran_any` 用来区分"什么都没执行就失败"（不需要回滚）与
@@ -922,7 +1040,7 @@ fn run_steps(
     let budget_left = || APPLY_BUDGET_MS.saturating_sub(start.elapsed().as_millis() as u64) > 0;
 
     if p.dhcp {
-        // DHCP 模式：地址与 DNS 都切回自动获取
+        // DHCP 模式：IP 地址切回自动获取
         ran_any = true;
         match runner.run(&["interface", "ip", "set", "address", &a, "dhcp"]) {
             Ok(_) => applied.push("IP 获取方式 → 自动获取（DHCP）".into()),
@@ -931,10 +1049,9 @@ fn run_steps(
                 return (applied, failed, ran_any);
             }
         }
-        match runner.run(&["interface", "ip", "set", "dns", &a, "dhcp"]) {
-            Ok(_) => applied.push("DNS → 自动获取（DHCP）".into()),
-            Err(e) => failed.push(("设置 DNS 为 DHCP".into(), e.to_string())),
-        }
+        // DNS 不无条件跟着 DHCP 走：填了就用手工 DNS，没填才自动获取。
+        // 这样"IP 自动获取 + DNS 用 114.114.114.114"才生效。
+        run_dns_steps(&a, p, runner, &mut applied, &mut failed, &budget_left);
         return (applied, failed, ran_any);
     }
 
@@ -992,8 +1109,9 @@ fn run_steps(
         }
     }
 
-    // 第 2 步：追加其余 IP
-    for extra in p.ips.iter().skip(1) {
+    // 第 2 步：追加其余 IP。每个 IP 用自己独立的掩码（回滚多 IP 不同掩码场景）；
+    // p.masks 为空或长度不匹配时退回统一 mask（正常配置只有一个掩码框）。
+    for (i, extra) in p.ips.iter().enumerate().skip(1) {
         if crate::tools::parse_ipv4(extra).is_none() {
             continue;
         }
@@ -1004,65 +1122,20 @@ fn run_steps(
             ));
             break;
         }
-        match runner.run(&["interface", "ip", "add", "address", &a, extra, &mask]) {
+        let extra_mask = p
+            .masks
+            .get(i)
+            .filter(|m| crate::tools::mask_to_bits(m).is_some())
+            .cloned()
+            .unwrap_or_else(|| mask.clone());
+        match runner.run(&["interface", "ip", "add", "address", &a, extra, &extra_mask]) {
             Ok(_) => applied.push(format!("IP {}", extra)),
             Err(e) => failed.push((format!("追加 IP {}", extra), e.to_string())),
         }
     }
 
-    // 第 3 步：DNS
-    // dns1 + dns2 合并成一个有序列表：第一个用 set dns（整表替换），
-    // 其余用 add dns 且 index 从 2 开始**递增**（旧实现固定 index=2，多值会撞号）
-    let dns_list: Vec<String> = split_dns_list(&p.dns1).into_iter().chain(split_dns_list(&p.dns2)).collect();
-    if dns_list.is_empty() {
-        // C# NetUtil.cs:448-452 的 else 分支：DNS 为空 → 还原为 DHCP
-        match runner.run(&["interface", "ip", "set", "dns", &a, "dhcp"]) {
-            Ok(_) => applied.push("DNS → 自动获取（DHCP）".into()),
-            Err(e) => failed.push(("DNS 还原为 DHCP".into(), e.to_string())),
-        }
-    } else {
-        // validate=no：不对 DNS 服务器做可达性验证（DNS 不可达不该导致设置失败）
-        // register=primary：把主 DNS 注册到系统（仅 set dns 支持，add dns 不支持）
-        let first = dns_list[0].clone();
-        let dns1_ok = match runner.run(&[
-            "interface",
-            "ip",
-            "set",
-            "dns",
-            &a,
-            "static",
-            &first,
-            "register=primary",
-            "validate=no",
-        ]) {
-            Ok(_) => {
-                applied.push(format!("DNS {}", first));
-                true
-            }
-            Err(e) => {
-                failed.push((format!("DNS1 {}", first), e.to_string()));
-                false
-            }
-        };
-        if dns1_ok {
-            for (i, d) in dns_list.iter().skip(1).enumerate() {
-                if !budget_left() {
-                    failed.push((
-                        format!("DNS{}", i + 2),
-                        format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS),
-                    ));
-                    break;
-                }
-                let idx = (i + 2).to_string();
-                match runner.run(&["interface", "ip", "add", "dns", &a, d, &format!("index={}", idx), "validate=no"]) {
-                    Ok(_) => applied.push(format!("DNS {}（第 {} 个）", d, i + 2)),
-                    Err(e) => failed.push((format!("DNS{} {}", i + 2, d), e.to_string())),
-                }
-            }
-        } else {
-            failed.push(("DNS2 及后续".into(), "DNS1 未生效，已跳过（否则会写到一张空的 DNS 表上）".into()));
-        }
-    }
+    // 第 3 步：DNS（与 DHCP 分支共用同一套逻辑）
+    run_dns_steps(&a, p, runner, &mut applied, &mut failed, &budget_left);
 
     (applied, failed, ran_any)
 }
@@ -1286,7 +1359,7 @@ pub fn nic_summary(n: &NicInfo) -> String {
     s
 }
 
-/// 托盘 tooltip 文本（与 C# TrayTip 相同规则：已连接网卡逐行列出，截到 63 字符）
+/// 调试输出：网卡枚举明细（/list 用）
 pub fn debug_list() -> String {
     let ptab = prefix_table();
     let mut sb = String::new();
@@ -1311,34 +1384,20 @@ pub fn debug_list() -> String {
     sb
 }
 
-pub fn tray_tip() -> String {
-    let mut sb = String::new();
-    for n in get_nics() {
-        if !n.up {
-            continue;
-        }
-        let mut line = format!("{}: {}", n.name, nic_summary(&n));
-        if n.dhcp {
-            line.push_str(" (DHCP)");
-        }
-        if !sb.is_empty() {
-            sb.push('\n');
-        }
-        if sb.chars().count() + line.chars().count() > 59 {
-            sb.push('…');
-            break;
-        }
-        sb.push_str(&line);
-    }
-    if sb.is_empty() {
-        return "网络配置管理器\n（当前无已连接网络）".into();
-    }
-    sb.chars().take(63).collect()
-}
-
 /// 网卡详情文本（与 C# NetUtil.NicDetailText 同规则，\r\n 分行）
+///
+/// 追加 WiFi 信息：勾了「WiFi 名称 / WiFi 密码」时，把当前连接的 SSID（和明文口令）
+/// 挂在对应的无线网卡下面。无线接口名与网卡名一致（都是"网络连接"名，如 WLAN），
+/// 所以按名字配对；配不上就不显示（不硬塞给别的网卡）。
 pub fn nic_detail_text(cs: &crate::store::ContentCfg, hidden: &[String]) -> String {
     let mut sb = String::new();
+    // 只有开了对应开关才去查无线信息：不需要时一次 API 都不调
+    let want_wifi = cs.show_wifi_name || cs.show_wifi_password;
+    let wifi = if want_wifi {
+        crate::wifi::current_connections(cs.show_wifi_password)
+    } else {
+        Vec::new()
+    };
     for n in get_nics() {
         if hidden.iter().any(|h| h == &n.name) {
             continue;
@@ -1374,11 +1433,68 @@ pub fn nic_detail_text(cs: &crate::store::ContentCfg, hidden: &[String]) -> Stri
         if cs.show_mac && !n.mac.is_empty() {
             sb.push_str(&format!("\r\n    MAC:  {}", n.mac));
         }
+        // WiFi 信息挂在名字对得上的那块无线网卡下
+        if want_wifi {
+            let g = if n.guid.is_empty() { None } else { Some(n.guid.as_str()) };
+            if let Some(w) = match_wifi(&wifi, &n.name, g) {
+                if cs.show_wifi_name {
+                    sb.push_str(&format!("\r\n    WiFi: {}", w.ssid));
+                }
+                if cs.show_wifi_password {
+                    match &w.password {
+                        Some(p) => sb.push_str(&format!("\r\n    密码: {}", p)),
+                        None => {
+                            let why = w.password_note.clone().unwrap_or_else(|| "未保存明文口令".into());
+                            sb.push_str(&format!("\r\n    密码: （{}）", why));
+                        }
+                    }
+                }
+            }
+        }
     }
     if sb.is_empty() {
         sb.push_str("没有需要显示的网卡信息");
     }
     sb
+}
+
+/// 无线接口名与网卡名是否指同一块设备。
+///
+/// 两边都是"网络连接"名（用户在 ncpa.cpl 里看到的名字），通常字面相同；
+/// 但 Windows 有时在网卡名后面带后缀（"WLAN 2"、"无线网络连接 3"），
+/// 或者网卡名带序号而接口名不带，所以做一次宽松匹配。
+fn same_iface(iface: &str, nic: &str) -> bool {
+    let i = iface.trim();
+    let n = nic.trim();
+    if i.is_empty() || n.is_empty() {
+        return false;
+    }
+    if i.eq_ignore_ascii_case(n) {
+        return true;
+    }
+    // 去掉尾部序号后比较："WLAN 2" vs "WLAN"
+    let strip = |s: &str| -> String {
+        let s = s.trim();
+        match s.rfind(' ') {
+            Some(p) if p + 1 < s.len() && s[p + 1..].chars().all(|c| c.is_ascii_digit()) => s[..p].to_string(),
+            _ => s.to_string(),
+        }
+    };
+    strip(i).eq_ignore_ascii_case(&strip(n))
+}
+
+/// 用 GUID 精确配对无线接口与网卡。
+///
+/// GUID 是唯一可靠依据：网卡列表按注册表 `Network\{GUID}\Connection\Name` 的连接名排，
+/// WLAN 接口的 GUID 与之**完全同一个**，因此一一对应，不受重名/改名影响。
+fn match_wifi<'a>(wifi: &'a [crate::wifi::WifiInfo], nic: &str, nic_guid: Option<&str>) -> Option<&'a crate::wifi::WifiInfo> {
+    if let Some(g) = nic_guid {
+        if let Some(w) = wifi.iter().find(|w| w.interface_guid.eq_ignore_ascii_case(g)) {
+            return Some(w);
+        }
+    }
+    // 退而求其次：按连接名匹配
+    wifi.iter().find(|w| same_iface(&w.interface_name, nic))
 }
 
 /// 判定某条配置是否"当前激活"（已经应用到网卡上）。
@@ -1429,10 +1545,7 @@ fn nic_matches_profile(p: &crate::store::Profile, n: &NicInfo) -> bool {
         }
     }
     // 网关：配置没填网关就不参与比对（DHCP 网关、无网关网段都属正常）
-    if !p.gateway.is_empty() && n.gateway != p.gateway {
-        return false;
-    }
-    true
+    p.gateway.is_empty() || n.gateway == p.gateway
 }
 
 // ---------- 开机自启（计划任务） ----------
@@ -1636,6 +1749,33 @@ pub fn repair_auto_start_if_needed() {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    // ---------- 无线接口名匹配 ----------
+
+    #[test]
+    fn same_iface_matches_exact_name() {
+        assert!(same_iface("WLAN", "WLAN"));
+        assert!(same_iface("Wi-Fi", "Wi-Fi"));
+    }
+
+    #[test]
+    fn same_iface_ignores_case_and_space() {
+        assert!(same_iface(" wlan ", "WLAN"));
+    }
+
+    #[test]
+    fn same_iface_tolerates_trailing_number() {
+        // Windows 有时网卡名带序号而接口名不带
+        assert!(same_iface("WLAN", "WLAN 2"));
+        assert!(same_iface("无线网络连接", "无线网络连接 3"));
+    }
+
+    #[test]
+    fn same_iface_rejects_different_names() {
+        assert!(!same_iface("WLAN", "以太网"));
+        assert!(!same_iface("", "WLAN"));
+        assert!(!same_iface("WLAN", ""));
+    }
 
     // ---------- 测试替身 ----------
 
@@ -2159,6 +2299,51 @@ mod tests {
     }
 
     #[test]
+    fn apply_dhcp_with_manual_dns_keeps_dns_static() {
+        // 用户场景：IP 自动获取，DNS 从 8.8.8.8 改成 114.114.114.114 —— 必须生效
+        let mut p = crate::store::Profile::default();
+        p.adapter = ADAPTER.into();
+        p.dhcp = true;
+        p.dns1 = "114.114.114.114".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        assert!(applied_contains(&out, "DNS 114.114.114.114"), "生效项：{:?}", out.applied);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "命令序列：{:?}", calls);
+        assert_eq!(calls[0], vec!["interface", "ip", "set", "address", "name=以太网", "dhcp"]);
+        assert_eq!(
+            calls[1],
+            vec![
+                "interface", "ip", "set", "dns", "name=以太网", "static",
+                "114.114.114.114", "register=primary", "validate=no"
+            ],
+            "DHCP 模式下手工 DNS 不能被 set dns dhcp 吞掉"
+        );
+    }
+
+    #[test]
+    fn apply_dhcp_with_two_manual_dns_adds_second_with_index() {
+        let mut p = crate::store::Profile::default();
+        p.adapter = ADAPTER.into();
+        p.dhcp = true;
+        p.dns1 = "114.114.114.114".into();
+        p.dns2 = "8.8.8.8".into();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 3, "命令序列：{:?}", calls);
+        assert_eq!(
+            calls[2],
+            vec!["interface", "ip", "add", "dns", "name=以太网", "8.8.8.8", "index=2", "validate=no"]
+        );
+    }
+
+    #[test]
     fn apply_dhcp_address_switch_fails_rolls_back() {
         let mut p = crate::store::Profile::default();
         p.adapter = ADAPTER.into();
@@ -2314,6 +2499,29 @@ mod tests {
     }
 
     #[test]
+    fn state_to_profile_keeps_per_ip_masks() {
+        // 多 IP 不同掩码：回滚必须保留每个 IP 各自的掩码，不能统一成第一个
+        let st = NicState {
+            adapter: ADAPTER.into(),
+            dhcp: false,
+            ips: vec!["192.168.1.10".into(), "10.0.0.5".into()],
+            masks: vec!["255.255.255.0".into(), "255.0.0.0".into()],
+            gateway: "192.168.1.1".into(),
+            dns: vec!["8.8.8.8".into()],
+        };
+        let p = state_to_profile(&st);
+        assert_eq!(p.masks, vec!["255.255.255.0".to_string(), "255.0.0.0".to_string()]);
+        assert_eq!(p.mask, "255.255.255.0");
+
+        // 追加第二个 IP 时必须用它自己的 /8，而不是被统一成 /24
+        let fake = FakeNetsh::all_ok();
+        apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+        let calls = fake.calls();
+        let add = calls.iter().find(|c| c.get(2).map(|s| s.as_str()) == Some("add")).expect("应有 add address");
+        assert_eq!(add[6], "255.0.0.0", "第二个 IP 必须用 /8 独立掩码");
+    }
+
+    #[test]
     fn state_to_profile_falls_back_to_dhcp_when_snapshot_is_empty() {
         // 快照里既没有 DHCP 标记也没有 IP → 无从还原 → 退回 DHCP（最接近"什么都没配"）
         let st = NicState { adapter: ADAPTER.into(), ..Default::default() };
@@ -2330,6 +2538,26 @@ mod tests {
         assert!(t.to_string().contains("15000"));
         assert!(!f.to_string().contains("超时"));
         assert_eq!(f.to_string(), "拒绝访问");
+    }
+
+    #[test]
+    fn netsh_already_done_notices_are_recognized_but_real_errors_are_not() {
+        // 用户实际遇到的场景：接口本来就是 DHCP，netsh 打印成功提示却返回非零码
+        assert!(is_netsh_already_done_notice("已在此接口上启用 DHCP。"));
+        assert!(is_netsh_already_done_notice("  已在此接口上启用 DHCP。  "));
+        assert!(is_netsh_already_done_notice("已在此接口上启用了 DHCP。"));
+        // 英文 / 繁体系统
+        assert!(is_netsh_already_done_notice("DHCP is already enabled on this interface."));
+        assert!(is_netsh_already_done_notice("dhcp IS already enabled on this interface"));
+        assert!(is_netsh_already_done_notice("已在此介面上啟用 DHCP。"));
+        // 追加重复地址：目标同样已达成
+        assert!(is_netsh_already_done_notice("对象已存在。"));
+        assert!(is_netsh_already_done_notice("The object already exists."));
+        // 真正的错误绝不能被白名单吞掉
+        assert!(!is_netsh_already_done_notice("拒绝访问"));
+        assert!(!is_netsh_already_done_notice("找不到指定的接口"));
+        assert!(!is_netsh_already_done_notice("命令返回非零退出码（无输出）"));
+        assert!(!is_netsh_already_done_notice(""));
     }
 
     #[test]
