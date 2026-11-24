@@ -279,15 +279,44 @@ unsafe fn entry_items(cs: &ContentCfg) -> Vec<crate::traytip::TipItem> {
     items
 }
 
+/// 悬停窗末尾追加"当前单位常用地址"。
+///
+/// 只在能匹配到备忘时才出现（最多 3 条）：没配备忘的用户什么都看不到，
+/// 不会平白多出一块空白区域。
+unsafe fn append_site_memos(items: &mut Vec<crate::traytip::TipItem>) {
+    use crate::traytip::TipItem;
+    let hint = crate::ui_main::current_site_hint();
+    if hint.is_empty() {
+        return;
+    }
+    let ms = crate::memo::memos_for_site(&hint, 3);
+    if ms.is_empty() {
+        return;
+    }
+    let site = if ms[0].site.trim().is_empty() { hint } else { ms[0].site.clone() };
+    items.push(TipItem { text: format!("【{} · 常用地址】", site), disabled: true, cmd: None, bold: true });
+    for m in ms {
+        items.push(TipItem { text: format!("     · {}  {}", m.name, m.addr), disabled: false, cmd: None, bold: false });
+    }
+}
+
 unsafe fn show_hover() {
     let store = crate::ui_main::store();
     let content = store.content_of(0) as usize;
     let cs = ContentCfg::load(&store, "hover");
     let hidden = store.hidden_nics();
     match content {
-        0 => crate::traytip::show_items(switch_items(&cs)),
+        0 => {
+            let mut items = switch_items(&cs);
+            append_site_memos(&mut items);
+            crate::traytip::show_items(items)
+        }
         1 => crate::traytip::show_text(&crate::netinfo::nic_detail_text(&cs, &hidden)),
-        _ => crate::traytip::show_items(entry_items(&cs)),
+        _ => {
+            let mut items = entry_items(&cs);
+            append_site_memos(&mut items);
+            crate::traytip::show_items(items)
+        }
     }
 }
 

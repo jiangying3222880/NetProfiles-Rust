@@ -766,6 +766,14 @@ fn run_text(exe: &str, args: &[&str], timeout_ms: u64) -> Result<String, RunErro
     }
 }
 
+/// 执行任意控制台命令并返回解码后的文本（路由跟踪等工具复用）。
+///
+/// 与 netsh 走同一条路径：CREATE_NO_WINDOW 不闪黑框、超时强制中止、
+/// 输出按控制台代码页（简体中文系统为 GBK）解码——直接按 UTF-8 读会乱码。
+pub fn run_console(exe: &str, args: &[&str], timeout_ms: u64) -> Result<String, RunError> {
+    run_text(exe, args, timeout_ms)
+}
+
 /// netsh 有一类坑人的"失败"：命令其实已经达到目标状态，netsh 却返回**非零退出码**
 /// 并打印一句"已经……了"的说明。最典型的就是把接口切成 DHCP 时它本来就是 DHCP：
 ///   简体中文：「已在此接口上启用 DHCP。」

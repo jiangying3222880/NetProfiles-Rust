@@ -99,10 +99,12 @@ mod devctl;
 mod dialog;
 mod ipscan;
 mod maskcalc;
+mod memo;
 mod multiping;
 mod netinfo;
 mod portscan;
 mod pubip;
+mod route;
 mod settings;
 // 开发期自截图模块：只被 /shotwindow= 调试参数用到，
 // 正式版不需要它（省掉 PrintWindow 的 extern 声明与一整套位图代码）。

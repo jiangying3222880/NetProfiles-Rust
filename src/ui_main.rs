@@ -76,6 +76,9 @@ const IDC_MULTIPING: i32 = 151;
 const IDC_PINGGW: i32 = 152;
 const IDC_PORTSCAN: i32 = 153;
 const IDC_CAMFIND: i32 = 156;
+const IDC_ROUTE: i32 = 164;
+const IDC_CHECKUP: i32 = 165;
+const IDC_MEMO: i32 = 166;
 const IDC_ABOUT: i32 = 154;
 const IDC_IPSUM: i32 = 155;
 /// 顶部右侧的公网 IP 标签
@@ -291,25 +294,29 @@ unsafe fn build_controls() {
     button(496, 366, 88, "Ping 网关", IDC_PINGGW);
     button(588, 366, 88, "端口扫描", IDC_PORTSCAN);
     button(680, 366, 100, "监控设备扫描", IDC_CAMFIND);
+    // 第二排：现场排障三件套
+    button(320, 396, 88, "路由跟踪", IDC_ROUTE);
+    button(412, 396, 96, "网络体检", IDC_CHECKUP);
+    button(512, 396, 96, "地址备忘", IDC_MEMO);
 
     // ===== 系统位置 =====
-    ctl("STATIC", "系统位置", 0, 0, 322, 404, 300, 20, -1);
-    button(320, 426, 88, "网络连接", IDC_NCPA);
-    button(412, 426, 124, "网络和共享中心", IDC_SHARE);
-    button(540, 426, 88, "控制面板", IDC_CTRL);
-    button(632, 426, 88, "设备管理器", IDC_DEVMGR);
+    ctl("STATIC", "系统位置", 0, 0, 322, 432, 300, 20, -1);
+    button(320, 454, 88, "网络连接", IDC_NCPA);
+    button(412, 454, 124, "网络和共享中心", IDC_SHARE);
+    button(540, 454, 88, "控制面板", IDC_CTRL);
+    button(632, 454, 88, "设备管理器", IDC_DEVMGR);
 
     // ===== 运行日志 =====
-    ctl("STATIC", "运行日志", 0, 0, 322, 462, 300, 20, -1);
+    ctl("STATIC", "运行日志", 0, 0, 322, 490, 300, 20, -1);
     ctl(
         "EDIT",
         "",
         ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
         WS_EX_CLIENTEDGE,
         320,
-        484,
+        512,
         660,
-        116,
+        88,
         IDC_LOG,
     );
 
@@ -505,6 +512,40 @@ unsafe fn log_append(s: &str) {
     let len = SendMessageW(log, WM_GETTEXTLENGTH, 0, 0) as i32;
     SendMessageW(log, EM_SETSEL, len as usize, len as isize);
     SendMessageW(log, EM_REPLACESEL, 0, t.as_ptr() as isize);
+}
+
+/// 当前"单位"提示串：取最近一次应用过的配置，拼成「名称 分组」。
+///
+/// 用途是把地址备忘和配置绑定起来：配置叫「XX林业局-办公网」，
+/// 备忘里 site 填「XX林业局」，悬停/应用结果就能自动带出该单位的常用地址。
+/// 选"最近一次应用"而不是"树上当前选中"，因为托盘悬停时窗口通常是关着的，
+/// 没有"选中项"这回事，只有"上次切到了哪套配置"才有意义。
+pub fn current_site_hint() -> String {
+    unsafe {
+        let st = &*std::ptr::addr_of!(UI);
+        let Some(p) = st else {
+            return String::new();
+        };
+        let u = &**p;
+        let best = u.store.data.profiles.iter().filter(|x| !x.lastUsed.is_empty()).max_by(|a, b| a.lastUsed.cmp(&b.lastUsed));
+        match best {
+            Some(x) => format!("{} {}", x.name, x.group).trim().to_string(),
+            None => String::new(),
+        }
+    }
+}
+
+/// 结果弹框里追加的"该单位常用地址"段落（没有匹配就返回空串）
+fn site_memo_block(hint: &str) -> String {
+    let ms = crate::memo::memos_for_site(hint, 4);
+    if ms.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\n\n【该单位常用地址】");
+    for m in ms {
+        s.push_str(&format!("\n{}   {}", m.name, m.addr));
+    }
+    s
 }
 
 /// 刷新网卡下拉。返回 true 表示网卡集合/状态相对上次确实发生了变化。
@@ -1540,6 +1581,118 @@ unsafe fn on_pubip_done(r: Option<crate::pubip::PubIp>) {
     }
 }
 
+// ---------- 网络体检：网关 → 外网 → DNS 三步定性 ----------
+
+/// 体检结果消息（WM_APP + 22）
+const WM_CHECKUP_RESULT: u32 = WM_APP + 22;
+/// 体检是否在跑（连点保护）
+static mut CHECKUP_BUSY: bool = false;
+
+/// 三步结果 → 一句人话结论。
+///
+/// 现场真正要回答的是"问题出在哪一段"，所以结论必须指向段落，
+/// 而不是丢一堆"通/不通"让用户自己判断。
+pub fn checkup_verdict(gw_ok: bool, net_ok: bool, dns_ok: bool) -> &'static str {
+    match (gw_ok, net_ok, dns_ok) {
+        (true, true, true) => "一切正常：本机到外网、DNS 解析都通。",
+        (true, true, false) => "外网通但域名解析失败：重点查 DNS 设置（或上级 DNS 被拦）。",
+        (true, false, _) => "网关通、外网不通：问题在网关以上——宽带线路、上级路由或运营商。",
+        (false, true, _) => "网关不通但能上外网：多半是本机网关填错，或网关禁 Ping（先看能不能上网）。",
+        (false, false, _) => "网关和外网都不通：先查本机网线/交换机/VLAN 与 IP 是否同网段。",
+    }
+}
+
+/// 跑完三步，返回可展示的整段文本。**阻塞**，只在后台线程调用。
+fn run_checkup() -> String {
+    use crate::netinfo::{get_nics, ping_host, PingOutcome};
+    use std::net::ToSocketAddrs;
+    use std::time::Instant;
+
+    let nics = get_nics();
+    let gw = nics.iter().find(|n| n.up && !n.gateway.is_empty()).map(|n| n.gateway.clone());
+
+    let mut lines: Vec<String> = Vec::new();
+    let gw_ok = match &gw {
+        Some(g) => {
+            let t = Instant::now();
+            match ping_host(g, 1000) {
+                PingOutcome::Reachable(ms) => {
+                    lines.push(format!("网关  {:<16} 通    {} ms", g, ms));
+                    true
+                }
+                _ => {
+                    lines.push(format!("网关  {:<16} 无回应（{} ms）", g, t.elapsed().as_millis()));
+                    false
+                }
+            }
+        }
+        None => {
+            lines.push("网关  未配置默认网关（DHCP 可能没拿到地址）".to_string());
+            false
+        }
+    };
+
+    // 外网判定**不能用 ICMP**：国内运营商大量限制/丢弃 ICMP，ping 不通但网页照开。
+    // 实测本机就是这种网络（ping 223.5.5.5 无回应，tracert/DNS/公网 IP 全正常），
+    // 用 ICMP 判会得出"外网不通"的错误结论——拿到客户现场就是误判。
+    // 改用 TCP 443 建连：阿里/腾讯 DNS 的 DoH 端口，两家同时挂的概率极低。
+    let pubip = crate::pubip::query();
+    let mut net_ok = false;
+    for target in ["223.5.5.5", "119.29.29.29"] {
+        if crate::tools::tcp_probe(target, 443, 1500) {
+            lines.push(format!("外网  {:<16} TCP 443 通", target));
+            net_ok = true;
+            break;
+        } else {
+            lines.push(format!("外网  {:<16} TCP 443 不通", target));
+        }
+    }
+    // 兜底：能查到公网 IP，说明本机确实出得去（HTTP 已经通了）
+    if !net_ok && pubip.is_some() {
+        lines.push("外网  公网 IP 查询成功（HTTP 出网正常）".to_string());
+        net_ok = true;
+    }
+
+    // DNS：走系统解析器（getaddrinfo），和浏览器/软件的行为一致
+    let dns_ok = match ("www.baidu.com", 0u16).to_socket_addrs() {
+        Ok(mut it) => match it.next() {
+            Some(a) => {
+                lines.push(format!("DNS   www.baidu.com  解析成功 → {}", a.ip()));
+                true
+            }
+            None => {
+                lines.push("DNS   www.baidu.com  解析结果为空".to_string());
+                false
+            }
+        },
+        Err(e) => {
+            lines.push(format!("DNS   www.baidu.com  解析失败：{}", e));
+            false
+        }
+    };
+
+    // 公网 IP：复用上面那次查询结果
+    if let Some(v) = &pubip {
+        lines.push(format!("公网  {}", v.ip));
+    }
+
+    format!("{}\n\n结论：{}", lines.join("\n"), checkup_verdict(gw_ok, net_ok, dns_ok))
+}
+
+unsafe fn do_checkup() {
+    if CHECKUP_BUSY {
+        return;
+    }
+    CHECKUP_BUSY = true;
+    log_append(&format!("[{}] 开始网络体检…", now()));
+    let hwnd = ui().hwnd as usize;
+    std::thread::spawn(move || {
+        // 三步串行最坏 3.4 秒，只在这条后台线程里等，界面照常响应
+        let text = run_checkup();
+        PostMessageW(hwnd as HWND, WM_CHECKUP_RESULT, 0, Box::into_raw(Box::new(text)) as LPARAM);
+    });
+}
+
 // ---------- 改网卡：工作线程 + PostMessage 回传 ----------
 
 /// 应用/撤销结果消息（WM_APP + 20）。
@@ -1612,8 +1765,16 @@ unsafe fn on_net_job_done(job: NetJob) {
         format!("应用配置 - {}", job.label)
     };
     if o.is_success() {
+        // 切换成功后把该单位的常用地址一并带出来：现场切完网卡，下一步往往就是找 NTP/设备 IP
+        let hint = if job.idx < ui().store.data.profiles.len() {
+            let p = &ui().store.data.profiles[job.idx];
+            format!("{} {}", p.name, p.group)
+        } else {
+            job.label.clone()
+        };
+        let body = format!("{}{}", o.summary(), site_memo_block(&hint));
         log_append(&format!("[{}] ✔ {}", now(), o.summary().replace('\n', " ")));
-        MessageBoxW(ui().hwnd, w(&o.summary()).as_ptr(), w(&title).as_ptr(), MB_ICONINFORMATION);
+        MessageBoxW(ui().hwnd, w(&body).as_ptr(), w(&title).as_ptr(), MB_ICONINFORMATION);
         // P1-1：应用成功后记录「配置 → 网卡 GUID」绑定。
         //
         // 只在成功时写：失败/回滚时网卡可能压根没变，记下来的身份未必对。
@@ -2280,6 +2441,9 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 IDC_MULTIPING => crate::multiping::show(hwnd),
                 IDC_PORTSCAN => crate::portscan::show(hwnd),
                 IDC_CAMFIND => crate::cams::show(hwnd),
+                IDC_ROUTE => crate::route::show(hwnd),
+                IDC_MEMO => crate::memo::show(hwnd),
+                IDC_CHECKUP => do_checkup(),
                 IDC_ABOUT => crate::about::show(hwnd),
                 IDC_NCPA => open_path("::{7007ACC7-3202-11D1-AAD2-00805FC1270E}"),
                 IDC_SHARE => open_control("/name Microsoft.NetworkAndSharingCenter"),
@@ -2367,6 +2531,14 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             on_pubip_done(r);
             0
         }
+        WM_CHECKUP_RESULT => {
+            // 网络体检结果：弹一次结论，同时整段写进日志备查
+            let text = *Box::from_raw(lp as *mut String);
+            CHECKUP_BUSY = false;
+            log_append(&format!("[{}] 网络体检完成\n{}", now(), text));
+            MessageBoxW(hwnd, w(&text).as_ptr(), w("网络体检").as_ptr(), MB_ICONINFORMATION);
+            0
+        }
         WM_CONTEXTMENU => {
             if wp as usize == GetDlgItem(hwnd, IDC_TREE) as usize {
                 // 屏幕坐标是有符号数：左侧显示器 x/y 为负，按 u16 截断会变成 6 万多
@@ -2429,5 +2601,25 @@ mod tests {
         assert!(title.starts_with(crate::version::TITLE), "标题必须以程序名开头：{}", title);
         assert!(title.ends_with(crate::version::VERSION), "标题必须以当前版本号结尾：{}", title);
         assert_eq!(title.matches(crate::version::VERSION).count(), 1, "标题里版本号只能出现一次：{}", title);
+    }
+}
+
+#[cfg(test)]
+mod checkup_tests {
+    /// 真跑一次三步体检（默认跳过）：验证网关/外网/DNS 三条链路在实机上都能出结论
+    #[test]
+    #[ignore]
+    fn live_checkup_runs() {
+        let text = super::run_checkup();
+        eprintln!("{}", text);
+        assert!(text.contains("结论："), "体检输出缺少结论行：{}", text);
+    }
+
+    #[test]
+    fn verdict_points_to_the_broken_segment() {
+        assert!(super::checkup_verdict(true, true, true).contains("一切正常"));
+        assert!(super::checkup_verdict(true, true, false).contains("DNS"));
+        assert!(super::checkup_verdict(true, false, false).contains("网关以上"));
+        assert!(super::checkup_verdict(false, false, false).contains("网线"));
     }
 }
