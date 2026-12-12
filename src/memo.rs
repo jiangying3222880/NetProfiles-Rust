@@ -39,6 +39,9 @@ const IDC_ADDR: i32 = 14;
 const IDC_NOTE: i32 = 15;
 const IDC_ADD: i32 = 16;
 const IDC_SAVE: i32 = 17;
+/// 基于当前表单另建一条（原条目不动）——现场同一单位很多相近设备，
+/// 选中上一条改两个值就能存下一条，不用从头填。
+const IDC_SAVE_AS: i32 = 23;
 const IDC_DEL: i32 = 18;
 const IDC_COPY: i32 = 19;
 const IDC_PING: i32 = 20;
@@ -358,6 +361,36 @@ unsafe fn focus_site(hint: &str) {
     }
 }
 
+/// 新建/另存为后，在树上选中刚写入的叶子并滚动到可见。
+/// 否则用户存完看不到新条目在哪，会以为没保存上。
+unsafe fn select_memo_node(target: usize) {
+    let tv = GetDlgItem(h(), IDC_LIST);
+    if tv.is_null() {
+        return;
+    }
+    let mut root = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    while !root.is_null() {
+        let mut cat_node = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_CHILD as usize, root as isize) as HWND;
+        while !cat_node.is_null() {
+            let mut leaf = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_CHILD as usize, cat_node as isize) as HWND;
+            while !leaf.is_null() {
+                let mut item: TVITEMW = zeroed();
+                item.hItem = leaf as isize;
+                item.mask = TVIF_PARAM as u32;
+                SendMessageW(tv, TVM_GETITEMW, 0, &mut item as *mut _ as isize);
+                if item.lParam as usize == target {
+                    SendMessageW(tv, TVM_SELECTITEM, TVGN_CARET as usize, leaf as isize);
+                    SendMessageW(tv, TVM_ENSUREVISIBLE, 0, leaf as isize);
+                    return;
+                }
+                leaf = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_NEXT as usize, leaf as isize) as HWND;
+            }
+            cat_node = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_NEXT as usize, cat_node as isize) as HWND;
+        }
+        root = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_NEXT as usize, root as isize) as HWND;
+    }
+}
+
 /// 当前树里选中的备忘下标；选中分组节点或没选中时返回 None
 unsafe fn selected_memo_index() -> Option<usize> {
     let tv = GetDlgItem(h(), IDC_LIST);
@@ -429,7 +462,8 @@ unsafe fn do_add() {
     clear_form();
 }
 
-unsafe fn do_save() {
+/// 读表单五个字段；名称和地址必填，否则提示并返回 None
+unsafe fn form_fields() -> Option<(String, String, String, String, String)> {
     let site = get_edit(IDC_SITE).trim().to_string();
     let cat = get_edit(IDC_CAT).trim().to_string();
     let name = get_edit(IDC_NAME).trim().to_string();
@@ -437,12 +471,28 @@ unsafe fn do_save() {
     let note = get_edit(IDC_NOTE).trim().to_string();
     if name.is_empty() || addr.is_empty() {
         MessageBoxW(h(), w("名称和地址不能为空。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
-        return;
+        return None;
     }
+    Some((site, cat, name, addr, note))
+}
+
+/// 保存后的公共收尾：落盘、失效缓存、重建树、选中刚写的那条
+unsafe fn save_common(idx: usize, action: &str) {
+    persist();
+    invalidate_cache();
+    refresh_tree();
+    select_memo_node(idx);
+    log_line(&format!("地址备忘：{}", action));
+}
+
+unsafe fn do_save() {
+    let Some((site, cat, name, addr, note)) = form_fields() else {
+        return;
+    };
     let memos = &mut *std::ptr::addr_of_mut!(MEMOS);
-    if SEL == usize::MAX || SEL >= memos.len() {
+    let idx = if SEL == usize::MAX || SEL >= memos.len() {
         memos.push(Memo { id: format!("m{}", now_stamp()), site, category: cat, name, addr, note });
-        SEL = memos.len() - 1;
+        memos.len() - 1
     } else {
         let m = &mut memos[SEL];
         m.site = site;
@@ -450,11 +500,24 @@ unsafe fn do_save() {
         m.name = name;
         m.addr = addr;
         m.note = note;
-    }
-    persist();
-    invalidate_cache();
-    refresh_tree();
-    log_line("地址备忘：已保存");
+        SEL
+    };
+    SEL = idx;
+    save_common(idx, "已保存");
+}
+
+/// 另存为：不管当前选中哪条，都把表单内容写成**新条目**，原条目一个字不动。
+/// 现场同一单位几十台相近设备时，选中上一条改两个值再点这个，比从头填快得多。
+unsafe fn do_save_as() {
+    let Some((site, cat, name, addr, note)) = form_fields() else {
+        return;
+    };
+    let memos = &mut *std::ptr::addr_of_mut!(MEMOS);
+    memos.push(Memo { id: format!("m{}", now_stamp()), site, category: cat, name, addr, note });
+    let idx = memos.len() - 1;
+    let label = memos[idx].name.clone();
+    SEL = idx;
+    save_common(idx, &format!("已另存为新条目「{}」", label));
 }
 
 unsafe fn do_del() {
@@ -541,6 +604,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 IDC_ADD => do_add(),
                 IDC_SAVE => do_save(),
+                IDC_SAVE_AS => do_save_as(),
                 IDC_DEL => do_del(),
                 IDC_COPY => do_copy(),
                 IDC_PING => do_ping(),
@@ -630,11 +694,12 @@ unsafe fn build(hwnd: HWND) {
     ctl_in(hwnd, "STATIC", "备注", 0, 0, 10, 330, 32, 18, -1);
     ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 46, 326, CW - 56, 24, IDC_NOTE);
 
-    btn_in(hwnd, 10, 362, 84, "新增", IDC_ADD);
-    btn_in(hwnd, 102, 362, 96, "保存修改", IDC_SAVE);
-    btn_in(hwnd, 206, 362, 72, "删除", IDC_DEL);
-    btn_in(hwnd, 286, 362, 90, "复制地址", IDC_COPY);
-    btn_in(hwnd, 384, 362, 64, "Ping", IDC_PING);
+    btn_in(hwnd, 10, 362, 70, "新增", IDC_ADD);
+    btn_in(hwnd, 84, 362, 88, "保存修改", IDC_SAVE);
+    btn_in(hwnd, 176, 362, 96, "另存为新条目", IDC_SAVE_AS);
+    btn_in(hwnd, 276, 362, 64, "删除", IDC_DEL);
+    btn_in(hwnd, 344, 362, 88, "复制地址", IDC_COPY);
+    btn_in(hwnd, 436, 362, 64, "Ping", IDC_PING);
     btn_in(hwnd, CW - 90, 362, 80, "关闭", IDC_CLOSE);
 }
 
@@ -724,6 +789,10 @@ pub fn show(parent: HWND) {
             null() as *const c_void,
         );
         W = Some(hwnd);
+        // 再刷一次：WM_CREATE 里控件刚创建就插入节点，个别情况下主题/字体初始化
+        // 会把首批内容吞掉（表现就是"第一次打开是空的，搜一下又出来了"）。
+        // 到这里窗口句柄和树控件都完全就绪，这次一定画得出来；幂等，代价几毫秒。
+        refresh_tree();
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
