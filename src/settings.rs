@@ -11,7 +11,7 @@ use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::SS_ETCHEDHORZ;
+use windows_sys::Win32::System::SystemServices::{SS_ETCHEDHORZ, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, LVIS_STATEIMAGEMASK, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
@@ -761,9 +761,9 @@ unsafe fn build() {
     let _ = csv_tip;
 
     // ===== 设置对象 =====
-    let l = ctl("STATIC", "设置对象:", 0, 14, 120, 64, 18, -1);
+    let l = ctl("STATIC", "设置对象:", SS_RIGHT as u32, 14, 120, 70, 18, -1);
     let _ = l;
-    let page = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32, 84, 116, 230, 200, IDC_PAGE);
+    let page = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32, 92, 116, 230, 200, IDC_PAGE);
     SendMessageW(page, CB_ADDSTRING, 0, w("悬停（鼠标停在托盘图标上）").as_ptr() as isize);
     SendMessageW(page, CB_ADDSTRING, 0, w("左键（单击托盘图标）").as_ptr() as isize);
     SendMessageW(page, CB_ADDSTRING, 0, w("右键（单击托盘图标）").as_ptr() as isize);
@@ -771,7 +771,7 @@ unsafe fn build() {
 
     // ===== 动作内容 =====
     flat_header("动作内容", 14, 148, CW - 28, bold);
-    let lc = ctl("STATIC", "显示内容:", 0, 24, 180, 64, 18, -1);
+    let lc = ctl("STATIC", "显示内容:", SS_RIGHT as u32, 14, 180, 70, 18, -1);
     let _ = lc;
     let content = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32, 92, 176, 260, 200, IDC_CONTENT);
     SendMessageW(content, CB_ADDSTRING, 0, w("配置切换（列出全部配置供应用）").as_ptr() as isize);
@@ -878,9 +878,10 @@ unsafe fn build() {
     check("关于", 24, y, 210, IDC_MENU_BASE + 10);
     check("退出", col2, y, 210, IDC_MENU_BASE + 11);
 
-    // ===== 底部按钮 =====
-    ctl("BUTTON", "保存", BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 14, CH - 44, 110, 32, IDC_SAVE);
-    ctl("BUTTON", "取消", BS_PUSHBUTTON as u32 | WS_TABSTOP, 134, CH - 44, 80, 32, IDC_CANCEL);
+    // ===== 底部按钮（主按钮靠右，owner-draw 实心蓝底） =====
+    let save_btn = ctl("BUTTON", "保存", BS_PUSHBUTTON as u32 | WS_TABSTOP | BS_OWNERDRAW as u32, CW - 14 - 110, CH - 44, 110, 32, IDC_SAVE);
+    apply_font(save_btn, crate::util::make_bold_font());
+    ctl("BUTTON", "取消", BS_PUSHBUTTON as u32 | WS_TABSTOP, CW - 14 - 110 - 10 - 84, CH - 44, 84, 32, IDC_CANCEL);
 
     load_page_controls();
 }
@@ -917,6 +918,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ => {}
             }
             0
+        }
+        WM_DRAWITEM => {
+            let dis = lp as *const crate::theme::DRAWITEMSTRUCT;
+            let id = unsafe { (*dis).CtlID } as i32;
+            if id == IDC_SAVE {
+                unsafe { crate::theme::draw_primary_button(dis) };
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
         }
         WM_CTLCOLORSTATIC => {
             use windows_sys::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, HDC, TRANSPARENT};

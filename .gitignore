@@ -48,6 +48,8 @@ trace.log
 # ===== 交付文档：评审报告与产品策略要入库（是项目的知识资产）=====
 # deliverables/gstack/ 是外部工具产物，排除
 /deliverables/gstack/
+# 界面改版预览页是设计稿，不是源码资产
+/deliverables/ui-redesign-preview.html
 
 # ===== AI 助手工作目录（工具状态，不是项目资产）=====
 /.workbuddy/

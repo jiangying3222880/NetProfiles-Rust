@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
     LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEM, LVM_SETITEMCOUNT, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK,
+    LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK,
     NMHDR, PBM_SETRANGE32, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::Controls::{LVS_SHOWSELALWAYS, LVS_SINGLESEL};
@@ -43,6 +43,8 @@ const CLR_GRAY: u32 = 0x008C_8C8C;
 
 /// 一条扫描结果
 struct Row {
+    /// 在目标列表里的序号：结果按到达顺序入列，收尾时按它排回 IP 顺序
+    pos: usize,
     ip: String,
     alive: bool,
     ms: u32,
@@ -155,9 +157,10 @@ unsafe fn build() {
     let t = ctl("EDIT", "192.168.1.0/24", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 62, 16, 432, 25, IDC_TARGET);
     subclass_enter(t);
     ctl("STATIC", "超时(ms)", 0, 506, 20, 64, 18, -1);
-    ctl("EDIT", "600", ES_NUMBER as u32 | WS_TABSTOP, 572, 16, 62, 25, IDC_TIMEOUT);
+    ctl("EDIT", "1000", ES_NUMBER as u32 | WS_TABSTOP, 572, 16, 62, 25, IDC_TIMEOUT);
     ctl("STATIC", "并发", 0, 652, 20, 40, 18, -1);
-    ctl("EDIT", "48", ES_NUMBER as u32 | WS_TABSTOP, 692, 16, 52, 25, IDC_THREADS);
+    // 走系统 ping.exe 后每个地址一个进程，并发别开太高，免得现场机器内存吃紧
+    ctl("EDIT", "12", ES_NUMBER as u32 | WS_TABSTOP, 692, 16, 52, 25, IDC_THREADS);
 
     ctl(
         "STATIC",
@@ -236,6 +239,66 @@ unsafe fn only_alive() -> bool {
     SendMessageW(GetDlgItem(h(), IDC_ONLYALIVE), BM_GETCHECK, 0, 0) != 0
 }
 
+/// 扫描前检查出口网卡。
+///
+/// 返回 (硬告警, 提示)：
+/// - 硬告警：目标网段确实配在本机某块网卡上，但那块网卡**已断线**（网线没插/链路 down）。
+///   这时 ICMP 发不出去，结果必然是"全不在线"加零星假在线。
+/// - 提示：本机没有任何网卡配在该网段，ICMP 会走默认路由（WLAN / VPN），结果要自己判断。
+unsafe fn link_check(first_ip: &str) -> (Option<String>, Option<String>) {
+    let target = match tools::parse_ipv4(first_ip) {
+        Some(t) => t,
+        None => return (None, None),
+    };
+    let mut matched = false;
+    let mut any_up = false;
+    let mut down: Option<String> = None;
+    for n in crate::netinfo::get_nics() {
+        for (ip, m) in n.ips.iter().zip(n.masks.iter()) {
+            let (a, bits) = match (tools::parse_ipv4(ip), crate::tools::mask_to_bits(m)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => continue,
+            };
+            if bits > 32 {
+                continue;
+            }
+            let mask = if bits == 0 { 0u32 } else { u32::MAX << (32 - bits) };
+            if target & mask != a & mask {
+                continue;
+            }
+            matched = true;
+            if n.up {
+                any_up = true;
+            } else if !n.disabled && down.is_none() {
+                down = Some(n.name.clone());
+            }
+        }
+    }
+    if matched {
+        if any_up {
+            (None, None)
+        } else {
+            (
+                Some(format!(
+                    "目标网段对应的网卡「{}」当前是断开的（网线未插 / 链路 down）。\n\
+                     这块网卡上虽然还配着 IP，但 ICMP 发不出去，扫出来只会是假象。\n\
+                     请先接好网线或确认交换机端口，再扫。",
+                    down.unwrap_or_else(|| "未知网卡".into())
+                )),
+                None,
+            )
+        }
+    } else {
+        (
+            None,
+            Some(format!(
+                "注意：本机没有配在 {} 同网段的网卡，ICMP 走默认路由（WLAN / VPN）",
+                first_ip
+            )),
+        )
+    }
+}
+
 unsafe fn add_row(i: usize) {
     let r = &rows()[i];
     if only_alive() && !r.alive {
@@ -266,8 +329,10 @@ unsafe fn rebuild() {
     let lv = GetDlgItem(h(), IDC_LIST);
     SendMessageW(lv, WM_SETREDRAW, 0, 0);
     SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
-    let n = rows().len();
-    for i in 0..n {
+    // 结果按到达顺序收集，展示时按目标序号排回去，列表才不会乱序
+    let mut order: Vec<usize> = (0..rows().len()).collect();
+    order.sort_by_key(|&i| rows()[i].pos);
+    for i in order {
         add_row(i);
     }
     SendMessageW(lv, WM_SETREDRAW, 1, 0);
@@ -289,10 +354,10 @@ unsafe fn start() {
         return;
     }
     let target = get_text(GetDlgItem(h(), IDC_TARGET));
-    let timeout: u32 = get_text(GetDlgItem(h(), IDC_TIMEOUT)).trim().parse().unwrap_or(600);
+    let timeout: u32 = get_text(GetDlgItem(h(), IDC_TIMEOUT)).trim().parse().unwrap_or(1000);
     let timeout = timeout.clamp(100, 5000);
-    let threads: usize = get_text(GetDlgItem(h(), IDC_THREADS)).trim().parse().unwrap_or(48);
-    let threads = threads.clamp(4, 128);
+    let threads: usize = get_text(GetDlgItem(h(), IDC_THREADS)).trim().parse().unwrap_or(12);
+    let threads = threads.clamp(2, 32);
     let list = match tools::expand_targets(&target, 4096) {
         Ok(l) => l,
         Err(e) => {
@@ -300,16 +365,31 @@ unsafe fn start() {
             return;
         }
     };
+    // 开扫前先自检出口：网段对应的网卡已断线时，ICMP 根本出不去，
+    // 扫出来的"全不在线"和偶发的"在线"都是假象，先拦住。
+    let (warn, note) = link_check(&list[0]);
+    if let Some(msg) = warn {
+        let ans = MessageBoxW(
+            h(),
+            w(&format!("{}\r\n\r\n仍要继续扫描吗？", msg)).as_ptr(),
+            w("多 Ping - 出口网卡检查").as_ptr(),
+            0x31, // MB_OKCANCEL | MB_ICONWARNING
+        );
+        if ans != 1 {
+            return;
+        }
+    }
     *rows() = Vec::with_capacity(list.len());
     SendMessageW(GetDlgItem(h(), IDC_LIST), LVM_DELETEALLITEMS, 0, 0);
     DONE = 0;
     ONLINE = 0;
     TOTAL = list.len();
-    // LVM_SETITEMCOUNT 预分配：几千行时不会边插边重排
-    SendMessageW(GetDlgItem(h(), IDC_LIST), LVM_SETITEMCOUNT, list.len() as usize, 0);
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETRANGE32, 0, list.len() as isize);
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETPOS, 0, 0);
-    set_stat(&format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms", list.len(), threads, timeout));
+    set_stat(&match &note {
+        Some(n) => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms（{}）", list.len(), threads, timeout, n),
+        None => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms", list.len(), threads, timeout),
+    });
     set_busy(true);
     CANCEL.store(false, Ordering::SeqCst);
 
@@ -321,22 +401,26 @@ unsafe fn start() {
         let idx = idx.clone();
         let targets = targets.clone();
         let hwnd = hwnd_usize;
-        handles.push(std::thread::spawn(move || loop {
-            if CANCEL.load(Ordering::SeqCst) {
-                break;
-            }
-            let i = idx.fetch_add(1, Ordering::SeqCst);
-            if i >= targets.len() {
-                break;
-            }
-            let ip = targets[i].clone();
-            let ms = crate::netinfo::icmp_ping(&ip, timeout);
-            let row = Box::new(match ms {
-                Some(ms) => Row { ip, alive: true, ms },
-                None => Row { ip, alive: false, ms: 0 },
-            });
-            unsafe {
-                PostMessageW(hwnd as HWND, WM_PING_RESULT, 0, Box::into_raw(row) as LPARAM);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                if CANCEL.load(Ordering::SeqCst) {
+                    break;
+                }
+                let i = idx.fetch_add(1, Ordering::SeqCst);
+                if i >= targets.len() {
+                    break;
+                }
+                let ip = targets[i].clone();
+                // 走系统 ping.exe：多网卡（Tailscale / 断开的以太网）环境下，
+                // IpHelper 直接发包会选错出口，和 CMD 结论相反。
+                let ms = crate::netinfo::ping_cmd(&ip, timeout);
+                let row = Box::new(match ms {
+                    Some(ms) => Row { pos: i, ip, alive: true, ms },
+                    None => Row { pos: i, ip, alive: false, ms: 0 },
+                });
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_PING_RESULT, 0, Box::into_raw(row) as LPARAM);
+                }
             }
         }));
     }
@@ -391,6 +475,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         m if m == WM_PING_DONE => {
             set_busy(false);
+            // 收尾按 IP 顺序重排一次（结果本来就是乱序到达的）
+            rebuild();
             let (d, t, on) = (*std::ptr::addr_of!(DONE), *std::ptr::addr_of!(TOTAL), *std::ptr::addr_of!(ONLINE));
             if CANCEL.load(Ordering::SeqCst) {
                 set_stat(&format!("已停止。完成 {}/{}，在线 {}", d, t, on));

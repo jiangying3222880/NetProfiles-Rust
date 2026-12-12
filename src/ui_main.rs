@@ -93,6 +93,27 @@ const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
 const APP_CLASS: &str = "NetProfilesRustWnd";
 const GROUP_FLAG: usize = 0x4000_0000;
 
+// ---------- 布局网格（客户区 980×640，窗口 996×679） ----------
+const CLIENT_W: i32 = 980;
+const PAD: i32 = 14;
+const GAP_X: i32 = 12;
+const LABEL_W: i32 = 64;
+const BTN_H: i32 = 30;
+const LEFT_W: i32 = 288;
+/// 右列起点 / 宽度 / 左字段起点 / 右字段起点
+const RX: i32 = PAD + LEFT_W + GAP_X;
+const RW: i32 = CLIENT_W - PAD - RX;
+const CX: i32 = RX + LABEL_W + 10;
+const FIELD_W: i32 = 246;
+const LX2: i32 = CX + FIELD_W + GAP_X;
+const CX2: i32 = LX2 + LABEL_W + 10;
+const FIELD2_W: i32 = CLIENT_W - PAD - CX2;
+
+/// 表单标签句柄（次级文字色），构建时登记，着色时比对
+static mut LABELS: Vec<HWND> = Vec::new();
+/// 分组标题句柄（粗体主文字色）
+static mut TITLES: Vec<HWND> = Vec::new();
+
 /// 子网掩码是否合法。
 ///
 /// `mask_to_bits` 返回 Option：None = 非法（用户填错），Some(n) = 合法前缀长度。
@@ -192,11 +213,37 @@ unsafe fn ctl(class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, wd: 
 }
 
 unsafe fn button(x: i32, y: i32, wd: i32, text: &str, id: i32) -> HWND {
-    ctl("BUTTON", text, WS_TABSTOP | BS_PUSHBUTTON as u32, 0, x, y, wd, 30, id)
+    ctl("BUTTON", text, WS_TABSTOP | BS_PUSHBUTTON as u32, 0, x, y, wd, BTN_H, id)
 }
 
+/// 主操作按钮：owner-draw 实心蓝底 + 粗体白字，与次操作拉开层级
+unsafe fn primary_button(x: i32, y: i32, wd: i32, text: &str, id: i32) -> HWND {
+    let h = ctl(
+        "BUTTON",
+        text,
+        WS_TABSTOP | BS_OWNERDRAW as u32,
+        0,
+        x,
+        y,
+        wd,
+        BTN_H,
+        id,
+    );
+    apply_font(h, bold_font());
+    h
+}
+
+/// 表单标签：固定标签列宽、右对齐，登记后用次级文字色着色
 unsafe fn label(x: i32, y: i32, wd: i32, text: &str) {
-    ctl("STATIC", text, 0, 0, x, y + 4, wd, 18, -1);
+    let h = ctl("STATIC", text, SS_RIGHT as u32, 0, x, y + 4, wd, 18, -1);
+    unsafe { (*std::ptr::addr_of_mut!(LABELS)).push(h) };
+}
+
+/// 分组标题：粗体主文字色，登记后在 WM_CTLCOLORSTATIC 里比对
+unsafe fn section_title(x: i32, y: i32, wd: i32, text: &str) {
+    let h = ctl("STATIC", text, 0, 0, x, y, wd, 20, -1);
+    apply_font(h, bold_font());
+    unsafe { (*std::ptr::addr_of_mut!(TITLES)).push(h) };
 }
 
 unsafe fn separator(x: i32, y: i32, wd: i32, ht: i32) {
@@ -204,23 +251,31 @@ unsafe fn separator(x: i32, y: i32, wd: i32, ht: i32) {
 }
 
 unsafe fn build_controls() {
-    // 顶部
-    // "当前网络"保持原宽度：双网卡时这行本来就长，压窄它会提前裁掉后半段。
-    // 公网 IP 用右侧按钮组前面那 126px 空档单独显示，只放 IP（归属地进日志）。
-    ctl("STATIC", "", 0, 0, 10, 12, 620, 20, IDC_IPSUM);
-    apply_font(GetDlgItem(ui().hwnd, IDC_IPSUM), make_bold_font());
-    ctl("STATIC", "", SS_RIGHT | SS_ENDELLIPSIS, 0, 624, 15, 120, 18, IDC_PUBIP);
-    // 客户区宽 980（窗宽 996 含边框），右边距留 14px，避免「关于」贴边
-    button(980 - 14 - 60 - 10 - 74, 9, 74, "刷新", IDC_REFRESH);
-    button(980 - 14 - 60 - 10 - 74 - 10 - 64, 9, 64, "设置", IDC_SETTINGS);
-    button(980 - 14 - 60, 9, 60, "关于", IDC_ABOUT);
+    unsafe {
+        (*std::ptr::addr_of_mut!(LABELS)) = Vec::new();
+        (*std::ptr::addr_of_mut!(TITLES)) = Vec::new();
+    }
 
-    separator(8, 44, 980 - 16, 1);
-    ctl("STATIC", "", SS_ETCHEDVERT, 0, 310, 56, 1, 500, -1);
+    // ===== 顶部信息条 =====
+    // "当前网络"保持原宽度：双网卡时这行本来就长，压窄它会提前裁掉后半段。
+    ctl("STATIC", "", 0, 0, PAD, 12, 580, 20, IDC_IPSUM);
+    apply_font(GetDlgItem(ui().hwnd, IDC_IPSUM), make_bold_font());
+    ctl("STATIC", "", SS_RIGHT | SS_ENDELLIPSIS, 0, 596, 15, 116, 18, IDC_PUBIP);
+    // 右侧按钮组：等宽等距，整体右对齐
+    let bw = 74;
+    let mut bx = CLIENT_W - PAD - bw;
+    button(bx, 9, bw, "关于", IDC_ABOUT);
+    bx -= bw + GAP_X;
+    button(bx, 9, bw, "刷新", IDC_REFRESH);
+    bx -= bw + GAP_X;
+    button(bx, 9, bw, "设置", IDC_SETTINGS);
+
+    separator(PAD, 40, CLIENT_W - PAD * 2, 1);
+    ctl("STATIC", "", SS_ETCHEDVERT, 0, RX - 6, 56, 1, 560, -1);
 
     // ===== 左列：配置列表 =====
-    ctl("STATIC", "配置列表（双击应用 • 右键更多）", 0, 0, 10, 54, 288, 20, -1);
-    let search = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 8, 78, 292, 25, IDC_SEARCH);
+    section_title(PAD, 54, LEFT_W, "配置列表（双击应用 • 右键更多）");
+    let search = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, PAD, 78, LEFT_W, 25, IDC_SEARCH);
     set_cue(search, "搜索配置名、分组、IP、备注");
 
     let tree = ctl(
@@ -229,96 +284,107 @@ unsafe fn build_controls() {
         // TVS_HASBUTTONS：分组前显示 +/−，点击即可收起/展开（两者互斥由树控件自带）
         TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | WS_TABSTOP,
         WS_EX_CLIENTEDGE,
-        8,
+        PAD,
         110,
-        292,
-        480,
+        LEFT_W,
+        476,
         IDC_TREE,
     );
     // 子类化：拖动分组时接管鼠标消息（树控件本身不支持拖放排序）
     let old = SetWindowLongPtrW(tree, GWLP_WNDPROC, tree_proc as *const () as isize);
     SetWindowLongPtrW(tree, GWLP_USERDATA, old);
 
-    button(8, 602, 92, "新建配置", IDC_NEW);
-    button(104, 602, 92, "重命名", IDC_RENAME);
-    button(200, 602, 100, "删除配置", IDC_DEL);
+    let lb_w = (LEFT_W - 2 * GAP_X) / 3;
+    button(PAD, 596, lb_w, "新建配置", IDC_NEW);
+    button(PAD + lb_w + GAP_X, 596, lb_w, "重命名", IDC_RENAME);
+    button(PAD + 2 * (lb_w + GAP_X), 596, LEFT_W - 2 * (lb_w + GAP_X), "删除配置", IDC_DEL);
 
-    // ===== 右侧编辑区 =====
-    ctl("STATIC", "配置编辑", 0, 0, 322, 54, 300, 20, -1);
+    // ===== 右列：配置编辑 =====
+    section_title(RX, 54, RW, "配置编辑");
 
-    label(320, 78, 50, "分组");
+    // 第 1 行：分组 / 名称
+    label(RX, 78, LABEL_W, "分组");
     // CBS_DROPDOWN（可编辑）：既能选已有分组，也能直接输入新分组名（与 C# 版一致）
-    ctl("COMBOBOX", "", CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32 | WS_TABSTOP, 0, 372, 74, 150, 200, IDC_GROUP);
-    label(540, 78, 40, "名称");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 582, 74, 390, 25, IDC_NAME);
+    ctl("COMBOBOX", "", CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32 | WS_TABSTOP, 0, CX, 74, 170, 200, IDC_GROUP);
+    label(582, 78, 40, "名称");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 622, 74, 330, 25, IDC_NAME);
 
-    label(320, 110, 50, "网卡");
-    // 下拉收窄 32px 给右侧刷新按钮让位；下拉展开宽度在 refresh_adapters 里用 CB_SETDROPPEDWIDTH 补回
-    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 372, 106, 568, 200, IDC_ADAPTER);
-    ctl("BUTTON", "↻", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, 944, 105, 26, 25, IDC_NICREF);
-    label(320, 142, 52, "获取方式");
-    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 0, 372, 138, 180, 200, IDC_MODE);
-    button(560, 138, 100, "禁用网卡", IDC_TOGGLE);
+    // 第 2 行：网卡 + 刷新
+    label(RX, 112, LABEL_W, "网卡");
+    // 下拉收窄给右侧刷新按钮让位；下拉展开宽度在 refresh_adapters 里用 CB_SETDROPPEDWIDTH 补回
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, CX, 108, 520, 200, IDC_ADAPTER);
+    ctl("BUTTON", "↻", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, CLIENT_W - PAD - 30, 107, 30, 25, IDC_NICREF);
 
-    label(320, 174, 52, "IP 地址");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 372, 170, 266, 25, IDC_IPS);
-    label(646, 174, 52, "掩码");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 706, 170, 266, 25, IDC_MASK);
-    label(320, 206, 52, "网关");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 372, 202, 266, 25, IDC_GW);
-    label(646, 206, 52, "DNS");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, 706, 202, 266, 25, IDC_DNS);
-    label(320, 238, 52, "备注");
+    // 第 3 行：获取方式 / 禁用网卡
+    label(RX, 146, LABEL_W, "获取方式");
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 0, CX, 142, 180, 200, IDC_MODE);
+    button(CX + 180 + GAP_X, 142, 100, "禁用网卡", IDC_TOGGLE);
+
+    // 第 4 行：IP / 掩码
+    label(RX, 180, LABEL_W, "IP 地址");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX, 176, FIELD_W, 25, IDC_IPS);
+    label(LX2, 180, LABEL_W, "掩码");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 176, FIELD2_W, 25, IDC_MASK);
+
+    // 第 5 行：网关 / DNS
+    label(RX, 214, LABEL_W, "网关");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX, 210, FIELD_W, 25, IDC_GW);
+    label(LX2, 214, LABEL_W, "DNS");
+    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 210, FIELD2_W, 25, IDC_DNS);
+
+    // 备注
+    label(RX, 248, LABEL_W, "备注");
     ctl(
         "EDIT",
         "",
         ES_MULTILINE as u32 | ES_WANTRETURN as u32 | WS_VSCROLL,
         WS_EX_CLIENTEDGE,
-        372,
-        234,
-        600,
-        46,
+        CX,
+        244,
+        CX2 + FIELD2_W - CX,
+        44,
         IDC_NOTE,
     );
 
-    button(320, 296, 86, "应用配置", IDC_APPLY);
-    button(410, 296, 86, "保存修改", IDC_SAVE);
-    button(500, 296, 96, "查 IP 占用", IDC_PROBE);
-    button(600, 296, 96, "撤销上次", IDC_UNDO);
+    // 主操作：应用 / 保存为默认按钮，占用为次操作
+    primary_button(RX, 300, 92, "应用配置", IDC_APPLY);
+    primary_button(RX + 92 + GAP_X, 300, 92, "保存修改", IDC_SAVE);
+    button(RX + 2 * (92 + GAP_X), 300, 96, "查 IP 占用", IDC_PROBE);
+    button(RX + 2 * (92 + GAP_X) + 96 + GAP_X, 300, 96, "撤销上次", IDC_UNDO);
 
     // ===== 快捷工具 =====
-    separator(320, 336, 980 - 320 - 8, 1);
-    ctl("STATIC", "快捷工具", 0, 0, 322, 342, 300, 20, -1);
-    button(320, 366, 84, "掩码计算", IDC_MASKCALC);
-    button(408, 366, 84, "多 Ping", IDC_MULTIPING);
-    button(496, 366, 88, "Ping 网关", IDC_PINGGW);
-    button(588, 366, 88, "端口扫描", IDC_PORTSCAN);
-    button(680, 366, 100, "监控设备扫描", IDC_CAMFIND);
+    section_title(RX, 346, RW, "快捷工具");
+    button(RX, 370, 92, "掩码计算", IDC_MASKCALC);
+    button(RX + 102, 370, 92, "多 Ping", IDC_MULTIPING);
+    button(RX + 204, 370, 92, "Ping 网关", IDC_PINGGW);
+    button(RX + 306, 370, 92, "端口扫描", IDC_PORTSCAN);
+    button(RX + 408, 370, 100, "监控设备扫描", IDC_CAMFIND);
     // 第二排：现场排障三件套
-    button(320, 396, 88, "路由跟踪", IDC_ROUTE);
-    button(412, 396, 96, "网络体检", IDC_CHECKUP);
-    button(512, 396, 96, "地址备忘", IDC_MEMO);
+    button(RX, 404, 92, "路由跟踪", IDC_ROUTE);
+    button(RX + 102, 404, 96, "网络体检", IDC_CHECKUP);
+    button(RX + 204, 404, 96, "地址备忘", IDC_MEMO);
 
     // ===== 系统位置 =====
-    ctl("STATIC", "系统位置", 0, 0, 322, 432, 300, 20, -1);
-    button(320, 454, 88, "网络连接", IDC_NCPA);
-    button(412, 454, 124, "网络和共享中心", IDC_SHARE);
-    button(540, 454, 88, "控制面板", IDC_CTRL);
-    button(632, 454, 88, "设备管理器", IDC_DEVMGR);
+    section_title(RX, 442, RW, "系统位置");
+    button(RX, 466, 92, "网络连接", IDC_NCPA);
+    button(RX + 102, 466, 124, "网络和共享中心", IDC_SHARE);
+    button(RX + 236, 466, 92, "控制面板", IDC_CTRL);
+    button(RX + 338, 466, 92, "设备管理器", IDC_DEVMGR);
 
     // ===== 运行日志 =====
-    ctl("STATIC", "运行日志", 0, 0, 322, 490, 300, 20, -1);
-    ctl(
+    section_title(RX, 502, RW, "运行日志");
+    let log = ctl(
         "EDIT",
         "",
         ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
         WS_EX_CLIENTEDGE,
-        320,
-        512,
-        660,
-        88,
+        RX,
+        524,
+        RW,
+        70,
         IDC_LOG,
     );
+    apply_font(log, make_mono_font());
 
     // 模式下拉
     let mode = GetDlgItem(ui().hwnd, IDC_MODE);
@@ -1445,19 +1511,49 @@ unsafe fn read_profile(i: usize) {
     ui().store.data.profiles[i] = p;
 }
 
+/// 编辑区是否填了足以自动新建配置的内容。
+///
+/// 只填备注、只改了网卡下拉不算——那更像误点保存；名称或 IP 填了就算，
+/// 现场工程师常先填内容再想起来没点"新建配置"，不应该被弹窗赶回去重来。
+fn editor_has_new_content(name: &str, ips: &str) -> bool {
+    if !name.trim().is_empty() {
+        return true;
+    }
+    // IP 框里只剩分隔符（"; ；"）不算填了内容——trim 之后仍有分号
+    ips.split([';', '；']).any(|s| !s.trim().is_empty())
+}
+
 unsafe fn save_current() -> Result<(), String> {
     // 树里选中分组节点（或搜索刷新后）时，编辑区可能仍载着某条配置——
-    // 此时按当前编辑区内容保存那条配置，而不是死板地要求"必须选中叶子"
-    let i = match selected_cfg() {
-        Some(i) => i,
+    // 此时按当前编辑区内容保存那条配置，而不是死板地要求"必须选中叶子"。
+    // 左侧完全没有选中项时，不再弹"请先双击左侧配置"：右侧填了内容就直接
+    // 自动新建一条，省掉"先建空壳 → 再填 → 再保存"三步。
+    let (i, auto_new) = match selected_cfg() {
+        Some(i) => (i, false),
         None => match ui().current {
-            Some(i) => i,
-            None => return Err("请先双击左侧一条配置，把内容载入右侧编辑区".into()),
+            Some(i) => (i, false),
+            None => {
+                let name = get_text(GetDlgItem(ui().hwnd, IDC_NAME));
+                let ips = get_text(GetDlgItem(ui().hwnd, IDC_IPS));
+                if !editor_has_new_content(&name, &ips) {
+                    return Err("右侧还没填写配置名称或 IP，没有内容可保存".into());
+                }
+                let mut p = Profile::default();
+                p.id = Profile::new_id();
+                collect_editor(&mut p);
+                ui().store.data.profiles.push(p);
+                (ui().store.data.profiles.len() - 1, true)
+            }
         },
     };
     // 名称改了 = 另存新配置（对齐 C# 版）：不覆盖原条目，
-    // 以编辑区内容新建一条，归入编辑区当前填的分组
-    let orig_name = ui().store.data.profiles[i].name.clone();
+    // 以编辑区内容新建一条，归入编辑区当前填的分组。
+    // 自动新建的那条已经是新对象，别再走一次"另存为"。
+    let orig_name = if auto_new {
+        get_text(GetDlgItem(ui().hwnd, IDC_NAME))
+    } else {
+        ui().store.data.profiles[i].name.clone()
+    };
     let new_name = get_text(GetDlgItem(ui().hwnd, IDC_NAME));
     let (idx, as_new) = if !new_name.is_empty() && new_name != orig_name {
         let mut p = Profile::default();
@@ -1513,7 +1609,13 @@ unsafe fn save_current() -> Result<(), String> {
         SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, node as isize);
     }
     load_profile(idx);
-    if as_new {
+    if auto_new {
+        log_append(&format!(
+            "[{}] 已按右侧填写的内容新建配置「{}」",
+            now(),
+            ui().store.data.profiles[idx].name
+        ));
+    } else if as_new {
         log_append(&format!(
             "[{}] 名称已改动，已另存为新配置「{}」（原「{}」保留）",
             now(),
@@ -2453,11 +2555,31 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             0
         }
+        WM_DRAWITEM => {
+            // 自绘主操作按钮（实心蓝底）；其余按钮走默认绘制
+            let dis = lp as *const theme::DRAWITEMSTRUCT;
+            let id = unsafe { (*dis).CtlID } as i32;
+            if matches!(id, IDC_APPLY | IDC_SAVE) {
+                unsafe { theme::draw_primary_button(dis) };
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_CTLCOLORSTATIC => {
-            // 静态文字着色：顶部"当前网络"信息条用强调色，其余用主文字色，底色透明
+            // 静态文字着色：顶部信息条强调色，分组标题主文字色，表单标签次级色，其余主文字色
             let hdc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
-            let is_top = lp as HWND == GetDlgItem(hwnd, IDC_IPSUM);
-            theme::style_static(hdc, if is_top { theme::CLR_ACCENT } else { theme::CLR_TEXT });
+            let h = lp as HWND;
+            let color = if h == GetDlgItem(hwnd, IDC_IPSUM) {
+                theme::CLR_ACCENT
+            } else if unsafe { (*std::ptr::addr_of!(TITLES)).contains(&h) } {
+                theme::CLR_TEXT
+            } else if unsafe { (*std::ptr::addr_of!(LABELS)).contains(&h) } {
+                theme::CLR_SUBTEXT
+            } else {
+                theme::CLR_TEXT
+            };
+            theme::style_static(hdc, color);
             theme::bg_brush() as LRESULT
         }
         WM_NOTIFY => {
@@ -2621,5 +2743,23 @@ mod checkup_tests {
         assert!(super::checkup_verdict(true, true, false).contains("DNS"));
         assert!(super::checkup_verdict(true, false, false).contains("网关以上"));
         assert!(super::checkup_verdict(false, false, false).contains("网线"));
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::editor_has_new_content;
+
+    #[test]
+    fn blank_editor_does_not_create_a_config() {
+        assert!(!editor_has_new_content("", ""));
+        assert!(!editor_has_new_content("   ", " ; ； "));
+    }
+
+    #[test]
+    fn name_or_ip_creates_a_config() {
+        assert!(editor_has_new_content("赣州银行-办公网", ""));
+        assert!(editor_has_new_content("", "192.168.1.100"));
+        assert!(editor_has_new_content("  ", " 192.168.1.1; 192.168.1.2 "));
     }
 }

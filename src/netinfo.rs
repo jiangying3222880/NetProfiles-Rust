@@ -1311,45 +1311,112 @@ pub fn ping_host(host: &str, timeout_ms: u32) -> PingOutcome {
     }
 }
 
-/// ICMP 快速 Ping（IcmpSendEcho，多 Ping 网段扫描用，免起子进程）
-pub fn icmp_ping(ip: &str, timeout_ms: u32) -> Option<u32> {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    let addr = match crate::tools::parse_ipv4(ip) {
-        Some(a) => a,
-        None => return None,
-    };
-    unsafe {
-        let h = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCreateFile();
-        if h == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let payload = [0u8; 8];
-        let reply_size = 0x400usize;
-        let mut reply = vec![0u8; reply_size];
-        let rc = windows_sys::Win32::NetworkManagement::IpHelper::IcmpSendEcho(
-            h,
-            addr,
-            payload.as_ptr() as *const c_void,
-            payload.len() as u16,
-            std::ptr::null_mut(),
-            reply.as_mut_ptr() as *mut c_void,
-            reply_size as u32,
-            timeout_ms.max(100),
-        );
-        let _ = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCloseHandle(h);
-        if rc == 0 {
-            return None;
-        }
-        // ICMP_ECHO_REPLY: Address@0 Status@4 RoundTripTime@8
-        let status = u32::from_le_bytes(reply[4..8].try_into().unwrap());
-        if status == 0 {
-            let rtt = u32::from_le_bytes(reply[8..12].try_into().unwrap());
-            Some(rtt)
-        } else {
-            None
+/// 可复用的 ICMP 句柄。
+///
+/// 原来每个包都 IcmpCreateFile + IcmpCloseHandle，扫 254 个地址就是 254 次建销句柄，
+/// 现场实测会明显加大丢包/延迟（尤其是并发扫描时）。工作线程建一个句柄复用到扫完。
+pub struct IcmpProbe {
+    h: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl IcmpProbe {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let h = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCreateFile();
+            if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(IcmpProbe { h })
+            }
         }
     }
+
+    /// 成功返回 RTT(ms)。
+    ///
+    /// 判定口径：`Status == IP_SUCCESS(0)` **且** 回包来源地址就是目标地址。
+    /// 只认状态码不认来源，会把"中间设备代替应答"的回包算成在线（假阳性）。
+    pub fn ping(&self, ip: &str, timeout_ms: u32) -> Option<u32> {
+        use std::ffi::c_void;
+        let addr = crate::tools::parse_ipv4(ip)?;
+        unsafe {
+            let payload = [0u8; 8];
+            let reply_size = 0x400usize;
+            let mut reply = vec![0u8; reply_size];
+            let rc = windows_sys::Win32::NetworkManagement::IpHelper::IcmpSendEcho(
+                self.h,
+                addr,
+                payload.as_ptr() as *const c_void,
+                payload.len() as u16,
+                std::ptr::null_mut(),
+                reply.as_mut_ptr() as *mut c_void,
+                reply_size as u32,
+                timeout_ms.max(100),
+            );
+            if rc == 0 {
+                return None;
+            }
+            echo_reply_rtt(&reply, addr)
+        }
+    }
+}
+
+/// 解析 ICMP_ECHO_REPLY，只认"目标本人回的成功应答"。
+///
+/// Address@0 Status@4 RoundTripTime@8。只查 Status 不查 Address 会把
+/// 中间设备代替目标应答的回包算成在线——现场表现就是"CMD ping 不通，
+/// 软件却显示通"，而真正通的设备反而被并发丢包漏掉。
+fn echo_reply_rtt(reply: &[u8], addr: u32) -> Option<u32> {
+    if reply.len() < 12 {
+        return None;
+    }
+    let from = u32::from_le_bytes(reply[0..4].try_into().ok()?);
+    let status = u32::from_le_bytes(reply[4..8].try_into().ok()?);
+    let rtt = u32::from_le_bytes(reply[8..12].try_into().ok()?);
+    if status == 0 && from == addr {
+        Some(rtt)
+    } else {
+        None
+    }
+}
+
+impl Drop for IcmpProbe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::NetworkManagement::IpHelper::IcmpCloseHandle(self.h);
+        }
+    }
+}
+
+/// 从 ping.exe 输出里取 RTT。中文「时间=26ms」/ 英文「time=26ms」。
+fn parse_ping_rtt(text: &str) -> Option<u32> {
+    for pat in ["时间=", "時間=", "time=", "平均 = ", "Average = "] {
+        if let Some(i) = text.find(pat) {
+            let rest = &text[i + pat.len()..];
+            let digits: String = rest.chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 用系统 ping.exe 探测，判定口径与 CMD 完全一致。
+///
+/// 为什么不再直接用 IcmpSendEcho：本机装 Tailscale 等多网卡时，IpHelper 直接发包
+/// 会选到与 CMD 不同的出口（实测 192.168.15.1 走 Tailscale 被判通，而 CMD 超时；
+/// 223.5.5.5 反过来），现场看到的"假在线 + 真通被漏掉"就是这么来的。
+/// 退出码由系统 ping 自己判定，不依赖界面语言；RTT 解析不到时记 0 不影响在线结论。
+pub fn ping_cmd(ip: &str, timeout_ms: u32) -> Option<u32> {
+    let t = timeout_ms.max(100).to_string();
+    let args = ["-n", "1", "-w", t.as_str(), ip];
+    let text = run_console(&sys_exe("ping.exe"), &args, timeout_ms as u64 + 3000).ok()?;
+    Some(parse_ping_rtt(&text).unwrap_or(0))
+}
+
+/// 对外统一的单次 Ping 入口。判定走系统 ping，与 CMD 一致。
+pub fn icmp_ping(ip: &str, timeout_ms: u32) -> Option<u32> {
+    ping_cmd(ip, timeout_ms)
 }
 
 /// 单块网卡的一行摘要："192.168.1.5/24"
@@ -2717,5 +2784,58 @@ mod tests {
         n.ips = vec!["192.168.1.5".into()];
         n.masks = vec!["0.0.0.0".into()];
         assert_eq!(nic_summary(&n), "192.168.1.5/0", "/0 必须保留，不能显示成没有前缀");
+    }
+
+    fn reply_bytes(from: [u8; 4], status: u32, rtt: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 12];
+        v[0..4].copy_from_slice(&from);
+        v[4..8].copy_from_slice(&status.to_le_bytes());
+        v[8..12].copy_from_slice(&rtt.to_le_bytes());
+        v
+    }
+
+    /// 真机对比：同一组地址，软件里用的 IcmpProbe 和 CMD 的 ping.exe 结论是否一致。
+    /// 默认跳过；现场出现"软件说通、CMD 说不通"时用 `--ignored --nocapture` 跑。
+    /// 打印 IcmpSendEcho 回包原始数据，定位"软件与 CMD 结论相反"。
+    #[test]
+    #[ignore]
+    fn ping_cmd_agrees_with_ping_exe() {
+        for ip in ["127.0.0.1", "192.168.15.1", "223.5.5.5", "192.168.199.254", "10.255.255.1"] {
+            let ours = super::ping_cmd(ip, 1000).is_some();
+            let cmd = std::process::Command::new("ping")
+                .args(["-n", "1", "-w", "1000", ip])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            eprintln!("{:<18} 软件={}  CMD={}", ip, ours, cmd);
+            assert_eq!(ours, cmd, "{} 的判定与 CMD 不一致", ip);
+        }
+    }
+
+    #[test]
+    fn ping_rtt_parsing_handles_zh_and_en() {
+        assert_eq!(super::parse_ping_rtt("来自 1.2.3.4 的回复: 字节=32 时间=26ms TTL=63"), Some(26));
+        assert_eq!(super::parse_ping_rtt("Reply from 1.2.3.4: bytes=32 time=31ms TTL=47"), Some(31));
+        assert_eq!(super::parse_ping_rtt("请求超时。"), None);
+    }
+
+    #[test]
+    fn echo_reply_accepts_only_success_from_the_target() {
+        let target = u32::from_be_bytes([192, 168, 1, 100]);
+        let target_le = target.to_le_bytes();
+
+        // 目标本人成功应答 → 在线
+        assert_eq!(super::echo_reply_rtt(&reply_bytes(target_le, 0, 12), target), Some(12));
+
+        // 关键回归：中间设备代答（Status=0 但 Address 不是目标）→ 必须判不在线。
+        // 旧版只查 Status，现场就出现"CMD ping 不通、软件显示通"的假阳性。
+        let gateway = u32::from_be_bytes([192, 168, 1, 1]);
+        assert_eq!(super::echo_reply_rtt(&reply_bytes(gateway.to_le_bytes(), 0, 3), target), None);
+
+        // 超时/不可达等错误码，即使来源对也不算通
+        assert_eq!(super::echo_reply_rtt(&reply_bytes(target_le, 11010, 0), target), None);
+
+        // 缓冲区不足不能越界读
+        assert_eq!(super::echo_reply_rtt(&[0u8; 8], target), None);
     }
 }
