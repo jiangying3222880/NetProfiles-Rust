@@ -14,25 +14,25 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVN_ITEMCHANGED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL,
-    NM_DBLCLK, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM,
-    TVIF_TEXT, TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM,
-    TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM,
-    TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_FULLROWSELECT, TVS_HASBUTTONS,
-    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    EM_SETSEL, HDM_GETITEMRECT, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM,
+    LVIF_TEXT, LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT,
+    LVM_GETITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE, NM_DBLCLK,
+    NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT,
+    TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND,
+    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW,
+    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CW: i32 = 920;
-const CH: i32 = 540;
+const CH: i32 = 500;
 
 // 设备级控件
 const IDC_SEARCH: i32 = 10;
@@ -51,14 +51,9 @@ const IDC_COPY: i32 = 19;
 const IDC_PING: i32 = 20;
 const IDC_CLOSE: i32 = 21;
 
-// IP 条目级控件：一台设备可挂多条 IP，每条自带掩码/网关/备注
+// IP 条目级控件：一台设备可挂多条 IP，每条自带掩码/网关/备注。
+// 编辑直接双击列表单元格完成（原地浮层编辑框），不再有下方输入框和按钮。
 const IDC_IPLIST: i32 = 25;
-const IDC_IP_ADDR: i32 = 26;
-const IDC_IP_MASK: i32 = 27;
-const IDC_IP_GW: i32 = 28;
-const IDC_IP_NOTE: i32 = 29;
-const IDC_IP_ADD: i32 = 30;
-const IDC_IP_UPD: i32 = 31;
 const IDC_IP_DEL: i32 = 32;
 
 /// ping 结果回传消息（后台线程 → UI 线程）
@@ -158,10 +153,13 @@ static mut MEMOS: Vec<Memo> = Vec::new();
 static mut SEL: usize = usize::MAX;
 /// 当前表单正在编辑的 IP 草稿（点"保存修改"才落盘）
 static mut FORM_IPS: Vec<IpEntry> = Vec::new();
-/// IP 列表里选中的行
-static mut IP_SEL: usize = usize::MAX;
-/// 重建 IP 列表时抑制"选中变化 → 回填输入框"，否则会吞掉正在输入的内容
-static mut IP_SYNC: bool = false;
+/// 单元格原地编辑的浮层输入框（没有在编辑时为 None）
+static mut CELL_EDIT: Option<HWND> = None;
+/// 正在编辑的单元格坐标
+static mut CELL_ROW: usize = usize::MAX;
+static mut CELL_COL: usize = usize::MAX;
+/// 提交编辑中：用来屏蔽"销毁编辑框触发的 WM_KILLFOCUS 又回调一次提交"
+static mut CELL_COMMITTING: bool = false;
 static mut FILTER: String = String::new();
 /// 备忘缓存：托盘悬停要频繁取，不能每次都读盘。窗口保存时置空失效。
 static mut CACHE: Option<Vec<Memo>> = None;
@@ -537,7 +535,6 @@ unsafe fn fill_form(i: usize) {
             set_edit(IDC_MODEL, &m.model);
             FORM_IPS = m.ips.clone();
             SEL = i;
-            clear_ip_inputs();
             refresh_ip_list();
         }
         None => clear_form(),
@@ -557,35 +554,7 @@ unsafe fn blank_form() {
     set_edit(IDC_NAME, "");
     set_edit(IDC_MODEL, "");
     FORM_IPS.clear();
-    IP_SEL = usize::MAX;
-    clear_ip_inputs();
     refresh_ip_list();
-}
-
-unsafe fn clear_ip_inputs() {
-    set_edit(IDC_IP_ADDR, "");
-    set_edit(IDC_IP_MASK, "");
-    set_edit(IDC_IP_GW, "");
-    set_edit(IDC_IP_NOTE, "");
-}
-
-/// 把某条 IP 填进下方输入框，方便直接改备注再点"更新 IP"
-unsafe fn fill_ip_inputs(i: usize) {
-    if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
-        set_edit(IDC_IP_ADDR, &e.addr);
-        set_edit(IDC_IP_MASK, &e.mask);
-        set_edit(IDC_IP_GW, &e.gateway);
-        set_edit(IDC_IP_NOTE, &e.note);
-    }
-}
-
-unsafe fn ip_form_entry() -> IpEntry {
-    IpEntry {
-        addr: get_edit(IDC_IP_ADDR).trim().to_string(),
-        mask: get_edit(IDC_IP_MASK).trim().to_string(),
-        gateway: get_edit(IDC_IP_GW).trim().to_string(),
-        note: get_edit(IDC_IP_NOTE).trim().to_string(),
-    }
 }
 
 unsafe fn ip_selected_index() -> Option<usize> {
@@ -607,13 +576,33 @@ unsafe fn ip_selected_index() -> Option<usize> {
     if i < (*std::ptr::addr_of!(FORM_IPS)).len() { Some(i) } else { None }
 }
 
+/// IP 列表第 col 列对应的字段（0=IP 1=掩码 2=网关 3=备注）
+fn ip_field(e: &IpEntry, col: usize) -> &str {
+    match col {
+        0 => &e.addr,
+        1 => &e.mask,
+        2 => &e.gateway,
+        _ => &e.note,
+    }
+}
+
+fn set_ip_field(e: &mut IpEntry, col: usize, v: String) {
+    match col {
+        0 => e.addr = v,
+        1 => e.mask = v,
+        2 => e.gateway = v,
+        _ => e.note = v,
+    }
+}
+
 /// 用 FORM_IPS 重建 IP 列表（IP / 掩码 / 网关 / 备注 四列）
 unsafe fn refresh_ip_list() {
+    // 重建会打乱控件，先把正在编辑的单元格收尾，否则会丢掉刚敲的内容
+    commit_cell_edit();
     let lv = GetDlgItem(h(), IDC_IPLIST);
     if lv.is_null() {
         return;
     }
-    IP_SYNC = true;
     SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
     let ips = &*std::ptr::addr_of!(FORM_IPS);
     for (i, e) in ips.iter().enumerate() {
@@ -634,42 +623,172 @@ unsafe fn refresh_ip_list() {
             SendMessageW(lv, LVM_SETITEM, 0, &sub as *const _ as isize);
         }
     }
-    IP_SEL = usize::MAX;
-    IP_SYNC = false;
 }
 
-/// 下方输入框 → 追加一条 IP
-unsafe fn do_ip_add() {
-    let e = ip_form_entry();
-    if e.is_blank() {
-        MessageBoxW(h(), w("至少填一个 IP 地址。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+/// 单元格矩形（相对列表客户区）。ListView 的 LVM_GETITEMRECT 只给整行，
+/// 子项的左右边界要靠表头控件的 HDM_GETITEMRECT 拿。
+unsafe fn cell_rect(lv: HWND, row: i32, col: i32) -> Option<(i32, i32, i32, i32)> {
+    let mut rc: RECT = zeroed();
+    rc.left = LVIR_BOUNDS as i32;
+    if SendMessageW(lv, LVM_GETITEMRECT, row as usize, &mut rc as *mut _ as isize) == 0 {
+        return None;
+    }
+    let hdr = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() {
+        return None;
+    }
+    let mut hr: RECT = zeroed();
+    if SendMessageW(hdr, HDM_GETITEMRECT, col as usize, &mut hr as *mut _ as isize) == 0 {
+        return None;
+    }
+    Some((hr.left, rc.top, hr.right, rc.bottom))
+}
+
+/// 在 (row, col) 上盖一个编辑框，直接改这一格。
+/// 提交：回车 / Tab / 点别处；取消：Esc。
+unsafe fn begin_cell_edit(row: usize, col: usize) {
+    let lv = GetDlgItem(h(), IDC_IPLIST);
+    if lv.is_null() {
         return;
     }
-    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
-    ips.push(e);
-    clear_ip_inputs();
-    refresh_ip_list();
-}
-
-/// 下方输入框 → 覆盖当前选中的 IP（现场改备注最常用）
-unsafe fn do_ip_update() {
-    let Some(i) = ip_selected_index() else {
-        MessageBoxW(h(), w("先在 IP 列表里选中一行。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+    commit_cell_edit();
+    let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(row) else {
         return;
     };
-    let e = ip_form_entry();
-    if e.is_blank() {
-        MessageBoxW(h(), w("至少填一个 IP 地址。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+    let text = ip_field(e, col).to_string();
+    let Some((l, t, r, b)) = cell_rect(lv, row as i32, col as i32) else {
+        return;
+    };
+    let hinst = GetModuleHandleW(null());
+    let ed = CreateWindowExW(
+        0,
+        w("EDIT").as_ptr(),
+        w(&text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+        l,
+        t,
+        (r - l).max(20),
+        (b - t).max(16),
+        lv,
+        std::ptr::null_mut(),
+        hinst,
+        null() as *const c_void,
+    );
+    if ed.is_null() {
         return;
     }
-    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
-    if i < ips.len() {
-        ips[i] = e;
-        refresh_ip_list();
+    apply_font(ed, crate::ui_main::ui_font());
+    let old = SetWindowLongPtrW(ed, GWLP_WNDPROC, cell_edit_proc as *const () as isize);
+    SetWindowLongPtrW(ed, GWLP_USERDATA, old);
+    CELL_EDIT = Some(ed);
+    CELL_ROW = row;
+    CELL_COL = col;
+    SendMessageW(ed, EM_SETSEL, 0, -1isize);
+    SetFocus(ed);
+}
+
+/// 提交当前单元格编辑：写回草稿并收起编辑框。
+unsafe fn commit_cell_edit() {
+    let Some(ed) = *std::ptr::addr_of!(CELL_EDIT) else {
+        return;
+    };
+    let row = CELL_ROW;
+    let col = CELL_COL;
+    // 先摘掉再销毁：DestroyWindow 会触发 WM_KILLFOCUS，
+    // 不加这道闸会顺着回调再提交一次（重入）。
+    CELL_COMMITTING = true;
+    CELL_EDIT = None;
+    CELL_ROW = usize::MAX;
+    CELL_COL = usize::MAX;
+    let text = get_text_of(ed).trim().to_string();
+    if row < (*std::ptr::addr_of!(FORM_IPS)).len() {
+        let e = &mut (&mut *std::ptr::addr_of_mut!(FORM_IPS))[row];
+        set_ip_field(e, col, text);
     }
+    DestroyWindow(ed);
+    CELL_COMMITTING = false;
+}
+
+/// 取消当前单元格编辑（Esc）：内容丢弃，编辑框收起。
+unsafe fn cancel_cell_edit() {
+    let Some(ed) = *std::ptr::addr_of!(CELL_EDIT) else {
+        return;
+    };
+    CELL_COMMITTING = true;
+    CELL_EDIT = None;
+    CELL_ROW = usize::MAX;
+    CELL_COL = usize::MAX;
+    DestroyWindow(ed);
+    CELL_COMMITTING = false;
+}
+
+unsafe fn get_text_of(c: HWND) -> String {
+    let n = GetWindowTextLengthW(c);
+    if n <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; n as usize + 1];
+    let got = GetWindowTextW(c, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..got.max(0) as usize])
+}
+
+/// 单元格编辑框的按键处理：回车提交、Esc 取消、Tab 提交并跳到下一列。
+unsafe extern "system" fn cell_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp as u16 == VK_RETURN => {
+            let (row, col) = (CELL_ROW, CELL_COL);
+            commit_cell_edit();
+            // 回车后跳到下一行同一列，连续录入不用再找位置
+            let next = row + 1;
+            if next < (*std::ptr::addr_of!(FORM_IPS)).len() {
+                refresh_ip_list();
+                begin_cell_edit(next, col);
+            } else {
+                refresh_ip_list();
+            }
+            return 0;
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            cancel_cell_edit();
+            refresh_ip_list();
+            return 0;
+        }
+        WM_KEYDOWN if wp as u16 == VK_TAB => {
+            let (row, col) = (CELL_ROW, CELL_COL);
+            commit_cell_edit();
+            refresh_ip_list();
+            // Tab 走下一列，末列回到下一行首列
+            let (nr, nc) = if col < 3 { (row, col + 1) } else { (row + 1, 0) };
+            if nr < (*std::ptr::addr_of!(FORM_IPS)).len() {
+                begin_cell_edit(nr, nc);
+            }
+            return 0;
+        }
+        WM_KILLFOCUS if !*std::ptr::addr_of!(CELL_COMMITTING) => {
+            // 点别处 = 提交，和 Excel 一致
+            commit_cell_edit();
+            refresh_ip_list();
+            return 0;
+        }
+        _ => {}
+    }
+    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    CallWindowProcW(std::mem::transmute(old), hwnd, msg, wp, lp)
+}
+
+/// 在列表末尾追加一条空 IP，并直接进入第一格编辑（双击空白处的效果）
+unsafe fn append_blank_ip() {
+    {
+        let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
+        ips.push(IpEntry::default());
+    }
+    refresh_ip_list();
+    let row = (*std::ptr::addr_of!(FORM_IPS)).len() - 1;
+    begin_cell_edit(row, 0);
 }
 
 unsafe fn do_ip_del() {
+    commit_cell_edit();
     let Some(i) = ip_selected_index() else {
         MessageBoxW(h(), w("先在 IP 列表里选中一行。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
         return;
@@ -678,7 +797,6 @@ unsafe fn do_ip_del() {
     if i < ips.len() {
         ips.remove(i);
     }
-    clear_ip_inputs();
     refresh_ip_list();
 }
 
@@ -686,39 +804,16 @@ unsafe fn do_add() {
     clear_form();
 }
 
-/// 保存前把"下方输入框里还没点添加"的内容收进草稿：
-/// - 选中了某行且内容有变 → 更新该行
-/// - 没选中行 → 追加新行
-/// - 选中但一字未改（只是点开看） → 跳过，避免重复
-unsafe fn harvest_ip_input() {
-    let e = ip_form_entry();
-    if e.is_blank() {
-        return;
-    }
-    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
-    if let Some(i) = ip_selected_index() {
-        if let Some(old) = ips.get(i) {
-            let unchanged = old.addr == e.addr && old.mask == e.mask
-                && old.gateway == e.gateway && old.note == e.note;
-            if !unchanged {
-                ips[i] = e;
-            }
-            clear_ip_inputs();
-            return;
-        }
-    }
-    ips.push(e);
-    clear_ip_inputs();
-}
-
 /// 读设备级字段 + IP 草稿；名称必填，且至少要有一条 IP 地址。
 unsafe fn form_fields() -> Option<(String, String, String, String, Vec<IpEntry>)> {
-    harvest_ip_input();
+    // 正在编辑的单元格先落草稿，否则"边改边点保存"会丢最后一格
+    commit_cell_edit();
     let site = get_edit(IDC_SITE).trim().to_string();
     let cat = get_edit(IDC_CAT).trim().to_string();
     let name = get_edit(IDC_NAME).trim().to_string();
     let model = get_edit(IDC_MODEL).trim().to_string();
-    let ips = (*std::ptr::addr_of!(FORM_IPS)).clone();
+    let ips: Vec<IpEntry> = (*std::ptr::addr_of!(FORM_IPS)).clone()
+        .into_iter().filter(|e| !e.is_blank()).collect();
     if name.is_empty() || !ips.iter().any(|e| !e.addr.is_empty()) {
         MessageBoxW(
             h(),
@@ -820,12 +915,9 @@ unsafe fn do_del() {
     log_line(&format!("地址备忘：已删除「{}」", name));
 }
 
-/// 复制/Ping 取哪个地址：正在输入的 > IP 列表选中行 > 草稿第一条 > 树里选中设备的第一条
+/// 复制/Ping 取哪个地址：IP 列表选中行 > 草稿第一条 > 树里选中设备的第一条
 unsafe fn chosen_addr() -> String {
-    let typed = get_edit(IDC_IP_ADDR).trim().to_string();
-    if !typed.is_empty() {
-        return typed;
-    }
+    commit_cell_edit();
     if let Some(i) = ip_selected_index() {
         if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
             if !e.addr.is_empty() {
@@ -899,8 +991,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 IDC_DEL => do_del(),
                 IDC_COPY => do_copy(),
                 IDC_PING => do_ping(),
-                IDC_IP_ADD => do_ip_add(),
-                IDC_IP_UPD => do_ip_update(),
                 IDC_IP_DEL => do_ip_del(),
                 IDC_CLOSE => {
                     DestroyWindow(hwnd);
@@ -917,20 +1007,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let id = (*nm).idFrom as i32;
             let code = (*nm).code;
             if id == IDC_IPLIST {
-                // 单击 IP 行 → 填进下方输入框，直接改备注再点"更新 IP"
-                if code == LVN_ITEMCHANGED && !*std::ptr::addr_of!(IP_SYNC) {
-                    if let Some(i) = ip_selected_index() {
-                        IP_SEL = i;
-                        fill_ip_inputs(i);
+                if code == NM_DBLCLK {
+                    // 双击单元格 → 原地编辑；双击列表空白处 → 追加一行并直接开编
+                    let nmia = lp as *const NMITEMACTIVATE;
+                    if nmia.is_null() {
+                        return 0;
                     }
-                } else if code == NM_DBLCLK {
-                    if let Some(i) = ip_selected_index() {
-                        if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
-                            if !e.addr.is_empty() {
-                                set_clipboard(hwnd, &e.addr);
-                                log_line(&format!("地址备忘：已复制 {}", e.addr));
-                            }
-                        }
+                    let row = (*nmia).iItem;
+                    let col = (*nmia).iSubItem;
+                    if row < 0 {
+                        append_blank_ip();
+                    } else {
+                        let c = if col < 0 { 0 } else { (col as usize).min(3) };
+                        begin_cell_edit(row as usize, c);
                     }
                 }
             } else if id == IDC_LIST {
@@ -964,6 +1053,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            // 编辑框是 ListView 的子窗口，会随父窗口一起销毁；
+            // 这里必须把静态句柄清掉，否则下次打开窗口会拿悬空句柄去提交。
+            cancel_cell_edit();
+            CELL_EDIT = None;
             W = None;
             0
         }
@@ -1007,7 +1100,7 @@ unsafe fn build(hwnd: HWND) {
     ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 648, 240, 262, 24, IDC_MODEL);
     set_cue_in(hwnd, IDC_MODEL, "RXM 1800 / S7706…");
 
-    ctl_in(hwnd, "STATIC", "IP 列表：单击载入下方修改，双击复制该行地址", 0, 0, 10, 272, 400, 18, -1);
+    ctl_in(hwnd, "STATIC", "IP 列表：双击单元格直接修改，双击下方空白处新增一行；选中后点「删除 IP」移除", 0, 0, 10, 272, 640, 18, -1);
     let lv = ctl_in(
         hwnd,
         "SysListView32",
@@ -1017,7 +1110,7 @@ unsafe fn build(hwnd: HWND) {
         10,
         292,
         CW - 20,
-        128,
+        150,
         IDC_IPLIST,
     );
     for (i, (name, cx)) in [("IP / 域名", 180), ("掩码", 140), ("网关", 180), ("备注", 390)].iter().enumerate() {
@@ -1036,27 +1129,14 @@ unsafe fn build(hwnd: HWND) {
         (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize,
     );
 
-    // IP 草稿输入行：不写标签，用占位提示省地方
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 10, 428, 175, 24, IDC_IP_ADDR);
-    set_cue_in(hwnd, IDC_IP_ADDR, "IP 地址 / 域名");
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 193, 428, 125, 24, IDC_IP_MASK);
-    set_cue_in(hwnd, IDC_IP_MASK, "掩码");
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 326, 428, 175, 24, IDC_IP_GW);
-    set_cue_in(hwnd, IDC_IP_GW, "网关");
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 509, 428, 290, 24, IDC_IP_NOTE);
-    set_cue_in(hwnd, IDC_IP_NOTE, "这条 IP 的备注，如：管理口");
-
-    btn_in(hwnd, 10, 458, 72, "添加 IP", IDC_IP_ADD);
-    btn_in(hwnd, 88, 458, 72, "更新 IP", IDC_IP_UPD);
-    btn_in(hwnd, 166, 458, 72, "删除 IP", IDC_IP_DEL);
-
-    btn_in(hwnd, 10, 492, 80, "新增设备", IDC_ADD);
-    btn_in(hwnd, 94, 492, 88, "保存修改", IDC_SAVE);
-    btn_in(hwnd, 186, 492, 104, "另存为新条目", IDC_SAVE_AS);
-    btn_in(hwnd, 294, 492, 80, "删除设备", IDC_DEL);
-    btn_in(hwnd, 378, 492, 72, "复制 IP", IDC_COPY);
-    btn_in(hwnd, 454, 492, 60, "Ping", IDC_PING);
-    btn_in(hwnd, CW - 90, 492, 80, "关闭", IDC_CLOSE);
+    btn_in(hwnd, 10, 456, 80, "新增设备", IDC_ADD);
+    btn_in(hwnd, 94, 456, 88, "保存修改", IDC_SAVE);
+    btn_in(hwnd, 186, 456, 104, "另存为新条目", IDC_SAVE_AS);
+    btn_in(hwnd, 294, 456, 80, "删除设备", IDC_DEL);
+    btn_in(hwnd, 378, 456, 80, "删除 IP", IDC_IP_DEL);
+    btn_in(hwnd, 462, 456, 72, "复制 IP", IDC_COPY);
+    btn_in(hwnd, 538, 456, 60, "Ping", IDC_PING);
+    btn_in(hwnd, CW - 90, 456, 80, "关闭", IDC_CLOSE);
 }
 
 const EN_CHANGE_CODE: u32 = 0x0300;
@@ -1221,6 +1301,31 @@ mod tests {
         assert_eq!(rows[0].ips[0].addr, "172.16.1.251");
         assert_eq!(rows[0].ips[0].note, "MCU");
         assert_eq!(rows[1].first_addr(), "ntp.aliyun.com");
+    }
+
+    #[test]
+    fn ip_cell_field_mapping_covers_four_columns() {
+        // 原地编辑靠 (行, 列) 定位字段，四列必须一一对上，错了会写串列
+        let mut e = IpEntry {
+            addr: "1.1.1.1".into(),
+            mask: "255.255.255.0".into(),
+            gateway: "1.1.1.254".into(),
+            note: "管理".into(),
+        };
+        assert_eq!(ip_field(&e, 0), "1.1.1.1");
+        assert_eq!(ip_field(&e, 1), "255.255.255.0");
+        assert_eq!(ip_field(&e, 2), "1.1.1.254");
+        assert_eq!(ip_field(&e, 3), "管理");
+        // 越界列按备注处理（双击通知偶尔给超界列，不能 panic）
+        assert_eq!(ip_field(&e, 9), "管理");
+
+        set_ip_field(&mut e, 0, "2.2.2.2".into());
+        set_ip_field(&mut e, 3, "业务".into());
+        assert_eq!(e.addr, "2.2.2.2");
+        assert_eq!(e.note, "业务");
+        // 改一列不能影响其它列
+        assert_eq!(e.mask, "255.255.255.0");
+        assert_eq!(e.gateway, "1.1.1.254");
     }
 
     #[test]
