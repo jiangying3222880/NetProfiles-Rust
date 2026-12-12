@@ -1,4 +1,4 @@
-//! 主窗口：分区布局 + 树 + 编辑区 + 工具 + 日志（与 C# 版 980x640 版式一致）
+//! 主窗口：分区布局 + 树 + 编辑区（含多 IP 列表）+ 工具 + 日志
 
 use crate::netinfo::{self};
 use crate::theme;
@@ -13,7 +13,11 @@ use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, SelectOb
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDFRAME, SS_ETCHEDVERT, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::{
-    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT, EM_REPLACESEL, EM_SETSEL,
+    BST_CHECKED, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT, EM_REPLACESEL,
+    EM_SETSEL, HDM_GETITEMRECT, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT,
+    LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE,
     NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
     TVGN_DROPHILITE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT, TVI_LAST, TVI_ROOT,
     TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT, TVM_GETITEMSTATE,
@@ -21,7 +25,9 @@ use windows_sys::Win32::UI::Controls::{
     TVN_BEGINDRAGW, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
     TVN_SELCHANGEDW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -90,10 +96,14 @@ const IDC_DEVMGR: i32 = 163;
 const IDC_LOG: i32 = 170;
 const IDC_TOGGLE: i32 = 180;
 const IDC_NICREF: i32 = 199; // 网卡下拉右侧的刷新按钮
+/// 「多 IP」勾选框 + 额外 IP 列表（一块网卡同时挂多个网段时用）
+const IDC_MULTI: i32 = 190;
+const IDC_IPLIST: i32 = 191;
+const IDC_IPDEL: i32 = 192;
 const APP_CLASS: &str = "NetProfilesRustWnd";
 const GROUP_FLAG: usize = 0x4000_0000;
 
-// ---------- 布局网格（客户区 980×640，窗口 996×679） ----------
+// ---------- 布局网格（客户区 980×770，窗口 996×809） ----------
 const CLIENT_W: i32 = 980;
 const PAD: i32 = 14;
 const GAP_X: i32 = 12;
@@ -113,6 +123,17 @@ const FIELD2_W: i32 = CLIENT_W - PAD - CX2;
 static mut LABELS: Vec<HWND> = Vec::new();
 /// 分组标题句柄（粗体主文字色）
 static mut TITLES: Vec<HWND> = Vec::new();
+
+// ---------- 多 IP 列表（一块网卡同时挂多个网段） ----------
+
+/// 「多 IP」列表的草稿：每行 (IP, 掩码)。点「保存修改」才落盘。
+static mut EXTRA_IPS: Vec<(String, String)> = Vec::new();
+/// 正在原地编辑的单元格编辑框（None = 没有在编辑）
+static mut CELL_EDIT: Option<HWND> = None;
+static mut CELL_ROW: usize = 0;
+static mut CELL_COL: usize = 0;
+/// 提交中标志：DestroyWindow 会触发 WM_KILLFOCUS，不加闸会重入再提交一次
+static mut CELL_COMMITTING: bool = false;
 
 /// 子网掩码是否合法。
 ///
@@ -167,7 +188,7 @@ pub fn create() -> HWND {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             996,
-            679,
+            809,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -178,7 +199,7 @@ pub fn create() -> HWND {
         }
         // Win11 圆角窗口（旧系统自动忽略）
         theme::round_corners(hwnd);
-        // 禁用最大化按钮 + 宽度锁死（布局为 980x640 绝对坐标）
+        // 禁用最大化按钮 + 宽度锁死（布局为 980x770 绝对坐标）
         let style = GetWindowLongW(hwnd, GWL_STYLE) & !(WS_MAXIMIZEBOX as i32);
         SetWindowLongW(hwnd, GWL_STYLE, style);
         // startMinimized：已用过且设了启动即托盘则不显示主窗（/shot 调试和首次运行仍显示）
@@ -271,7 +292,7 @@ unsafe fn build_controls() {
     button(bx, 9, bw, "设置", IDC_SETTINGS);
 
     separator(PAD, 40, CLIENT_W - PAD * 2, 1);
-    ctl("STATIC", "", SS_ETCHEDVERT, 0, RX - 6, 56, 1, 560, -1);
+    ctl("STATIC", "", SS_ETCHEDVERT, 0, RX - 6, 56, 1, 690, -1);
 
     // ===== 左列：配置列表 =====
     section_title(PAD, 54, LEFT_W, "配置列表（双击应用 • 右键更多）");
@@ -287,7 +308,7 @@ unsafe fn build_controls() {
         PAD,
         110,
         LEFT_W,
-        476,
+        606,
         IDC_TREE,
     );
     // 子类化：拖动分组时接管鼠标消息（树控件本身不支持拖放排序）
@@ -295,9 +316,9 @@ unsafe fn build_controls() {
     SetWindowLongPtrW(tree, GWLP_USERDATA, old);
 
     let lb_w = (LEFT_W - 2 * GAP_X) / 3;
-    button(PAD, 596, lb_w, "新建配置", IDC_NEW);
-    button(PAD + lb_w + GAP_X, 596, lb_w, "重命名", IDC_RENAME);
-    button(PAD + 2 * (lb_w + GAP_X), 596, LEFT_W - 2 * (lb_w + GAP_X), "删除配置", IDC_DEL);
+    button(PAD, 726, lb_w, "新建配置", IDC_NEW);
+    button(PAD + lb_w + GAP_X, 726, lb_w, "重命名", IDC_RENAME);
+    button(PAD + 2 * (lb_w + GAP_X), 726, LEFT_W - 2 * (lb_w + GAP_X), "删除配置", IDC_DEL);
 
     // ===== 右列：配置编辑 =====
     section_title(RX, 54, RW, "配置编辑");
@@ -320,11 +341,13 @@ unsafe fn build_controls() {
     ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 0, CX, 142, 180, 200, IDC_MODE);
     button(CX + 180 + GAP_X, 142, 100, "禁用网卡", IDC_TOGGLE);
 
-    // 第 4 行：IP / 掩码
-    label(RX, 180, LABEL_W, "IP 地址");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX, 176, FIELD_W, 25, IDC_IPS);
+    // 第 4 行：主 IP / 主掩码（单值）。同一网卡还要挂别的网段 → 勾下面的「多 IP」
+    label(RX, 180, LABEL_W, "主 IP");
+    let ip_ed = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX, 176, FIELD_W, 25, IDC_IPS);
+    crate::util::set_cue(ip_ed, "如 192.168.1.10");
     label(LX2, 180, LABEL_W, "掩码");
-    ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 176, FIELD2_W, 25, IDC_MASK);
+    let mask_ed = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 176, FIELD2_W, 25, IDC_MASK);
+    crate::util::set_cue(mask_ed, "如 255.255.255.0");
 
     // 第 5 行：网关 / DNS
     label(RX, 214, LABEL_W, "网关");
@@ -346,40 +369,95 @@ unsafe fn build_controls() {
         IDC_NOTE,
     );
 
+    // ===== 多 IP：一块网卡同时挂多个网段（管理网 + 业务网） =====
+    // 勾选后才启用下面的列表；列表只管 IP + 掩码，网关/DNS 仍走上面的主字段。
+    ctl(
+        "BUTTON",
+        "多 IP（同一网卡同时挂多个网段）",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        0,
+        RX,
+        296,
+        250,
+        24,
+        IDC_MULTI,
+    );
+    ctl(
+        "STATIC",
+        "双击单元格修改，双击空白处新增一行",
+        0,
+        0,
+        RX + 254,
+        300,
+        330,
+        18,
+        -1,
+    );
+    button(CX2 + FIELD2_W - 96, 294, 96, "删除 IP", IDC_IPDEL);
+    let lv = ctl(
+        "SysListView32",
+        "",
+        (LVS_REPORT | LVS_SINGLESEL | WS_TABSTOP) as u32,
+        WS_EX_CLIENTEDGE,
+        RX,
+        326,
+        RW,
+        104,
+        IDC_IPLIST,
+    );
+    for (i, (name, cx)) in [("IP 地址", 300), ("掩码", 300)].iter().enumerate() {
+        let mut col: LVCOLUMNW = zeroed();
+        col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
+        col.fmt = LVCFMT_LEFT;
+        col.cx = *cx;
+        let mut t = w(name);
+        col.pszText = t.as_mut_ptr();
+        SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);
+    }
+    SendMessageW(
+        lv,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize,
+    );
+    // 默认未勾选：列表与删除按钮先置灰
+    EnableWindow(lv, 0);
+    EnableWindow(GetDlgItem(ui().hwnd, IDC_IPDEL), 0);
+
     // 主操作：应用 / 保存为默认按钮，占用为次操作
-    primary_button(RX, 300, 92, "应用配置", IDC_APPLY);
-    primary_button(RX + 92 + GAP_X, 300, 92, "保存修改", IDC_SAVE);
-    button(RX + 2 * (92 + GAP_X), 300, 96, "查 IP 占用", IDC_PROBE);
-    button(RX + 2 * (92 + GAP_X) + 96 + GAP_X, 300, 96, "撤销上次", IDC_UNDO);
+    primary_button(RX, 444, 92, "应用配置", IDC_APPLY);
+    primary_button(RX + 92 + GAP_X, 444, 92, "保存修改", IDC_SAVE);
+    button(RX + 2 * (92 + GAP_X), 444, 96, "查 IP 占用", IDC_PROBE);
+    button(RX + 2 * (92 + GAP_X) + 96 + GAP_X, 444, 96, "撤销上次", IDC_UNDO);
 
     // ===== 快捷工具 =====
-    section_title(RX, 346, RW, "快捷工具");
-    button(RX, 370, 92, "掩码计算", IDC_MASKCALC);
-    button(RX + 102, 370, 92, "多 Ping", IDC_MULTIPING);
-    button(RX + 204, 370, 92, "Ping 网关", IDC_PINGGW);
-    button(RX + 306, 370, 92, "端口扫描", IDC_PORTSCAN);
-    button(RX + 408, 370, 100, "监控设备扫描", IDC_CAMFIND);
+    section_title(RX, 490, RW, "快捷工具");
+    button(RX, 514, 92, "掩码计算", IDC_MASKCALC);
+    button(RX + 102, 514, 92, "多 Ping", IDC_MULTIPING);
+    button(RX + 204, 514, 92, "Ping 网关", IDC_PINGGW);
+    button(RX + 306, 514, 92, "端口扫描", IDC_PORTSCAN);
+    button(RX + 408, 514, 100, "监控设备扫描", IDC_CAMFIND);
     // 第二排：现场排障三件套
-    button(RX, 404, 92, "路由跟踪", IDC_ROUTE);
-    button(RX + 102, 404, 96, "网络体检", IDC_CHECKUP);
-    button(RX + 204, 404, 96, "地址备忘", IDC_MEMO);
+    button(RX, 548, 92, "路由跟踪", IDC_ROUTE);
+    button(RX + 102, 548, 96, "网络体检", IDC_CHECKUP);
+    button(RX + 204, 548, 96, "地址备忘", IDC_MEMO);
 
     // ===== 系统位置 =====
-    section_title(RX, 442, RW, "系统位置");
-    button(RX, 466, 92, "网络连接", IDC_NCPA);
-    button(RX + 102, 466, 124, "网络和共享中心", IDC_SHARE);
-    button(RX + 236, 466, 92, "控制面板", IDC_CTRL);
-    button(RX + 338, 466, 92, "设备管理器", IDC_DEVMGR);
+    section_title(RX, 586, RW, "系统位置");
+    button(RX, 610, 92, "网络连接", IDC_NCPA);
+    button(RX + 102, 610, 124, "网络和共享中心", IDC_SHARE);
+    button(RX + 236, 610, 92, "控制面板", IDC_CTRL);
+    button(RX + 338, 610, 92, "设备管理器", IDC_DEVMGR);
 
     // ===== 运行日志 =====
-    section_title(RX, 502, RW, "运行日志");
+    section_title(RX, 646, RW, "运行日志");
     let log = ctl(
         "EDIT",
         "",
         ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
         WS_EX_CLIENTEDGE,
         RX,
-        524,
+        668,
         RW,
         70,
         IDC_LOG,
@@ -1417,11 +1495,19 @@ unsafe fn load_profile(i: usize) {
         }
     }
     SendMessageW(GetDlgItem(ui().hwnd, IDC_MODE), CB_SETCURSEL, if p.dhcp { 1 } else { 0 }, 0);
-    set_text(GetDlgItem(ui().hwnd, IDC_IPS), &p.ip_text());
-    set_text(GetDlgItem(ui().hwnd, IDC_MASK), &p.mask);
+    // 主 IP / 主掩码只放第一个；第二个起进「多 IP」列表
+    set_text(GetDlgItem(ui().hwnd, IDC_IPS), &p.main_ip());
+    set_text(GetDlgItem(ui().hwnd, IDC_MASK), &p.main_mask());
     set_text(GetDlgItem(ui().hwnd, IDC_GW), &p.gateway);
     set_text(GetDlgItem(ui().hwnd, IDC_DNS), &p.dns1);
     set_text(GetDlgItem(ui().hwnd, IDC_NOTE), &p.note);
+    // 多 IP：有额外 IP 就自动勾上并铺进列表，没有就取消勾选并清空
+    commit_cell_edit();
+    let extra = p.extra_ips();
+    let has_extra = !extra.is_empty();
+    *extras() = extra;
+    SendMessageW(GetDlgItem(ui().hwnd, IDC_MULTI), BM_SETCHECK, if has_extra { 1 } else { 0 }, 0);
+    refresh_ip_list();
     update_toggle_text();
     sync_mode_inputs(ui().hwnd);
 }
@@ -1432,10 +1518,17 @@ unsafe fn load_profile(i: usize) {
 unsafe fn sync_mode_inputs(hwnd: HWND) {
     let dhcp = SendMessageW(GetDlgItem(hwnd, IDC_MODE), CB_GETCURSEL, 0, 0) == 1;
     let en = if dhcp { 0 } else { 1 };
-    for id in [IDC_IPS, IDC_MASK, IDC_GW] {
+    for id in [IDC_IPS, IDC_MASK, IDC_GW, IDC_MULTI] {
         EnableWindow(GetDlgItem(hwnd, id), en);
     }
     EnableWindow(GetDlgItem(hwnd, IDC_DNS), 1);
+    // 多 IP 列表/删除按钮：DHCP 下整体置灰，否则跟勾选框走
+    if dhcp {
+        EnableWindow(GetDlgItem(hwnd, IDC_IPLIST), 0);
+        EnableWindow(GetDlgItem(hwnd, IDC_IPDEL), 0);
+    } else {
+        sync_multi_state();
+    }
 }
 
 unsafe fn update_toggle_text() {
@@ -1465,9 +1558,234 @@ unsafe fn update_toggle_text() {
     EnableWindow(btn, if present { 1 } else { 0 });
 }
 
+// ---------- 多 IP 列表：草稿 ↔ 列表控件 ----------
+
+fn extras() -> &'static mut Vec<(String, String)> {
+    unsafe { &mut *std::ptr::addr_of_mut!(EXTRA_IPS) }
+}
+
+/// 「多 IP」是否勾选
+unsafe fn multi_checked() -> bool {
+    SendMessageW(GetDlgItem(ui().hwnd, IDC_MULTI), BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+}
+
+/// 用草稿重建列表（两列：IP / 掩码）
+unsafe fn refresh_ip_list() {
+    // 重建会打乱控件，先把正在编辑的单元格收尾，否则丢掉刚敲的内容
+    commit_cell_edit();
+    let lv = GetDlgItem(ui().hwnd, IDC_IPLIST);
+    if lv.is_null() {
+        return;
+    }
+    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+    for (i, (ip, mask)) in extras().iter().enumerate() {
+        let mut it: LVITEMW = zeroed();
+        it.mask = (LVIF_TEXT | LVIF_PARAM) as u32;
+        it.iItem = i as i32;
+        it.lParam = i as isize;
+        let mut t0 = w(ip);
+        it.pszText = t0.as_mut_ptr();
+        let row = SendMessageW(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+        let mut t1 = w(mask);
+        let mut sub: LVITEMW = zeroed();
+        sub.mask = LVIF_TEXT as u32;
+        sub.iItem = row as i32;
+        sub.iSubItem = 1;
+        sub.pszText = t1.as_mut_ptr();
+        SendMessageW(lv, LVM_SETITEM, 0, &sub as *const _ as isize);
+    }
+}
+
+/// 勾选/取消「多 IP」：列表与删除按钮跟着启用/置灰。
+/// 取消勾选会清空草稿——不勾选却留着行，下次勾上会冒出用户以为已删掉的 IP。
+unsafe fn sync_multi_state() {
+    let on = multi_checked();
+    EnableWindow(GetDlgItem(ui().hwnd, IDC_IPLIST), if on { 1 } else { 0 });
+    EnableWindow(GetDlgItem(ui().hwnd, IDC_IPDEL), if on { 1 } else { 0 });
+    if !on {
+        extras().clear();
+        refresh_ip_list();
+    }
+}
+
+/// 单元格矩形（相对列表客户区）。LVM_GETITEMRECT 只给整行，
+/// 子项左右边界要靠表头控件的 HDM_GETITEMRECT 拿。
+unsafe fn cell_rect(lv: HWND, row: i32, col: i32) -> Option<(i32, i32, i32, i32)> {
+    let mut rc: RECT = zeroed();
+    rc.left = LVIR_BOUNDS as i32;
+    if SendMessageW(lv, LVM_GETITEMRECT, row as usize, &mut rc as *mut _ as isize) == 0 {
+        return None;
+    }
+    let hdr = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() {
+        return None;
+    }
+    let mut hr: RECT = zeroed();
+    if SendMessageW(hdr, HDM_GETITEMRECT, col as usize, &mut hr as *mut _ as isize) == 0 {
+        return None;
+    }
+    Some((hr.left, rc.top, hr.right, rc.bottom))
+}
+
+/// 在 (row, col) 上盖一个编辑框直接改这一格。提交：回车/Tab/失焦；取消：Esc。
+unsafe fn begin_cell_edit(row: usize, col: usize) {
+    let lv = GetDlgItem(ui().hwnd, IDC_IPLIST);
+    if lv.is_null() {
+        return;
+    }
+    commit_cell_edit();
+    let Some((ip, mask)) = extras().get(row).cloned() else {
+        return;
+    };
+    let text = if col == 0 { ip } else { mask };
+    let Some((l, t, r, b)) = cell_rect(lv, row as i32, col as i32) else {
+        return;
+    };
+    let hinst = GetModuleHandleW(null());
+    let ed = CreateWindowExW(
+        0,
+        w("EDIT").as_ptr(),
+        w(&text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+        l,
+        t,
+        (r - l).max(20),
+        (b - t).max(16),
+        lv,
+        std::ptr::null_mut(),
+        hinst,
+        null() as *const c_void,
+    );
+    if ed.is_null() {
+        return;
+    }
+    apply_font(ed, ui().font);
+    let old = SetWindowLongPtrW(ed, GWLP_WNDPROC, cell_edit_proc as *const () as isize);
+    SetWindowLongPtrW(ed, GWLP_USERDATA, old);
+    CELL_EDIT = Some(ed);
+    CELL_ROW = row;
+    CELL_COL = col;
+    SendMessageW(ed, EM_SETSEL, 0, -1isize);
+    SetFocus(ed);
+}
+
+/// 提交当前单元格编辑：写回草稿并收起编辑框
+unsafe fn commit_cell_edit() {
+    let Some(ed) = *std::ptr::addr_of!(CELL_EDIT) else {
+        return;
+    };
+    let row = CELL_ROW;
+    let col = CELL_COL;
+    // 先摘掉再销毁：DestroyWindow 会触发 WM_KILLFOCUS，不加闸会顺着回调再提交一次
+    CELL_COMMITTING = true;
+    CELL_EDIT = None;
+    let mut buf = vec![0u16; 256];
+    let n = SendMessageW(ed, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
+    let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+    if let Some(e) = extras().get_mut(row) {
+        if col == 0 {
+            e.0 = text;
+        } else {
+            e.1 = text;
+        }
+    }
+    DestroyWindow(ed);
+    CELL_COMMITTING = false;
+}
+
+/// 取消当前单元格编辑（Esc）：丢弃刚敲的内容
+unsafe fn cancel_cell_edit() {
+    let Some(ed) = *std::ptr::addr_of!(CELL_EDIT) else {
+        return;
+    };
+    CELL_COMMITTING = true;
+    CELL_EDIT = None;
+    DestroyWindow(ed);
+    CELL_COMMITTING = false;
+}
+
+/// 单元格编辑框的键盘处理：回车提交并下移一行，Tab 提交并右移一列，Esc 取消
+unsafe extern "system" fn cell_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let call = |h: HWND, m: u32, w: WPARAM, l: LPARAM| -> LRESULT { CallWindowProcW(std::mem::transmute(old), h, m, w, l) };
+    match msg {
+        // 主消息循环用 IsDialogMessageW 做对话框式焦点切换，Tab/回车/Esc 会先被它吃掉，
+        // 根本到不了这个编辑框。声明"这些键我自己处理"，它们才会真正送进来。
+        WM_GETDLGCODE => return (DLGC_WANTALLKEYS | DLGC_WANTTAB) as LRESULT,
+        WM_KEYDOWN => {
+            let vk = wp as u32;
+            if vk == VK_RETURN as u32 {
+                let row = CELL_ROW;
+                let col = CELL_COL;
+                commit_cell_edit();
+                refresh_ip_list();
+                // 回车：跳到下一行同一列；没有下一行就右移到掩码列接着填
+                if row + 1 < extras().len() {
+                    begin_cell_edit(row + 1, col);
+                } else if col == 0 {
+                    begin_cell_edit(row, 1);
+                }
+                return 0;
+            }
+            if vk == VK_TAB as u32 {
+                let row = CELL_ROW;
+                let col = CELL_COL;
+                commit_cell_edit();
+                refresh_ip_list();
+                if col == 0 {
+                    begin_cell_edit(row, 1);
+                } else if row + 1 < extras().len() {
+                    begin_cell_edit(row + 1, 0);
+                }
+                return 0;
+            }
+            if vk == VK_ESCAPE as u32 {
+                cancel_cell_edit();
+                refresh_ip_list();
+                return 0;
+            }
+        }
+        WM_KILLFOCUS => {
+            if !*std::ptr::addr_of!(CELL_COMMITTING) {
+                commit_cell_edit();
+                // 点别处 = 提交并把值刷回列表（和 Excel 一致）
+                refresh_ip_list();
+                return 0;
+            }
+        }
+        _ => {}
+    }
+    call(hwnd, msg, wp, lp)
+}
+
+/// 在列表末尾追加一条空 IP，并直接进入第一格编辑（双击空白处的效果）
+unsafe fn append_blank_ip() {
+    if !multi_checked() {
+        return;
+    }
+    commit_cell_edit();
+    extras().push((String::new(), String::new()));
+    refresh_ip_list();
+    let row = extras().len() - 1;
+    begin_cell_edit(row, 0);
+}
+
+/// 删除列表里选中的那一行
+unsafe fn do_ip_del() {
+    commit_cell_edit();
+    let lv = GetDlgItem(ui().hwnd, IDC_IPLIST);
+    let row = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32;
+    if row < 0 || row as usize >= extras().len() {
+        MessageBoxW(ui().hwnd, w("先在列表里选中一行。").as_ptr(), w("多 IP").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    extras().remove(row as usize);
+    refresh_ip_list();
+}
+
 /// 输入框 → 配置
 /// 把编辑区内容收集进任意 Profile（不动 id / dns2）
-unsafe fn collect_editor(p: &mut Profile) {
+unsafe fn collect_editor(p: &mut Profile) -> Result<(), String> {
     // 只取一次 ui()。
     // ui() 是从裸指针解引用出 &'static mut MainUi —— 编译器看不见它与
     // 第二次 ui() 拿到的是同一块内存。第二次调用会制造第二个 &mut，
@@ -1484,31 +1802,32 @@ unsafe fn collect_editor(p: &mut Profile) {
     p.name = get_text(GetDlgItem(u.hwnd, IDC_NAME));
     p.adapter = adapter_name();
     p.dhcp = SendMessageW(GetDlgItem(u.hwnd, IDC_MODE), CB_GETCURSEL, 0, 0) == 1;
-    let ip_text = get_text(GetDlgItem(u.hwnd, IDC_IPS));
-    p.ips = ip_text.split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    p.mask = get_text(GetDlgItem(u.hwnd, IDC_MASK));
+    // 主 IP / 主掩码 / 网关仍是单值；多 IP 走勾选框 + 列表，两者合成一份 ips/masks
+    let main_ip = get_text(GetDlgItem(u.hwnd, IDC_IPS));
+    let main_mask = get_text(GetDlgItem(u.hwnd, IDC_MASK));
+    let extra = if multi_checked() { extras().clone() } else { Vec::new() };
+    p.set_ip_plan(&main_ip, &main_mask, &extra);
     p.gateway = get_text(GetDlgItem(u.hwnd, IDC_GW));
     p.dns1 = get_text(GetDlgItem(u.hwnd, IDC_DNS));
     p.note = get_text(GetDlgItem(u.hwnd, IDC_NOTE));
+    Ok(())
 }
 
-unsafe fn read_profile(i: usize) {
+unsafe fn read_profile(i: usize) -> Result<(), String> {
     let mut p = Profile::default();
-    collect_editor(&mut p);
+    collect_editor(&mut p)?;
     // 编辑区没有这些字段，必须从原条目原样保留，否则一次"保存修改"就悄悄抹掉：
     // - id：网卡 GUID 绑定的 key，丢了绑定漂移
     // - dns2：第二 DNS 输入框不存在于编辑区
     // - lastUsed：最近使用时间（应用后显示/排序用）
-    // - masks：多 IP 的独立掩码（仅在 ips 未变时保留；改了 IP 就作废旧掩码，
-    //   否则旧掩码会按 index 错配到新 IP 上）
+    // masks 不在这里保留：掩码框现在能显示多值（mask_text），collect_editor 已按
+    // 框里的内容重建，再拿旧 masks 覆盖会把用户刚改的掩码冲掉。
     let old = &ui().store.data.profiles[i];
     p.id = old.id.clone();
     p.dns2 = old.dns2.clone();
     p.lastUsed = old.lastUsed.clone();
-    if p.ips == old.ips {
-        p.masks = old.masks.clone();
-    }
     ui().store.data.profiles[i] = p;
+    Ok(())
 }
 
 /// 编辑区是否填了足以自动新建配置的内容。
@@ -1540,7 +1859,7 @@ unsafe fn save_current() -> Result<(), String> {
                 }
                 let mut p = Profile::default();
                 p.id = Profile::new_id();
-                collect_editor(&mut p);
+                collect_editor(&mut p)?;
                 ui().store.data.profiles.push(p);
                 (ui().store.data.profiles.len() - 1, true)
             }
@@ -1558,19 +1877,16 @@ unsafe fn save_current() -> Result<(), String> {
     let (idx, as_new) = if !new_name.is_empty() && new_name != orig_name {
         let mut p = Profile::default();
         p.id = Profile::new_id();
-        collect_editor(&mut p);
-        // 另存为也应继承原条目的非编辑区字段，否则新建的那条 dns2/lastUsed/masks 全空
+        collect_editor(&mut p)?;
+        // 另存为也应继承原条目的非编辑区字段，否则新建的那条 dns2/lastUsed 全空
         // （先克隆出原条目，避免 push 后再借 ui() 造成别名 UB）
         let src = ui().store.data.profiles[i].clone();
         p.dns2 = src.dns2;
         p.lastUsed = src.lastUsed;
-        if p.ips == src.ips {
-            p.masks = src.masks;
-        }
         ui().store.data.profiles.push(p);
         (ui().store.data.profiles.len() - 1, true)
     } else {
-        read_profile(i);
+        read_profile(i)?;
         (i, false)
     };
     // 老配置可能没有 id（C# 早期版本写的）。补一个再保存：
@@ -1942,7 +2258,17 @@ unsafe fn apply_profile_prechecks_ok(idx: usize) -> bool {
         // 无条件回读会把编辑框里"另一条配置"的内容写进本条并保存——
         // 托盘应用配置 B 时编辑框里是配置 A，结果 A 的数据覆盖 B（已实测复现的严重 bug）。
         if ui().current == Some(idx) {
-            read_profile(idx);
+            // 回读失败（掩码与 IP 数量对不上）必须中止：拿旧数据去应用会让
+            // 用户以为改生效了，实际网卡上还是老配置。
+            if let Err(e) = read_profile(idx) {
+                MessageBoxW(
+                    ui().hwnd,
+                    w(&format!("配置内容有问题，已取消应用：\n\n{}", e)).as_ptr(),
+                    w("应用配置").as_ptr(),
+                    MB_ICONERROR,
+                );
+                return false;
+            }
         }
         let p = ui().store.data.profiles[idx].clone();
         let data_file = ui().store.data_file.clone();
@@ -1980,8 +2306,21 @@ unsafe fn apply_profile_prechecks_ok(idx: usize) -> bool {
                 errs.push(format!("IP 地址不合法: {}", ip));
             }
         }
-        if !p.dhcp && !mask_is_valid(&p.mask) {
-            errs.push(format!("子网掩码不合法: {}", p.mask));
+        if !p.dhcp {
+            // 逐条校验：多 IP 时每个 IP 可以有自己的掩码，只查 p.mask 会漏掉其余几条
+            let masks: Vec<&String> = if p.masks.len() == p.ips.len() {
+                p.masks.iter().collect()
+            } else {
+                vec![&p.mask]
+            };
+            for m in masks {
+                if !mask_is_valid(m) {
+                    errs.push(format!("子网掩码不合法: {}", m));
+                }
+            }
+            if !p.masks.is_empty() && p.masks.len() != p.ips.len() {
+                errs.push(format!("掩码 {} 个与 IP {} 个数量不一致", p.masks.len(), p.ips.len()));
+            }
         }
         if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
             errs.push(format!("网关不合法: {}", p.gateway));
@@ -2008,13 +2347,30 @@ unsafe fn apply_profile_prechecks_ok(idx: usize) -> bool {
             netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)).collect::<Vec<_>>();
         let dns_show = if dns_all.is_empty() { "无".to_string() } else { dns_all.join(" / ") };
         let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
+        // 多 IP 时逐条列出「IP / 掩码」，让用户一眼确认每个网段都对得上
+        let ip_lines = if p.ips.is_empty() {
+            "未设置 IP".to_string()
+        } else if p.ips.len() > 1 {
+            p.ips
+                .iter()
+                .enumerate()
+                .map(|(i, ip)| {
+                    let m = p.masks.get(i).map(|s| s.as_str()).unwrap_or(p.mask.as_str());
+                    format!("  {}. {} / {}", i + 1, ip, m)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            ip_sum.clone()
+        };
+        let mask_show = if p.ips.len() > 1 { "见上（逐条对应）".to_string() } else { p.mask.clone() };
         let detail = if p.dhcp {
             format!("获取方式: 自动获取（DHCP）\nDNS: {}", dns_show)
         } else {
             format!(
                 "获取方式: 手动指定（静态）\nIP: {}\n掩码: {}\n网关: {}\nDNS: {}",
-                ip_sum,
-                p.mask,
+                ip_lines,
+                mask_show,
                 if p.gateway.is_empty() { "无" } else { p.gateway.as_str() },
                 dns_show
             )
@@ -2494,6 +2850,15 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 sync_mode_inputs(hwnd);
                 return 0;
             }
+            // 「多 IP」勾选框：列表与删除按钮跟着启用/置灰；取消勾选清空草稿
+            if id == IDC_MULTI && code == BN_CLICKED as i32 {
+                sync_multi_state();
+                // 刚勾上且列表是空的：直接给一行并进入编辑，省得用户对着空列表发呆
+                if multi_checked() && extras().is_empty() {
+                    append_blank_ip();
+                }
+                return 0;
+            }
             // 网卡切换：联动"禁用/启用"按钮文案与可用状态。
             // 否则从启用的以太网切到已禁用的 WLAN，按钮还写"禁用网卡"，
             // 点下去实际执行启用——文案和动作相反。
@@ -2542,6 +2907,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 IDC_APPLY => apply_current(),
                 IDC_TOGGLE => do_toggle_nic(),
+                IDC_IPDEL => do_ip_del(),
                 IDC_NICREF => {
                     // 网卡下拉右侧的刷新按钮：只重读网卡列表，不动配置树
                     refresh_adapters();
@@ -2597,6 +2963,17 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let nm = lp as *const NMTREEVIEWW;
             if !nm.is_null() && (*nm).hdr.idFrom == IDC_TREE as usize {
                 on_tree_notify(nm)
+            } else if !nm.is_null() && (*nm).hdr.idFrom == IDC_IPLIST as usize && (*nm).hdr.code == NM_DBLCLK {
+                // 双击单元格 → 原地编辑；双击空白处（iItem = -1）→ 追加一行并直接编辑
+                let ia = lp as *const NMITEMACTIVATE;
+                let item = (*ia).iItem;
+                if item >= 0 {
+                    let col = if (*ia).iSubItem == 1 { 1 } else { 0 };
+                    begin_cell_edit(item as usize, col);
+                } else {
+                    append_blank_ip();
+                }
+                0
             } else {
                 0
             }

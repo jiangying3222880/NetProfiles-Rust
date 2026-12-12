@@ -2234,6 +2234,50 @@ mod tests {
         assert_eq!(calls[2], vec!["interface", "ip", "add", "address", "name=以太网", "192.168.1.11", "255.255.255.0"]);
     }
 
+    // ---------- 用例 4b：多 IP 各自独立掩码 ----------
+
+    #[test]
+    fn apply_multi_ip_uses_per_ip_masks() {
+        // 一块网卡同时挂两个网段（管理网 /24 + 业务网 /16），每个 IP 必须带自己的掩码，
+        // 否则第二个 IP 会套用第一个的掩码，网段算错。
+        let mut p = static_profile();
+        p.ips = vec!["192.168.1.10".into(), "10.0.0.5".into()];
+        p.mask = "255.255.255.0".into();
+        p.masks = vec!["255.255.255.0".into(), "255.255.0.0".into()];
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        let calls = fake.calls();
+        // 追加 IP 的命令必须带它自己的掩码，而不是主 IP 的
+        assert_eq!(
+            calls[2],
+            vec!["interface", "ip", "add", "address", "name=以太网", "10.0.0.5", "255.255.0.0"],
+            "追加 IP 必须使用自己那一条掩码：{:?}",
+            calls[2]
+        );
+    }
+
+    #[test]
+    fn apply_multi_ip_falls_back_to_shared_mask() {
+        // masks 为空（界面只填了一个掩码）→ 所有 IP 共用主掩码
+        let mut p = static_profile();
+        p.ips = vec!["192.168.1.10".into(), "192.168.1.11".into()];
+        p.mask = "255.255.255.0".into();
+        p.masks = Vec::new();
+        let fake = FakeNetsh::all_ok();
+        let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
+
+        assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
+        let calls = fake.calls();
+        assert_eq!(
+            calls[2],
+            vec!["interface", "ip", "add", "address", "name=以太网", "192.168.1.11", "255.255.255.0"],
+            "未填逐条掩码时应退回统一掩码：{:?}",
+            calls[2]
+        );
+    }
+
     // ---------- 用例 5：DNS 多值拆分 ----------
 
     #[test]

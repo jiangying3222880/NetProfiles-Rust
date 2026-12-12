@@ -295,6 +295,72 @@ impl Profile {
     pub fn ip_text(&self) -> String {
         self.ips.join(";")
     }
+
+    /// 主 IP（列表第一项）。编辑区"IP 地址"框只放这一个。
+    pub fn main_ip(&self) -> String {
+        self.first_ip()
+    }
+
+    /// 主掩码：逐条掩码的第一条优先，否则退回统一 `mask`。
+    pub fn main_mask(&self) -> String {
+        self.masks.first().filter(|m| !m.trim().is_empty()).cloned().unwrap_or_else(|| self.mask.clone())
+    }
+
+    /// 额外 IP（第二项起）——"多 IP"列表里显示的那些。
+    /// 每个额外 IP 必须有自己的掩码；缺失时用主掩码兜底，保证一一对应。
+    pub fn extra_ips(&self) -> Vec<(String, String)> {
+        self.ips
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, ip)| {
+                let m = self.masks.get(i).filter(|m| !m.trim().is_empty()).cloned().unwrap_or_else(|| self.mask.clone());
+                (ip.clone(), m)
+            })
+            .collect()
+    }
+
+    /// 掩码列文本（CSV 导出用）。
+    ///
+    /// 多 IP 且各自掩码不同 → 用 `;` 串起来与 IP 一一对应；
+    /// 只有一个掩码 → 就显示那一个，不带分号，避免出现孤零零的 `;`。
+    pub fn mask_text(&self) -> String {
+        if self.masks.len() > 1 && self.masks.len() == self.ips.len() {
+            self.masks.join(";")
+        } else {
+            self.mask.clone()
+        }
+    }
+
+    /// 由「主 IP/主掩码 + 额外 IP 列表」重建 `ips` / `masks` / `mask`。
+    ///
+    /// 额外 IP 里的空行直接丢掉——用户双击加了一行没填就保存，不该往 netsh 塞空 IP。
+    pub fn set_ip_plan(&mut self, main_ip: &str, main_mask: &str, extras: &[(String, String)]) {
+        let mut ips = Vec::new();
+        let mut masks = Vec::new();
+        let main_ip = main_ip.trim();
+        let main_mask = main_mask.trim();
+        if !main_ip.is_empty() {
+            ips.push(main_ip.to_string());
+            masks.push(main_mask.to_string());
+        }
+        for (ip, m) in extras {
+            let ip = ip.trim();
+            if ip.is_empty() {
+                continue;
+            }
+            ips.push(ip.to_string());
+            masks.push(if m.trim().is_empty() { main_mask.to_string() } else { m.trim().to_string() });
+        }
+        self.ips = ips;
+        self.masks = masks;
+        self.mask = main_mask.to_string();
+    }
+}
+
+/// 把 `;` / `；` 分隔的文本拆成去空白的非空列表（CSV 导入、备忘共用）
+pub fn split_list(text: &str) -> Vec<String> {
+    text.split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 #[allow(non_snake_case)]
@@ -2196,5 +2262,110 @@ mod tests {
         p.dhcp = true;
         p.mask = "".into();
         assert!(profile_content_valid(&p), "DHCP 配置不校验掩码");
+    }
+
+    // ---------- 一块网卡多 IP + 独立掩码 ----------
+
+    #[test]
+    fn split_list_handles_both_semicolons_and_blanks() {
+        assert_eq!(split_list("192.168.1.10;10.0.0.5"), vec!["192.168.1.10", "10.0.0.5"]);
+        // 中文分号（中文输入法下最容易打出来的那个）必须同样识别
+        assert_eq!(split_list("192.168.1.10；10.0.0.5"), vec!["192.168.1.10", "10.0.0.5"]);
+        // 空白项、前后空格都要清掉，不能留下空 IP 去喂 netsh
+        assert_eq!(split_list(" 192.168.1.10 ; ; 10.0.0.5 ;"), vec!["192.168.1.10", "10.0.0.5"]);
+        assert!(split_list("").is_empty());
+        assert!(split_list(" ; ； ").is_empty(), "只有分隔符等于没填");
+    }
+
+    #[test]
+    fn mask_text_shows_per_ip_masks_only_when_paired() {
+        let mut p = Profile::default();
+        p.ips = vec!["192.168.1.10".into(), "10.0.0.5".into()];
+        p.mask = "255.255.255.0".into();
+        // 没有逐条掩码 → 只显示统一掩码，界面不该出现孤零零的分号
+        assert_eq!(p.mask_text(), "255.255.255.0");
+
+        p.masks = vec!["255.255.255.0".into(), "255.0.0.0".into()];
+        assert_eq!(p.mask_text(), "255.255.255.0;255.0.0.0");
+
+        // masks 数量与 IP 对不上（旧数据 / 手工改坏）→ 退回统一掩码，不显示错配的串
+        p.masks = vec!["255.255.255.0".into()];
+        assert_eq!(p.mask_text(), "255.255.255.0");
+    }
+
+    #[test]
+    fn mask_text_single_ip_never_shows_separator() {
+        let mut p = Profile::default();
+        p.ips = vec!["192.168.1.10".into()];
+        p.mask = "255.255.255.0".into();
+        p.masks = vec!["255.255.255.0".into()];
+        assert_eq!(p.mask_text(), "255.255.255.0", "单 IP 不该显示成带分号的样子");
+    }
+
+    // ---------- 主 IP + 多 IP 列表（界面新方案） ----------
+
+    #[test]
+    fn set_ip_plan_keeps_main_first_and_pairs_masks() {
+        let mut p = Profile::default();
+        p.set_ip_plan(
+            "192.168.1.10",
+            "255.255.255.0",
+            &[("10.20.30.5".into(), "255.255.0.0".into()), ("172.16.0.9".into(), "255.255.255.128".into())],
+        );
+        assert_eq!(p.ips, vec!["192.168.1.10", "10.20.30.5", "172.16.0.9"]);
+        assert_eq!(p.masks, vec!["255.255.255.0", "255.255.0.0", "255.255.255.128"]);
+        assert_eq!(p.mask, "255.255.255.0", "统一 mask 存主掩码，供旧数据/执行层兜底");
+        assert_eq!(p.main_ip(), "192.168.1.10");
+        assert_eq!(p.main_mask(), "255.255.255.0");
+    }
+
+    #[test]
+    fn set_ip_plan_drops_blank_extra_rows() {
+        // 双击加了一行没填就保存：空行必须丢掉，不能往 netsh 塞空 IP
+        let mut p = Profile::default();
+        p.set_ip_plan("192.168.1.10", "255.255.255.0", &[("   ".into(), "255.255.0.0".into()), ("10.0.0.5".into(), "".into())]);
+        assert_eq!(p.ips, vec!["192.168.1.10", "10.0.0.5"]);
+        // 额外 IP 没填掩码 → 退回主掩码，保证 masks 与 ips 一一对应
+        assert_eq!(p.masks, vec!["255.255.255.0", "255.255.255.0"]);
+    }
+
+    #[test]
+    fn set_ip_plan_without_main_ip_keeps_only_extras() {
+        let mut p = Profile::default();
+        p.set_ip_plan("", "255.255.255.0", &[("10.0.0.5".into(), "255.255.0.0".into())]);
+        assert_eq!(p.ips, vec!["10.0.0.5"]);
+        assert_eq!(p.masks, vec!["255.255.0.0"]);
+    }
+
+    #[test]
+    fn extra_ips_round_trips_with_set_ip_plan() {
+        // 载入（extra_ips）→ 保存（set_ip_plan）不能改数据，界面来回切不能丢 IP
+        let mut p = Profile::default();
+        p.set_ip_plan("192.168.1.10", "255.255.255.0", &[("10.20.30.5".into(), "255.255.0.0".into())]);
+        let extras = p.extra_ips();
+        assert_eq!(extras, vec![("10.20.30.5".to_string(), "255.255.0.0".to_string())]);
+
+        let mut q = Profile::default();
+        q.set_ip_plan(&p.main_ip(), &p.main_mask(), &extras);
+        assert_eq!(q.ips, p.ips);
+        assert_eq!(q.masks, p.masks);
+    }
+
+    #[test]
+    fn extra_ips_falls_back_to_unified_mask_for_legacy_data() {
+        // 旧数据只有统一 mask、没有 masks：额外 IP 也要有掩码可显示
+        let mut p = Profile::default();
+        p.ips = vec!["192.168.1.10".into(), "10.0.0.5".into()];
+        p.mask = "255.255.255.0".into();
+        p.masks = Vec::new();
+        assert_eq!(p.extra_ips(), vec![("10.0.0.5".to_string(), "255.255.255.0".to_string())]);
+        assert_eq!(p.main_mask(), "255.255.255.0");
+    }
+
+    #[test]
+    fn extra_ips_is_empty_for_single_ip() {
+        let mut p = Profile::default();
+        p.set_ip_plan("192.168.1.10", "255.255.255.0", &[]);
+        assert!(p.extra_ips().is_empty(), "单 IP 不该在多 IP 列表里出现一行");
     }
 }

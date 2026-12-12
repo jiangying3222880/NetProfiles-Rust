@@ -21,12 +21,14 @@ pub fn profiles_to_csv(ps: &[Profile]) -> String {
     out.push_str("\r\n");
     for p in ps {
         let ip = p.ip_text();
+        // 多 IP 且各自掩码不同时，掩码列也用分号串起来（与 IP 一一对应）
+        let mask = p.mask_text();
         let cols = [
             p.group.as_str(),
             p.name.as_str(),
             p.adapter.as_str(),
             if p.dhcp { "" } else { ip.as_str() },
-            if p.dhcp { "" } else { p.mask.as_str() },
+            if p.dhcp { "" } else { mask.as_str() },
             if p.dhcp { "" } else { p.gateway.as_str() },
             p.dns1.as_str(),
             p.dns2.as_str(),
@@ -89,10 +91,22 @@ pub fn row_to_profile(r: &[String]) -> Option<Profile> {
     p.group = g(0);
     p.name = g(1);
     p.adapter = g(2);
-    p.ips = r[3].split([';', '；']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let ips = crate::store::split_list(&r[3]);
     // 掩码列为空时补默认值（与 C# 版 Profile.Mask 的初值 "255.255.255.0" 一致）：
     // 否则静态配置会带着空掩码进 netsh，应用时才炸。
-    p.mask = if g(4).is_empty() { "255.255.255.0".into() } else { g(4) };
+    // 掩码列支持分号多值（多 IP 各自掩码）；数量对不上就只取第一个当统一掩码，不阻断导入。
+    let masks = crate::store::split_list(&g(4));
+    p.ips = ips;
+    if !masks.is_empty() && masks.len() == p.ips.len() {
+        // 数量对得上 → 逐条对应
+        p.mask = masks[0].clone();
+        p.masks = masks;
+    } else {
+        // 没填或数量对不上 → 所有 IP 共用第一个掩码，masks 留空让执行层退回统一掩码。
+        // 绝不按 index 错配（会把 B 网段的掩码套到 A 网段的 IP 上）。
+        p.mask = masks.first().cloned().unwrap_or_else(|| "255.255.255.0".to_string());
+        p.masks = Vec::new();
+    }
     p.gateway = g(5);
     p.dns1 = g(6);
     p.dns2 = g(7);
@@ -209,5 +223,32 @@ mod tests {
         let p = row_to_profile(&rows[1]).expect("应能解析");
         assert_eq!(p.mask, "255.255.255.0", "掩码列留空必须补默认值");
         assert!(!p.dhcp);
+    }
+
+    /// 多 IP + 逐条掩码：导出再导入必须原样还原（每个 IP 保住自己的掩码）
+    #[test]
+    fn csv_roundtrip_keeps_per_ip_masks() {
+        let mut p = Profile::default();
+        p.name = "双网段".into();
+        p.adapter = "以太网".into();
+        p.ips = vec!["192.168.1.10".into(), "10.0.0.5".into()];
+        p.mask = "255.255.255.0".into();
+        p.masks = vec!["255.255.255.0".into(), "255.255.0.0".into()];
+
+        let csv = profiles_to_csv(&[p]);
+        let rows = parse_csv(&csv);
+        let back = row_to_profile(&rows[1]).expect("应能解析");
+        assert_eq!(back.ips, vec!["192.168.1.10".to_string(), "10.0.0.5".to_string()]);
+        assert_eq!(back.masks, vec!["255.255.255.0".to_string(), "255.255.0.0".to_string()], "逐条掩码必须完整还原");
+    }
+
+    /// 导入时掩码数量对不上：不能整行丢掉，退回第一个掩码给所有 IP 共用
+    #[test]
+    fn csv_mask_count_mismatch_falls_back_instead_of_dropping_row() {
+        let rows = parse_csv("分组,名称,网卡,IP,掩码,网关,DNS1,DNS2,备注\r\n组,名,以太网,192.168.1.10;10.0.0.5,255.255.255.0;255.255.0.0;255.0.0.0,,,,\r\n");
+        let p = row_to_profile(&rows[1]).expect("数量对不上也必须能导入");
+        assert_eq!(p.ips.len(), 2, "IP 不能因掩码错配而丢失");
+        assert_eq!(p.mask, "255.255.255.0");
+        assert!(p.masks.is_empty(), "错配时应退回统一掩码，而不是留下错位的 masks");
     }
 }
