@@ -307,6 +307,35 @@ unsafe fn fill_target_from_nic() {
     }
 }
 
+/// 下拉选中网卡的第一个 IPv4，转成 SendARP 的 SrcIp（网络字节序字节按主机数值解释，
+/// 与下面 DestIp 的 `from_ne_bytes` 同口径）。0 = 交给系统自动选源。
+///
+/// 之前下拉只用来填目标网段，真正发 ARP 时 SrcIp 仍传 0；多网卡（以太网 + WLAN +
+/// Tailscale）时系统按默认路由挑接口，会出现"明明选了网卡却扫不到该网段设备"。
+unsafe fn selected_nic_ip() -> u32 {
+    let combo = GetDlgItem(h(), IDC_NIC);
+    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    if idx < 0 {
+        return 0;
+    }
+    // 下拉项与 get_nics() 中"有 IP 的网卡"顺序一致（见 fill_nics）
+    let mut shown = 0isize;
+    for n in crate::netinfo::get_nics() {
+        if n.ips.is_empty() {
+            continue;
+        }
+        if shown != idx {
+            shown += 1;
+            continue;
+        }
+        return n.ips[0]
+            .parse::<Ipv4Addr>()
+            .map(|ip| u32::from_ne_bytes(ip.octets()))
+            .unwrap_or(0);
+    }
+    0
+}
+
 fn prefix_of(mask: &str) -> u32 {
     match mask.parse::<Ipv4Addr>() {
         Ok(m) => u32::from(m).count_ones(),
@@ -489,14 +518,25 @@ unsafe fn start() {
     }
     TOTAL_I.store(remote.len(), Ordering::SeqCst);
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETRANGE32, 0, remote.len() as isize);
+    let src_ip = selected_nic_ip();
+    let src_label = if src_ip == 0 {
+        "系统自动选路".to_string()
+    } else {
+        Ipv4Addr::from(src_ip.to_ne_bytes()).to_string()
+    };
+    set_stat(&format!(
+        "正在扫描 {} 个地址（{}），源地址 {}，结果实时显示，找到目标即可点停止。",
+        hosts.len(), label, src_label
+    ));
     let shared = Arc::new(remote);
     for _ in 0..WORKERS {
         let hosts = Arc::clone(&shared);
-        std::thread::spawn(move || worker(hosts));
+        let src = src_ip;
+        std::thread::spawn(move || worker(hosts, src));
     }
 }
 
-fn worker(hosts: Arc<Vec<[u8; 4]>>) {
+fn worker(hosts: Arc<Vec<[u8; 4]>>, src_ip: u32) {
     loop {
         if !RUNNING.load(Ordering::SeqCst) {
             return;
@@ -509,7 +549,7 @@ fn worker(hosts: Arc<Vec<[u8; 4]>>) {
         let dest = u32::from_ne_bytes(oct);
         let mut mac = [0u8; 8];
         let mut len: u32 = 6;
-        let rc = unsafe { SendARP(dest, 0, mac.as_mut_ptr() as *mut c_void, &mut len) };
+        let rc = unsafe { SendARP(dest, src_ip, mac.as_mut_ptr() as *mut c_void, &mut len) };
         if rc == 0 && len >= 6 {
             FOUND.lock().unwrap().push(Found {
                 vendor: vendor_of(&fmt_mac(&mac)).to_string(),

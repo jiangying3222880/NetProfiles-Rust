@@ -1279,14 +1279,18 @@ pub fn resolve_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     None
 }
 
-/// Ping 一个目标（IPv4 字面量或域名），返回三态结果。
-///
-/// 统一走 `icmp_ping`（`IcmpSendEcho`）—— 旧实现另起一套 `ping.exe` 子进程，
-/// 两套实现的判定口径不一样（子进程版靠文本里有没有 "TTL="，原生版看 ICMP 状态码），
-/// 会出现"多 Ping 说通、主界面说不通"的自相矛盾。现在只留原生这一套。
-///
-/// 超时固定 1000ms（与旧 `ping.exe -w 1000` 一致）。
+/// Ping 一个目标（IPv4 字面量或域名），返回三态结果。默认由系统选出口，
+/// 与 CMD ping 口径一致。需要钉死出口时用 [`ping_host_from`]。
 pub fn ping_host(host: &str, timeout_ms: u32) -> PingOutcome {
+    ping_host_from(host, timeout_ms, None)
+}
+
+/// 同 [`ping_host`]，但可指定本机 IPv4 源地址（多网卡现场锁定出口）。
+///
+/// 统一走系统 `ping.exe`：以前主界面用 IcmpSendEcho、多 Ping 用 ping.exe，
+/// 两套判定口径在 Tailscale 等多网卡机器上完全相反（一个说通一个说不通）。
+/// 现在全项目只有这一条 Ping 判定链路。
+pub fn ping_host_from(host: &str, timeout_ms: u32, src: Option<&str>) -> PingOutcome {
     let host = host.trim();
     if host.is_empty() {
         return PingOutcome::Unresolvable("目标为空".into());
@@ -1305,7 +1309,7 @@ pub fn ping_host(host: &str, timeout_ms: u32) -> PingOutcome {
             }
         },
     };
-    match icmp_ping(&ip, timeout_ms) {
+    match ping_cmd_src(&ip, timeout_ms, src) {
         Some(ms) => PingOutcome::Reachable(ms),
         None => PingOutcome::Unreachable,
     }
@@ -1439,6 +1443,36 @@ pub fn ping_cmd_src(ip: &str, timeout_ms: u32, src: Option<&str>) -> Option<u32>
 /// 对外统一的单次 Ping 入口。判定走系统 ping，与 CMD 一致。
 pub fn icmp_ping(ip: &str, timeout_ms: u32) -> Option<u32> {
     ping_cmd(ip, timeout_ms)
+}
+
+/// 找与目标同子网的本机 IPv4，作为探测该目标时应使用的源地址。
+///
+/// 用途：ping 只为把目标塞进 ARP 缓存，随后 `arp -a` 才能查到 MAC。
+/// 多网卡机器上若从默认路由（常是 WLAN / Tailscale）发包，目标不会出现在
+/// 目标网段那块网卡的 ARP 缓存里，于是"查 IP 占用"永远查不到——看起来像设备不在线。
+/// 找不到同网段网卡时返回 None，维持原来的系统自动选路。
+pub fn source_ip_for_target(target: &str) -> Option<String> {
+    let t = crate::tools::parse_ipv4(target)?;
+    for n in get_nics() {
+        if !n.up || n.disabled {
+            continue;
+        }
+        for (ip, mask) in n.ips.iter().zip(n.masks.iter()) {
+            let a = match crate::tools::parse_ipv4(ip) {
+                Some(v) => v,
+                None => continue,
+            };
+            let bits = match crate::tools::mask_to_bits(mask) {
+                Some(b) if b <= 32 => b,
+                _ => continue,
+            };
+            let netmask = if bits == 0 { 0u32 } else { u32::MAX << (32 - bits) };
+            if a & netmask == t & netmask {
+                return Some(ip.clone());
+            }
+        }
+    }
+    None
 }
 
 /// 单块网卡的一行摘要："192.168.1.5/24"

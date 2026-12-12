@@ -2197,10 +2197,11 @@ unsafe fn do_ping_gw() {
         MessageBoxW(ui().hwnd, w("当前配置没有填网关").as_ptr(), w("Ping 网关").as_ptr(), MB_ICONINFORMATION);
         return;
     }
-    // 网关可能是域名：ping_host 内部先解析成 IPv4 再 ping，
-    // 解析不了会单独给出提示（旧实现静默退回到 ping.exe 子进程，
-    // 两套实现的判定口径不一样，会出现"多 Ping 说通、主界面说不通"）。
-    let msg = match netinfo::ping_host(&gw, 1000) {
+    // 网关通常是当前配置那块网卡的同网段地址：多网卡机器上必须从那块网卡发包，
+    // 否则默认路由（WLAN / Tailscale）会把这个网关判成不可达。
+    // ping_host_from 内部仍会把域名解析成 IPv4，解析不了单独给提示。
+    let src = netinfo::source_ip_for_target(&gw);
+    let msg = match netinfo::ping_host_from(&gw, 1000, src.as_deref()) {
         netinfo::PingOutcome::Reachable(ms) => format!("网关 {} 可达，耗时 {} ms", gw, ms),
         netinfo::PingOutcome::Unreachable => format!("网关 {} 不可达", gw),
         netinfo::PingOutcome::Unresolvable(why) => format!(
@@ -2224,8 +2225,10 @@ unsafe fn do_probe() {
         return;
     }
     // 先 ping 一下把 IP 塞进 ARP 缓存（后面的 arp -a 才查得到）。
-    // 走原生 IcmpSendEcho：与"多 Ping"是同一套实现，判定口径一致。
-    let _ = netinfo::icmp_ping(&ip, 1000);
+    // 必须从目标同网段的网卡发包：多网卡机器上走默认路由（WLAN/Tailscale）时，
+    // 目标不会出现在目标网卡的 ARP 缓存里，arp -a 就永远查不到 MAC。
+    let src = netinfo::source_ip_for_target(&ip);
+    let _ = netinfo::ping_cmd_src(&ip, 1000, src.as_deref());
     // arp 必须用绝对路径（防同名 exe 劫持）；匹配按第一列精确比对，
     // 子串匹配会把 .1 命中到 .10/.1xx 行，还会命中"接口:"头部行
     let out = std::process::Command::new(crate::netinfo::sys_exe("arp.exe"))

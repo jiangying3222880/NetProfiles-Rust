@@ -570,7 +570,9 @@ unsafe fn do_ping() {
     }
     let hwnd = h() as usize;
     std::thread::spawn(move || {
-        let out = crate::netinfo::ping_host(&addr, 1200);
+        // 备忘里多是某单位的设备地址：从同网段网卡发包，别让 Tailscale/默认路由抢出口
+        let src = crate::netinfo::source_ip_for_target(&addr);
+        let out = crate::netinfo::ping_host_from(&addr, 1200, src.as_deref());
         let text = match out {
             crate::netinfo::PingOutcome::Reachable(ms) => format!("{} 可达，延迟 {} ms", addr, ms),
             crate::netinfo::PingOutcome::Unresolvable(e) => format!("{} 无法解析：{}", addr, e),
