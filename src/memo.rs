@@ -18,6 +18,10 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
+    LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_GETITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVN_ITEMCHANGED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL,
     NM_DBLCLK, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM,
     TVIF_TEXT, TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM,
     TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM,
@@ -27,16 +31,16 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const CW: i32 = 780;
-const CH: i32 = 448;
+const CW: i32 = 920;
+const CH: i32 = 540;
 
+// 设备级控件
 const IDC_SEARCH: i32 = 10;
 const IDC_LIST: i32 = 11;
 const IDC_SITE: i32 = 22;
 const IDC_CAT: i32 = 12;
 const IDC_NAME: i32 = 13;
-const IDC_ADDR: i32 = 14;
-const IDC_NOTE: i32 = 15;
+const IDC_MODEL: i32 = 24;
 const IDC_ADD: i32 = 16;
 const IDC_SAVE: i32 = 17;
 /// 基于当前表单另建一条（原条目不动）——现场同一单位很多相近设备，
@@ -47,10 +51,41 @@ const IDC_COPY: i32 = 19;
 const IDC_PING: i32 = 20;
 const IDC_CLOSE: i32 = 21;
 
+// IP 条目级控件：一台设备可挂多条 IP，每条自带掩码/网关/备注
+const IDC_IPLIST: i32 = 25;
+const IDC_IP_ADDR: i32 = 26;
+const IDC_IP_MASK: i32 = 27;
+const IDC_IP_GW: i32 = 28;
+const IDC_IP_NOTE: i32 = 29;
+const IDC_IP_ADD: i32 = 30;
+const IDC_IP_UPD: i32 = 31;
+const IDC_IP_DEL: i32 = 32;
+
 /// ping 结果回传消息（后台线程 → UI 线程）
 const WM_PING_DONE: u32 = WM_APP + 1;
 
-/// 一条备忘
+/// 一条 IP 记录：一台设备可以有多条，每条自带掩码、网关和备注。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IpEntry {
+    /// IP、域名、URL 都放这里
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub mask: String,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl IpEntry {
+    fn is_blank(&self) -> bool {
+        self.addr.trim().is_empty() && self.mask.trim().is_empty()
+            && self.gateway.trim().is_empty() && self.note.trim().is_empty()
+    }
+}
+
+/// 一条备忘 = 一台设备（或一处服务），下面挂 N 条 IP。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Memo {
     #[serde(default)]
@@ -61,27 +96,72 @@ pub struct Memo {
     /// 分类：NTP / DNS / 设备 / 平台 / 其它（自由文本，可输入新分类）
     #[serde(default)]
     pub category: String,
+    /// 设备名称
     #[serde(default)]
     pub name: String,
-    /// 地址：IP、域名、URL 都放这里
+    /// 设备型号
     #[serde(default)]
-    pub addr: String,
+    pub model: String,
     #[serde(default)]
-    pub note: String,
+    pub ips: Vec<IpEntry>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+impl Memo {
+    /// 托盘悬停/结果弹框只需要一个代表地址：取第一条非空 IP。
+    /// 没有 IP 时返回空串，调用方据此跳过该条。
+    pub fn first_addr(&self) -> &str {
+        self.ips.iter().find(|e| !e.addr.trim().is_empty())
+            .map(|e| e.addr.trim()).unwrap_or("")
+    }
+}
+
+/// 兼容层：能同时读旧格式（顶层 addr/note）和新格式（ips 数组）。
+/// 新写入只用 Memo，不再写 addr/note，但老 memo.json 不会因为升级而丢数据。
+#[derive(Default, Deserialize)]
+struct LegacyMemo {
+    #[serde(default)] id: String,
+    #[serde(default)] site: String,
+    #[serde(default)] category: String,
+    #[serde(default)] name: String,
+    #[serde(default)] addr: String,
+    #[serde(default)] note: String,
+    #[serde(default)] model: String,
+    #[serde(default)] ips: Vec<IpEntry>,
+}
+
+impl From<LegacyMemo> for Memo {
+    fn from(x: LegacyMemo) -> Self {
+        let ips = if x.ips.is_empty() {
+            if x.addr.trim().is_empty() && x.note.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![IpEntry { addr: x.addr, note: x.note, ..Default::default() }]
+            }
+        } else {
+            x.ips
+        };
+        Memo { id: x.id, site: x.site, category: x.category, name: x.name, model: x.model, ips }
+    }
+}
+
+#[derive(Default, Deserialize)]
 struct MemoFile {
     #[serde(default)]
     schema: u32,
     #[serde(default)]
-    memos: Vec<Memo>,
+    memos: Vec<LegacyMemo>,
 }
 
 static mut W: Option<HWND> = None;
 static mut MEMOS: Vec<Memo> = Vec::new();
 /// 当前编辑的是第几条（usize::MAX = 新建）
 static mut SEL: usize = usize::MAX;
+/// 当前表单正在编辑的 IP 草稿（点"保存修改"才落盘）
+static mut FORM_IPS: Vec<IpEntry> = Vec::new();
+/// IP 列表里选中的行
+static mut IP_SEL: usize = usize::MAX;
+/// 重建 IP 列表时抑制"选中变化 → 回填输入框"，否则会吞掉正在输入的内容
+static mut IP_SYNC: bool = false;
 static mut FILTER: String = String::new();
 /// 备忘缓存：托盘悬停要频繁取，不能每次都读盘。窗口保存时置空失效。
 static mut CACHE: Option<Vec<Memo>> = None;
@@ -179,18 +259,23 @@ fn defaults() -> Vec<Memo> {
         site: String::new(),
         category: cat.to_string(),
         name: name.to_string(),
-        addr: addr.to_string(),
-        note: note.to_string(),
+        model: String::new(),
+        ips: vec![IpEntry { addr: addr.to_string(), note: note.to_string(), ..Default::default() }],
     };
-    vec![
+    let mut v = vec![
         mk("NTP", "阿里云 NTP", "ntp.aliyun.com", "公网可用，国内延迟低"),
         mk("NTP", "腾讯云 NTP", "time.cloud.tencent.com", "公网可用"),
         mk("NTP", "国家授时中心", "ntp.ntsc.ac.cn", "中科院国家授时中心"),
         mk("NTP", "Windows 默认", "time.windows.com", "系统自带，偶尔不稳"),
-        mk("DNS", "阿里 DNS", "223.5.5.5", "备用 223.6.6.6"),
-        mk("DNS", "腾讯 DNS", "119.29.29.29", "备用 182.254.116.116"),
-        mk("DNS", "114 DNS", "114.114.114.114", "备用 114.114.115.115"),
-    ]
+        mk("DNS", "阿里 DNS", "223.5.5.5", "主用"),
+        mk("DNS", "腾讯 DNS", "119.29.29.29", "公网 DNS"),
+        mk("DNS", "114 DNS", "114.114.114.114", "公网 DNS"),
+    ];
+    // 预置一条"多 IP"示例，打开就能看懂一台设备怎么挂多个地址
+    if let Some(m) = v.iter_mut().find(|m| m.name == "阿里 DNS") {
+        m.ips.push(IpEntry { addr: "223.6.6.6".into(), note: "备用".into(), ..Default::default() });
+    }
+    v
 }
 
 fn load() -> Vec<Memo> {
@@ -201,9 +286,14 @@ fn load() -> Vec<Memo> {
         return v;
     }
     match std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<MemoFile>(&b).ok()) {
-        Some(mut mf) => {
-            mf.memos.retain(|m| !m.name.trim().is_empty() || !m.addr.trim().is_empty());
-            mf.memos
+        Some(mf) => {
+            // 旧格式（顶层 addr/note）在这里统一转成一条 IpEntry；
+            // 空白 IP 行直接丢掉，避免升级后界面里出现一堆空行。
+            mf.memos.into_iter()
+                .map(Memo::from)
+                .filter(|m| !m.name.trim().is_empty() || !m.ips.is_empty())
+                .map(|mut m| { m.ips.retain(|e| !e.is_blank()); m })
+                .collect()
         }
         None => {
             // 损坏：留证据再重建，绝不静默覆盖用户数据
@@ -216,7 +306,7 @@ fn load() -> Vec<Memo> {
 }
 
 fn save_to(path: &std::path::Path, memos: &[Memo]) -> Result<(), String> {
-    let body = serde_json::json!({ "schema": 1, "memos": memos });
+    let body = serde_json::json!({ "schema": 2, "memos": memos });
     let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
     crate::store::atomic_write(path, text.as_bytes())
 }
@@ -234,11 +324,19 @@ fn matches(m: &Memo, q: &str) -> bool {
         return true;
     }
     let q = q.to_lowercase();
-    m.site.to_lowercase().contains(&q)
+    if m.site.to_lowercase().contains(&q)
         || m.category.to_lowercase().contains(&q)
         || m.name.to_lowercase().contains(&q)
-        || m.addr.to_lowercase().contains(&q)
-        || m.note.to_lowercase().contains(&q)
+        || m.model.to_lowercase().contains(&q)
+    {
+        return true;
+    }
+    m.ips.iter().any(|e| {
+        e.addr.to_lowercase().contains(&q)
+            || e.mask.to_lowercase().contains(&q)
+            || e.gateway.to_lowercase().contains(&q)
+            || e.note.to_lowercase().contains(&q)
+    })
 }
 
 unsafe fn insert_tree_item(tv: HWND, parent: HWND, text: &str, param: usize) -> HWND {
@@ -314,10 +412,11 @@ unsafe fn refresh_tree() {
             let cnode = insert_tree_item(tv, root, &format!("{}（{}）", cat, kids.len()), NODE_GROUP);
             for i in kids {
                 let m = &memos[*i];
-                let text = if m.addr.trim().is_empty() {
-                    m.name.clone()
-                } else {
-                    format!("{}  —  {}", m.name, m.addr)
+                let text = match (m.first_addr(), m.ips.len()) {
+                    ("", _) => m.name.clone(),
+                    (a, 1) => format!("{}  —  {}", m.name, a),
+                    // 多 IP 时给出数量提示，避免在树上看不出这台设备还有别的地址
+                    (a, n) => format!("{}  —  {}  (+{} IP)", m.name, a, n - 1),
                 };
                 insert_tree_item(tv, cnode, &text, *i);
             }
@@ -435,9 +534,11 @@ unsafe fn fill_form(i: usize) {
             set_edit(IDC_SITE, &m.site);
             set_edit(IDC_CAT, &m.category);
             set_edit(IDC_NAME, &m.name);
-            set_edit(IDC_ADDR, &m.addr);
-            set_edit(IDC_NOTE, &m.note);
+            set_edit(IDC_MODEL, &m.model);
+            FORM_IPS = m.ips.clone();
             SEL = i;
+            clear_ip_inputs();
+            refresh_ip_list();
         }
         None => clear_form(),
     }
@@ -454,26 +555,184 @@ unsafe fn blank_form() {
     set_edit(IDC_SITE, "");
     set_edit(IDC_CAT, "");
     set_edit(IDC_NAME, "");
-    set_edit(IDC_ADDR, "");
-    set_edit(IDC_NOTE, "");
+    set_edit(IDC_MODEL, "");
+    FORM_IPS.clear();
+    IP_SEL = usize::MAX;
+    clear_ip_inputs();
+    refresh_ip_list();
+}
+
+unsafe fn clear_ip_inputs() {
+    set_edit(IDC_IP_ADDR, "");
+    set_edit(IDC_IP_MASK, "");
+    set_edit(IDC_IP_GW, "");
+    set_edit(IDC_IP_NOTE, "");
+}
+
+/// 把某条 IP 填进下方输入框，方便直接改备注再点"更新 IP"
+unsafe fn fill_ip_inputs(i: usize) {
+    if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
+        set_edit(IDC_IP_ADDR, &e.addr);
+        set_edit(IDC_IP_MASK, &e.mask);
+        set_edit(IDC_IP_GW, &e.gateway);
+        set_edit(IDC_IP_NOTE, &e.note);
+    }
+}
+
+unsafe fn ip_form_entry() -> IpEntry {
+    IpEntry {
+        addr: get_edit(IDC_IP_ADDR).trim().to_string(),
+        mask: get_edit(IDC_IP_MASK).trim().to_string(),
+        gateway: get_edit(IDC_IP_GW).trim().to_string(),
+        note: get_edit(IDC_IP_NOTE).trim().to_string(),
+    }
+}
+
+unsafe fn ip_selected_index() -> Option<usize> {
+    let lv = GetDlgItem(h(), IDC_IPLIST);
+    if lv.is_null() {
+        return None;
+    }
+    let row = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32;
+    if row < 0 {
+        return None;
+    }
+    let mut it: LVITEMW = zeroed();
+    it.mask = LVIF_PARAM as u32;
+    it.iItem = row;
+    if SendMessageW(lv, LVM_GETITEMW, 0, &mut it as *mut _ as isize) == 0 {
+        return None;
+    }
+    let i = it.lParam as usize;
+    if i < (*std::ptr::addr_of!(FORM_IPS)).len() { Some(i) } else { None }
+}
+
+/// 用 FORM_IPS 重建 IP 列表（IP / 掩码 / 网关 / 备注 四列）
+unsafe fn refresh_ip_list() {
+    let lv = GetDlgItem(h(), IDC_IPLIST);
+    if lv.is_null() {
+        return;
+    }
+    IP_SYNC = true;
+    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+    let ips = &*std::ptr::addr_of!(FORM_IPS);
+    for (i, e) in ips.iter().enumerate() {
+        let mut it: LVITEMW = zeroed();
+        it.mask = (LVIF_TEXT | LVIF_PARAM) as u32;
+        it.iItem = i as i32;
+        it.lParam = i as isize;
+        let mut t0 = w(&e.addr);
+        it.pszText = t0.as_mut_ptr();
+        let row = SendMessageW(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+        for (c, text) in [&e.mask, &e.gateway, &e.note].iter().enumerate() {
+            let mut t = w(text);
+            let mut sub: LVITEMW = zeroed();
+            sub.mask = LVIF_TEXT as u32;
+            sub.iItem = row as i32;
+            sub.iSubItem = (c + 1) as i32;
+            sub.pszText = t.as_mut_ptr();
+            SendMessageW(lv, LVM_SETITEM, 0, &sub as *const _ as isize);
+        }
+    }
+    IP_SEL = usize::MAX;
+    IP_SYNC = false;
+}
+
+/// 下方输入框 → 追加一条 IP
+unsafe fn do_ip_add() {
+    let e = ip_form_entry();
+    if e.is_blank() {
+        MessageBoxW(h(), w("至少填一个 IP 地址。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
+    ips.push(e);
+    clear_ip_inputs();
+    refresh_ip_list();
+}
+
+/// 下方输入框 → 覆盖当前选中的 IP（现场改备注最常用）
+unsafe fn do_ip_update() {
+    let Some(i) = ip_selected_index() else {
+        MessageBoxW(h(), w("先在 IP 列表里选中一行。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+        return;
+    };
+    let e = ip_form_entry();
+    if e.is_blank() {
+        MessageBoxW(h(), w("至少填一个 IP 地址。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+        return;
+    }
+    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
+    if i < ips.len() {
+        ips[i] = e;
+        refresh_ip_list();
+    }
+}
+
+unsafe fn do_ip_del() {
+    let Some(i) = ip_selected_index() else {
+        MessageBoxW(h(), w("先在 IP 列表里选中一行。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+        return;
+    };
+    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
+    if i < ips.len() {
+        ips.remove(i);
+    }
+    clear_ip_inputs();
+    refresh_ip_list();
 }
 
 unsafe fn do_add() {
     clear_form();
 }
 
-/// 读表单五个字段；名称和地址必填，否则提示并返回 None
-unsafe fn form_fields() -> Option<(String, String, String, String, String)> {
+/// 保存前把"下方输入框里还没点添加"的内容收进草稿：
+/// - 选中了某行且内容有变 → 更新该行
+/// - 没选中行 → 追加新行
+/// - 选中但一字未改（只是点开看） → 跳过，避免重复
+unsafe fn harvest_ip_input() {
+    let e = ip_form_entry();
+    if e.is_blank() {
+        return;
+    }
+    let ips = &mut *std::ptr::addr_of_mut!(FORM_IPS);
+    if let Some(i) = ip_selected_index() {
+        if let Some(old) = ips.get(i) {
+            let unchanged = old.addr == e.addr && old.mask == e.mask
+                && old.gateway == e.gateway && old.note == e.note;
+            if !unchanged {
+                ips[i] = e;
+            }
+            clear_ip_inputs();
+            return;
+        }
+    }
+    ips.push(e);
+    clear_ip_inputs();
+}
+
+/// 读设备级字段 + IP 草稿；名称必填，且至少要有一条 IP 地址。
+unsafe fn form_fields() -> Option<(String, String, String, String, Vec<IpEntry>)> {
+    harvest_ip_input();
     let site = get_edit(IDC_SITE).trim().to_string();
     let cat = get_edit(IDC_CAT).trim().to_string();
     let name = get_edit(IDC_NAME).trim().to_string();
-    let addr = get_edit(IDC_ADDR).trim().to_string();
-    let note = get_edit(IDC_NOTE).trim().to_string();
-    if name.is_empty() || addr.is_empty() {
-        MessageBoxW(h(), w("名称和地址不能为空。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
+    let model = get_edit(IDC_MODEL).trim().to_string();
+    let ips = (*std::ptr::addr_of!(FORM_IPS)).clone();
+    if name.is_empty() || !ips.iter().any(|e| !e.addr.is_empty()) {
+        MessageBoxW(
+            h(),
+            w("设备名称和至少一个 IP 地址不能为空。").as_ptr(),
+            w("地址备忘").as_ptr(),
+            MB_ICONINFORMATION,
+        );
         return None;
     }
-    Some((site, cat, name, addr, note))
+    Some((site, cat, name, model, ips))
+}
+
+fn make_memo(site: String, cat: String, name: String, model: String, ips: Vec<IpEntry>) -> Memo {
+    Memo { id: format!("m{}", now_stamp()), site, category: cat, name, model, ips }
 }
 
 /// 保存后的公共收尾：落盘、失效缓存、重建树、选中刚写的那条
@@ -485,39 +744,53 @@ unsafe fn save_common(idx: usize, action: &str) {
     log_line(&format!("地址备忘：{}", action));
 }
 
+/// 纯判定：表里的设备名和原条目名不一致 → 当成新设备，绝不能覆盖原条目。
+/// SEL 无效（点过"新增"）时也一律新增。
+fn should_create_new(original_name: Option<&str>, form_name: &str) -> bool {
+    match original_name {
+        None => true,
+        Some(s) => s.trim() != form_name.trim(),
+    }
+}
+
 unsafe fn do_save() {
-    let Some((site, cat, name, addr, note)) = form_fields() else {
+    let Some((site, cat, name, model, ips)) = form_fields() else {
         return;
     };
     let memos = &mut *std::ptr::addr_of_mut!(MEMOS);
-    let idx = if SEL == usize::MAX || SEL >= memos.len() {
-        memos.push(Memo { id: format!("m{}", now_stamp()), site, category: cat, name, addr, note });
+    let original = if SEL < memos.len() { Some(memos[SEL].name.clone()) } else { None };
+    let create = should_create_new(original.as_deref(), &name);
+    let idx = if create {
+        memos.push(make_memo(site, cat, name.clone(), model, ips));
         memos.len() - 1
     } else {
         let m = &mut memos[SEL];
         m.site = site;
         m.category = cat;
-        m.name = name;
-        m.addr = addr;
-        m.note = note;
+        m.model = model;
+        m.ips = ips;
         SEL
     };
     SEL = idx;
-    save_common(idx, "已保存");
+    let action = if create {
+        format!("设备名改为「{}」，已自动新增条目（原条目保留）", name)
+    } else {
+        "已保存".to_string()
+    };
+    save_common(idx, &action);
 }
 
 /// 另存为：不管当前选中哪条，都把表单内容写成**新条目**，原条目一个字不动。
 /// 现场同一单位几十台相近设备时，选中上一条改两个值再点这个，比从头填快得多。
 unsafe fn do_save_as() {
-    let Some((site, cat, name, addr, note)) = form_fields() else {
+    let Some((site, cat, name, model, ips)) = form_fields() else {
         return;
     };
     let memos = &mut *std::ptr::addr_of_mut!(MEMOS);
-    memos.push(Memo { id: format!("m{}", now_stamp()), site, category: cat, name, addr, note });
+    memos.push(make_memo(site, cat, name.clone(), model, ips));
     let idx = memos.len() - 1;
-    let label = memos[idx].name.clone();
     SEL = idx;
-    save_common(idx, &format!("已另存为新条目「{}」", label));
+    save_common(idx, &format!("已另存为新条目「{}」", name));
 }
 
 unsafe fn do_del() {
@@ -547,15 +820,31 @@ unsafe fn do_del() {
     log_line(&format!("地址备忘：已删除「{}」", name));
 }
 
+/// 复制/Ping 取哪个地址：正在输入的 > IP 列表选中行 > 草稿第一条 > 树里选中设备的第一条
+unsafe fn chosen_addr() -> String {
+    let typed = get_edit(IDC_IP_ADDR).trim().to_string();
+    if !typed.is_empty() {
+        return typed;
+    }
+    if let Some(i) = ip_selected_index() {
+        if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
+            if !e.addr.is_empty() {
+                return e.addr.clone();
+            }
+        }
+    }
+    if let Some(a) = (*std::ptr::addr_of!(FORM_IPS)).iter()
+        .find(|e| !e.addr.is_empty()).map(|e| e.addr.clone())
+    {
+        return a;
+    }
+    selected_memo_index()
+        .and_then(|i| (&*std::ptr::addr_of!(MEMOS)).get(i).map(|m| m.first_addr().to_string()))
+        .unwrap_or_default()
+}
+
 unsafe fn do_copy() {
-    let addr = get_edit(IDC_ADDR).trim().to_string();
-    let addr = if addr.is_empty() {
-        selected_memo_index()
-            .and_then(|i| (&*std::ptr::addr_of!(MEMOS)).get(i).map(|m| m.addr.clone()))
-            .unwrap_or_default()
-    } else {
-        addr
-    };
+    let addr = chosen_addr();
     if addr.is_empty() {
         return;
     }
@@ -564,7 +853,7 @@ unsafe fn do_copy() {
 }
 
 unsafe fn do_ping() {
-    let addr = get_edit(IDC_ADDR).trim().to_string();
+    let addr = chosen_addr();
     if addr.is_empty() {
         return;
     }
@@ -610,6 +899,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 IDC_DEL => do_del(),
                 IDC_COPY => do_copy(),
                 IDC_PING => do_ping(),
+                IDC_IP_ADD => do_ip_add(),
+                IDC_IP_UPD => do_ip_update(),
+                IDC_IP_DEL => do_ip_del(),
                 IDC_CLOSE => {
                     DestroyWindow(hwnd);
                 }
@@ -619,8 +911,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_NOTIFY => {
             let nm = lp as *const windows_sys::Win32::UI::Controls::NMHDR;
-            if !nm.is_null() && (*nm).idFrom == IDC_LIST as usize {
-                let code = (*nm).code;
+            if nm.is_null() {
+                return 0;
+            }
+            let id = (*nm).idFrom as i32;
+            let code = (*nm).code;
+            if id == IDC_IPLIST {
+                // 单击 IP 行 → 填进下方输入框，直接改备注再点"更新 IP"
+                if code == LVN_ITEMCHANGED && !*std::ptr::addr_of!(IP_SYNC) {
+                    if let Some(i) = ip_selected_index() {
+                        IP_SEL = i;
+                        fill_ip_inputs(i);
+                    }
+                } else if code == NM_DBLCLK {
+                    if let Some(i) = ip_selected_index() {
+                        if let Some(e) = (&*std::ptr::addr_of!(FORM_IPS)).get(i) {
+                            if !e.addr.is_empty() {
+                                set_clipboard(hwnd, &e.addr);
+                                log_line(&format!("地址备忘：已复制 {}", e.addr));
+                            }
+                        }
+                    }
+                }
+            } else if id == IDC_LIST {
                 if code == TVN_SELCHANGEDW {
                     let ntv = lp as *const NMTREEVIEWW;
                     let idx = if ntv.is_null() { usize::MAX } else { (*ntv).itemNew.lParam as usize };
@@ -660,9 +973,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// 建控件（坐标是固定版式，窗口不可拉伸）
 unsafe fn build(hwnd: HWND) {
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 10, 10, 300, 24, IDC_SEARCH);
-    set_cue_in(hwnd, IDC_SEARCH, "搜索分类、名称、地址、备注");
-    ctl_in(hwnd, "STATIC", "单位 → 分类 → 条目，点 +/- 折叠；双击条目复制地址", 0, 0, 320, 14, 440, 18, -1);
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 10, 8, 430, 24, IDC_SEARCH);
+    set_cue_in(hwnd, IDC_SEARCH, "搜索单位、分类、名称、型号、IP、备注");
+    ctl_in(hwnd, "STATIC", "单位 → 分类 → 设备；单击设备载入，双击复制第一个 IP", 0, 0, 450, 12, 460, 18, -1);
 
     // 树状折叠：和主界面的配置树用同一套控件/样式，视觉与操作手感一致
     let tv = ctl_in(
@@ -673,36 +986,77 @@ unsafe fn build(hwnd: HWND) {
             | TVS_FULLROWSELECT | WS_TABSTOP) as u32,
         WS_EX_CLIENTEDGE,
         10,
-        40,
+        36,
         CW - 20,
-        240,
+        200,
         IDC_LIST,
     );
     apply_font(tv, crate::ui_main::ui_font());
 
-    ctl_in(hwnd, "STATIC", "单位", 0, 0, 10, 296, 32, 18, -1);
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 46, 292, 140, 24, IDC_SITE);
+    // 设备级字段
+    ctl_in(hwnd, "STATIC", "单位", 0, 0, 10, 243, 32, 18, -1);
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 46, 240, 170, 24, IDC_SITE);
     set_cue_in(hwnd, IDC_SITE, "XX林业局（可留空）");
-    ctl_in(hwnd, "STATIC", "分类", 0, 0, 196, 296, 32, 18, -1);
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 232, 292, 110, 24, IDC_CAT);
-    set_cue_in(hwnd, IDC_CAT, "NTP / 设备…");
-    ctl_in(hwnd, "STATIC", "名称", 0, 0, 352, 296, 32, 18, -1);
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 388, 292, 150, 24, IDC_NAME);
+    ctl_in(hwnd, "STATIC", "分类", 0, 0, 224, 243, 32, 18, -1);
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 260, 240, 120, 24, IDC_CAT);
+    set_cue_in(hwnd, IDC_CAT, "视频会议 / NTP…");
+    ctl_in(hwnd, "STATIC", "名称", 0, 0, 388, 243, 32, 18, -1);
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 424, 240, 180, 24, IDC_NAME);
     set_cue_in(hwnd, IDC_NAME, "核心交换机");
-    ctl_in(hwnd, "STATIC", "地址", 0, 0, 548, 296, 32, 18, -1);
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 584, 292, CW - 594, 24, IDC_ADDR);
-    set_cue_in(hwnd, IDC_ADDR, "IP / 域名 / URL");
+    ctl_in(hwnd, "STATIC", "型号", 0, 0, 612, 243, 32, 18, -1);
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 648, 240, 262, 24, IDC_MODEL);
+    set_cue_in(hwnd, IDC_MODEL, "RXM 1800 / S7706…");
 
-    ctl_in(hwnd, "STATIC", "备注", 0, 0, 10, 330, 32, 18, -1);
-    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 46, 326, CW - 56, 24, IDC_NOTE);
+    ctl_in(hwnd, "STATIC", "IP 列表：单击载入下方修改，双击复制该行地址", 0, 0, 10, 272, 400, 18, -1);
+    let lv = ctl_in(
+        hwnd,
+        "SysListView32",
+        "",
+        (LVS_REPORT | LVS_SINGLESEL | WS_TABSTOP) as u32,
+        WS_EX_CLIENTEDGE,
+        10,
+        292,
+        CW - 20,
+        128,
+        IDC_IPLIST,
+    );
+    for (i, (name, cx)) in [("IP / 域名", 180), ("掩码", 140), ("网关", 180), ("备注", 390)].iter().enumerate() {
+        let mut col: LVCOLUMNW = zeroed();
+        col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
+        col.fmt = LVCFMT_LEFT;
+        col.cx = *cx;
+        let mut t = w(name);
+        col.pszText = t.as_mut_ptr();
+        SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);
+    }
+    SendMessageW(
+        lv,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize,
+    );
 
-    btn_in(hwnd, 10, 362, 70, "新增", IDC_ADD);
-    btn_in(hwnd, 84, 362, 88, "保存修改", IDC_SAVE);
-    btn_in(hwnd, 176, 362, 96, "另存为新条目", IDC_SAVE_AS);
-    btn_in(hwnd, 276, 362, 64, "删除", IDC_DEL);
-    btn_in(hwnd, 344, 362, 88, "复制地址", IDC_COPY);
-    btn_in(hwnd, 436, 362, 64, "Ping", IDC_PING);
-    btn_in(hwnd, CW - 90, 362, 80, "关闭", IDC_CLOSE);
+    // IP 草稿输入行：不写标签，用占位提示省地方
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 10, 428, 175, 24, IDC_IP_ADDR);
+    set_cue_in(hwnd, IDC_IP_ADDR, "IP 地址 / 域名");
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 193, 428, 125, 24, IDC_IP_MASK);
+    set_cue_in(hwnd, IDC_IP_MASK, "掩码");
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 326, 428, 175, 24, IDC_IP_GW);
+    set_cue_in(hwnd, IDC_IP_GW, "网关");
+    ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 509, 428, 290, 24, IDC_IP_NOTE);
+    set_cue_in(hwnd, IDC_IP_NOTE, "这条 IP 的备注，如：管理口");
+
+    btn_in(hwnd, 10, 458, 72, "添加 IP", IDC_IP_ADD);
+    btn_in(hwnd, 88, 458, 72, "更新 IP", IDC_IP_UPD);
+    btn_in(hwnd, 166, 458, 72, "删除 IP", IDC_IP_DEL);
+
+    btn_in(hwnd, 10, 492, 80, "新增设备", IDC_ADD);
+    btn_in(hwnd, 94, 492, 88, "保存修改", IDC_SAVE);
+    btn_in(hwnd, 186, 492, 104, "另存为新条目", IDC_SAVE_AS);
+    btn_in(hwnd, 294, 492, 80, "删除设备", IDC_DEL);
+    btn_in(hwnd, 378, 492, 72, "复制 IP", IDC_COPY);
+    btn_in(hwnd, 454, 492, 60, "Ping", IDC_PING);
+    btn_in(hwnd, CW - 90, 492, 80, "关闭", IDC_CLOSE);
 }
 
 const EN_CHANGE_CODE: u32 = 0x0300;
@@ -812,14 +1166,80 @@ mod tests {
             site: String::new(),
             category: "NTP".into(),
             name: "阿里云".into(),
-            addr: "ntp.aliyun.com".into(),
-            note: "国内".into(),
+            model: "S7706".into(),
+            ips: vec![IpEntry { addr: "ntp.aliyun.com".into(), mask: "255.255.255.0".into(), note: "国内".into(), ..Default::default() }],
         };
         assert!(matches(&m, ""));
         assert!(matches(&m, "ntp"));
         assert!(matches(&m, "阿里"));
         assert!(matches(&m, "aliyun"));
+        assert!(matches(&m, "S7706"));
+        assert!(matches(&m, "255.255.255.0"));
         assert!(!matches(&m, "腾讯"));
+    }
+
+    #[test]
+    fn save_uses_new_entry_when_name_changed() {
+        // 名称改了必须新增，不能覆盖原条目——用户现场最在意的一条
+        assert!(should_create_new(Some("RXM 1800"), "RXM 1800-2"));
+        assert!(should_create_new(Some("RXM 1800"), " rxm 1800-2 "));
+        // 名称没变就是覆盖修改
+        assert!(!should_create_new(Some("RXM 1800"), "RXM 1800"));
+        assert!(!should_create_new(Some(" RXM 1800 "), "RXM 1800"));
+        // 点过"新增设备"或没选中，一律新增
+        assert!(should_create_new(None, "RXM 1800"));
+    }
+
+    #[test]
+    fn legacy_memo_migrates_to_ip_entry() {
+        // 旧文件：顶层 addr/note；升级后必须变成一条 IpEntry，数据不能丢
+        let old = r#"{"id":"m1","site":"吉安市政府","category":"视频会议","name":"RXM 1800","addr":"172.16.1.251","note":"MCU"}"#;
+        let legacy: LegacyMemo = serde_json::from_str(old).unwrap();
+        let m = Memo::from(legacy);
+        assert_eq!(m.site, "吉安市政府");
+        assert_eq!(m.ips.len(), 1);
+        assert_eq!(m.ips[0].addr, "172.16.1.251");
+        assert_eq!(m.ips[0].note, "MCU");
+        assert!(m.ips[0].mask.is_empty() && m.ips[0].gateway.is_empty());
+        assert_eq!(m.first_addr(), "172.16.1.251");
+    }
+
+    #[test]
+    fn old_memo_file_loads_without_losing_rows() {
+        // 用户盘上现存的 memo.json（schema 1，顶层 addr/note）必须整文件可读
+        let old = r#"{
+          "schema": 1,
+          "memos": [
+            {"id":"m1","site":"吉安市政府","category":"视频会议","name":"RXM 1800","addr":"172.16.1.251","note":"MCU"},
+            {"id":"m2","site":"","category":"NTP","name":"阿里云 NTP","addr":"ntp.aliyun.com","note":""}
+          ]
+        }"#;
+        let file: MemoFile = serde_json::from_str(old).unwrap();
+        let rows: Vec<Memo> = file.memos.into_iter().map(Memo::from).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ips.len(), 1);
+        assert_eq!(rows[0].ips[0].addr, "172.16.1.251");
+        assert_eq!(rows[0].ips[0].note, "MCU");
+        assert_eq!(rows[1].first_addr(), "ntp.aliyun.com");
+    }
+
+    #[test]
+    fn multi_ip_roundtrip_keeps_each_note() {
+        let m = Memo {
+            id: "m2".into(),
+            name: "核心交换机".into(),
+            ips: vec![
+                IpEntry { addr: "192.168.1.1".into(), mask: "255.255.255.0".into(), gateway: "192.168.1.254".into(), note: "管理".into() },
+                IpEntry { addr: "10.0.0.1".into(), note: "业务".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&m).unwrap();
+        let back: Memo = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ips.len(), 2);
+        assert_eq!(back.ips[0].gateway, "192.168.1.254");
+        assert_eq!(back.ips[1].note, "业务");
+        assert_eq!(back.first_addr(), "192.168.1.1");
     }
 
     #[test]
@@ -829,8 +1249,8 @@ mod tests {
             site: "XX林业局".into(),
             category: "NTP".into(),
             name: "NTP".into(),
-            addr: "10.1.1.1".into(),
-            note: String::new(),
+            ips: vec![IpEntry { addr: "10.1.1.1".into(), ..Default::default() }],
+            ..Default::default()
         };
         // 配置名带后缀 → 命中
         assert!(site_matches(&m, "xx林业局-办公网"));
@@ -861,7 +1281,7 @@ mod tests {
         let v = defaults();
         assert!(v.len() >= 4);
         for m in &v {
-            assert!(!m.name.is_empty() && !m.addr.is_empty() && !m.category.is_empty());
+            assert!(!m.name.is_empty() && !m.first_addr().is_empty() && !m.category.is_empty());
         }
         let mut ids: Vec<&str> = v.iter().map(|m| m.id.as_str()).collect();
         ids.sort();
@@ -874,11 +1294,11 @@ mod tests {
     fn memo_file_roundtrip_shape() {
         // 序列化结构必须与 load 的解析口径一致（schema 不参与业务）
         let v = defaults();
-        let body = serde_json::json!({ "schema": 1, "memos": v });
+        let body = serde_json::json!({ "schema": 2, "memos": v });
         let text = serde_json::to_string(&body).unwrap();
         let back: MemoFile = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.schema, 1);
+        assert_eq!(back.schema, 2);
         assert_eq!(back.memos.len(), v.len());
-        assert_eq!(back.memos[0].addr, v[0].addr);
+        assert_eq!(back.memos[0].ips[0].addr, v[0].ips[0].addr);
     }
 }

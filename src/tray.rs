@@ -296,7 +296,7 @@ unsafe fn append_site_memos(items: &mut Vec<crate::traytip::TipItem>) {
     let site = if ms[0].site.trim().is_empty() { hint } else { ms[0].site.clone() };
     items.push(TipItem { text: format!("【{} · 常用地址】", site), disabled: true, cmd: None, bold: true });
     for m in ms {
-        items.push(TipItem { text: format!("     · {}  {}", m.name, m.addr), disabled: false, cmd: None, bold: false });
+        items.push(TipItem { text: format!("     · {}  {}", m.name, m.first_addr()), disabled: false, cmd: None, bold: false });
     }
 }
 

@@ -609,7 +609,7 @@ fn site_memo_block(hint: &str) -> String {
     }
     let mut s = String::from("\n\n【该单位常用地址】");
     for m in ms {
-        s.push_str(&format!("\n{}   {}", m.name, m.addr));
+        s.push_str(&format!("\n{}   {}", m.name, m.first_addr()));
     }
     s
 }
