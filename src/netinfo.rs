@@ -1408,9 +1408,31 @@ fn parse_ping_rtt(text: &str) -> Option<u32> {
 /// 223.5.5.5 反过来），现场看到的"假在线 + 真通被漏掉"就是这么来的。
 /// 退出码由系统 ping 自己判定，不依赖界面语言；RTT 解析不到时记 0 不影响在线结论。
 pub fn ping_cmd(ip: &str, timeout_ms: u32) -> Option<u32> {
+    ping_cmd_src(ip, timeout_ms, None)
+}
+
+/// 构造 ping.exe 参数；`src` 是本机的 IPv4 源地址，传了就用 `-S` 锁定出口网卡。
+/// 抽成纯函数是为了单测能验证 `-S` 的位置，不用真发 ICMP。
+fn ping_args(timeout_ms: u32, src: Option<&str>, ip: &str) -> Vec<String> {
     let t = timeout_ms.max(100).to_string();
-    let args = ["-n", "1", "-w", t.as_str(), ip];
-    let text = run_console(&sys_exe("ping.exe"), &args, timeout_ms as u64 + 3000).ok()?;
+    let mut args = vec!["-n".to_string(), "1".to_string(), "-w".to_string(), t];
+    if let Some(s) = src.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-S".to_string());
+        args.push(s.to_string());
+    }
+    args.push(ip.to_string());
+    args
+}
+
+/// 指定源地址（= 指定出口网卡）的系统 Ping。
+///
+/// 多网卡现场（以太网 + WiFi + Tailscale）系统默认路由经常和要扫的网段不一致，
+/// 这时必须从目标所在网卡的地址发包。`-S` 后面必须是本机已配的 IPv4；
+/// 写错地址时 ping.exe 会直接报错退出，这里按"不在线"处理，不会误判成在线。
+pub fn ping_cmd_src(ip: &str, timeout_ms: u32, src: Option<&str>) -> Option<u32> {
+    let args = ping_args(timeout_ms, src, ip);
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let text = run_console(&sys_exe("ping.exe"), &refs, timeout_ms as u64 + 3000).ok()?;
     Some(parse_ping_rtt(&text).unwrap_or(0))
 }
 
@@ -2837,5 +2859,18 @@ mod tests {
 
         // 缓冲区不足不能越界读
         assert_eq!(super::echo_reply_rtt(&[0u8; 8], target), None);
+    }
+
+    #[test]
+    fn ping_args_uses_source_address_only_when_selected() {
+        let auto = super::ping_args(1200, None, "192.168.1.1");
+        assert_eq!(auto, vec!["-n", "1", "-w", "1200", "192.168.1.1"]);
+
+        let bound = super::ping_args(1200, Some("192.168.15.88"), "192.168.15.1");
+        assert_eq!(bound, vec!["-n", "1", "-w", "1200", "-S", "192.168.15.88", "192.168.15.1"]);
+
+        // 空白源地址不能生成 "-S  "，否则 ping.exe 直接参数错误
+        let blank = super::ping_args(500, Some("  "), "8.8.8.8");
+        assert!(!blank.iter().any(|x| x == "-S"));
     }
 }

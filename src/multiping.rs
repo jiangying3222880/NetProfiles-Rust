@@ -33,6 +33,8 @@ const IDC_ONLYALIVE: i32 = 17;
 const IDC_STAT: i32 = 18;
 const IDC_HINT: i32 = 19;
 const IDC_PROG: i32 = 20;
+/// 出口网卡下拉：0 = 自动（系统选路），其余下标与 NIC_SOURCES 一一对应
+const IDC_NIC: i32 = 21;
 
 pub const WM_PING_RESULT: u32 = WM_APP + 5;
 pub const WM_PING_DONE: u32 = WM_APP + 6;
@@ -57,6 +59,8 @@ static mut TOTAL: usize = 0;
 static mut ONLINE: usize = 0;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static mut RUNNING: bool = false;
+/// 下拉第 i 项对应的 IPv4 源地址；第 0 项是空串 = 不指定（走系统默认路由）
+static mut NIC_SOURCES: Vec<String> = Vec::new();
 
 unsafe fn h() -> HWND {
     match &*std::ptr::addr_of!(W) {
@@ -177,6 +181,18 @@ unsafe fn build() {
     ctl("BUTTON", "停止", BS_PUSHBUTTON as u32 | WS_TABSTOP, 120, 72, 84, 30, IDC_STOP);
     ctl("BUTTON", "导出结果", BS_PUSHBUTTON as u32 | WS_TABSTOP, 212, 72, 96, 30, IDC_CSV);
     ctl("BUTTON", "只显示在线", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 320, 76, 110, 24, IDC_ONLYALIVE);
+    ctl("STATIC", "出口网卡", 0, 452, 76, 60, 18, -1);
+    // 高度 200 是下拉展开高度，显示部分由控件按字体自定（约 25px）
+    ctl(
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        516,
+        72,
+        228,
+        200,
+        IDC_NIC,
+    );
 
     let bar = ctl("msctls_progress32", "", 0, 16, 112, 728, 16, IDC_PROG);
     SendMessageW(bar, PBM_SETRANGE32, 0, 100);
@@ -216,6 +232,42 @@ unsafe fn build() {
     );
 
     EnableWindow(GetDlgItem(h(), IDC_STOP), 0);
+    fill_nics();
+}
+
+/// 填出口网卡下拉：只列已启用且有 IPv4 的网卡；一块网卡多个 IP 各列一项。
+/// 现场同一块网卡常配了业务 IP 又配调试 IP，按"地址"选比按"网卡名"选更准，
+/// 因为 ping -S 要的本来就是源地址。
+unsafe fn fill_nics() {
+    let cb = GetDlgItem(h(), IDC_NIC);
+    let mut sources = vec![String::new()]; // 0 = 自动
+    SendMessageW(cb, CB_ADDSTRING, 0, w("自动（系统选路）").as_ptr() as isize);
+    for n in crate::netinfo::get_nics() {
+        if !n.up || n.disabled {
+            continue;
+        }
+        for ip in &n.ips {
+            if crate::tools::parse_ipv4(ip).is_none() {
+                continue;
+            }
+            let label = format!("{}  ({})", n.name, ip);
+            SendMessageW(cb, CB_ADDSTRING, 0, w(&label).as_ptr() as isize);
+            sources.push(ip.clone());
+        }
+    }
+    NIC_SOURCES = sources;
+    SendMessageW(cb, CB_SETCURSEL, 0, 0);
+}
+
+/// 当前下拉选中的 IPv4 源地址；None = 自动（不传 -S）
+unsafe fn selected_source() -> Option<String> {
+    let cb = GetDlgItem(h(), IDC_NIC);
+    let i = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+    if i <= 0 {
+        return None;
+    }
+    let sources = &*std::ptr::addr_of!(NIC_SOURCES);
+    sources.get(i as usize).cloned().filter(|s| !s.is_empty())
 }
 
 /// 目标输入框子类化：回车即开扫（老版行为）
@@ -386,9 +438,14 @@ unsafe fn start() {
     TOTAL = list.len();
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETRANGE32, 0, list.len() as isize);
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETPOS, 0, 0);
+    let source = Arc::new(selected_source());
+    let src_note = match source.as_ref() {
+        Some(s) => format!("，源地址 {}", s),
+        None => String::new(),
+    };
     set_stat(&match &note {
-        Some(n) => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms（{}）", list.len(), threads, timeout, n),
-        None => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms", list.len(), threads, timeout),
+        Some(n) => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms{}（{}）", list.len(), threads, timeout, src_note, n),
+        None => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms{}", list.len(), threads, timeout, src_note),
     });
     set_busy(true);
     CANCEL.store(false, Ordering::SeqCst);
@@ -400,6 +457,7 @@ unsafe fn start() {
     for _ in 0..threads {
         let idx = idx.clone();
         let targets = targets.clone();
+        let source = source.clone();
         let hwnd = hwnd_usize;
         handles.push(std::thread::spawn(move || {
             loop {
@@ -413,7 +471,8 @@ unsafe fn start() {
                 let ip = targets[i].clone();
                 // 走系统 ping.exe：多网卡（Tailscale / 断开的以太网）环境下，
                 // IpHelper 直接发包会选错出口，和 CMD 结论相反。
-                let ms = crate::netinfo::ping_cmd(&ip, timeout);
+                // 选了出口网卡就用 -S 把源地址钉死，没选则维持系统默认路由。
+                let ms = crate::netinfo::ping_cmd_src(&ip, timeout, source.as_deref());
                 let row = Box::new(match ms {
                     Some(ms) => Row { pos: i, ip, alive: true, ms },
                     None => Row { pos: i, ip, alive: false, ms: 0 },
@@ -446,6 +505,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 IDC_CSV => export_csv(),
                 IDC_ONLYALIVE => rebuild(),
+                IDC_NIC if !RUNNING => {
+                    let s = selected_source();
+                    set_stat(&match s {
+                        Some(ip) => format!("出口已选 {}，开始扫描后从此地址发包。", ip),
+                        None => "自动选路：由系统按默认路由决定出口。".to_string(),
+                    });
+                }
                 _ => {}
             }
             0
