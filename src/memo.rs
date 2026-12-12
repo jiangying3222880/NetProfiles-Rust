@@ -18,10 +18,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NM_DBLCLK,
+    NM_DBLCLK, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM,
+    TVIF_TEXT, TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM,
+    TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_FULLROWSELECT, TVS_HASBUTTONS,
+    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -76,12 +77,20 @@ struct MemoFile {
 
 static mut W: Option<HWND> = None;
 static mut MEMOS: Vec<Memo> = Vec::new();
-static mut FILE: Option<PathBuf> = None;
 /// 当前编辑的是第几条（usize::MAX = 新建）
 static mut SEL: usize = usize::MAX;
 static mut FILTER: String = String::new();
 /// 备忘缓存：托盘悬停要频繁取，不能每次都读盘。窗口保存时置空失效。
 static mut CACHE: Option<Vec<Memo>> = None;
+
+/// 树节点里"单位"分组用的虚拟下标（不是 MEMOS 的下标）
+const NODE_GROUP: usize = usize::MAX - 1;
+/// 空单位条目的分组名。注意这只是显示名，匹配时仍按"没有单位"处理。
+const NO_SITE: &str = "（未填单位）";
+
+/// 应用配置后待自动展开的单位（小写入，窗口没开时先记下，打开时兑现）。
+/// 存的是小写原文，不是配置下标：托盘悬停、配置改删都不会让它失效。
+static mut PENDING_SITE: String = String::new();
 
 /// 取全部备忘（带缓存）。悬停窗、应用结果弹框都用它，避免每次读文件。
 pub fn all() -> Vec<Memo> {
@@ -101,10 +110,36 @@ pub fn invalidate_cache() {
     }
 }
 
-/// 单条备忘是否属于某个单位提示串（纯函数，便于单测）
+/// 单位名与配置提示串是否算同一单位（纯函数，便于单测）。
+/// 双向包含：配置名「XX林业局-办公网」能匹配备忘里的「XX林业局」，
+/// 反过来备忘写全称、配置写简称也能命中。两边都空白时不算命中，
+/// 否则所有没填单位的备忘都会被"匹配"上。
+fn site_key_matches(site: &str, hint_lower: &str) -> bool {
+    let site = site.trim().to_lowercase();
+    !site.is_empty() && !hint_lower.trim().is_empty()
+        && (hint_lower.contains(&site) || site.contains(hint_lower.trim()))
+}
+
+/// 单条备忘是否属于某个单位提示串
 fn site_matches(m: &Memo, hint_lower: &str) -> bool {
-    let site = m.site.trim().to_lowercase();
-    !site.is_empty() && (hint_lower.contains(&site) || site.contains(hint_lower))
+    site_key_matches(&m.site, hint_lower)
+}
+
+/// 左侧配置选中/应用后调用：自动展开并选中该单位对应的备忘分组。
+///
+/// 窗口没开时只记下单位名；下次打开窗口会自动展开对应节点。
+/// 这样"先切配置、再看备忘"的现场流程不用多点一步。
+pub fn reveal_site(hint: &str) {
+    let key = hint.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    unsafe {
+        PENDING_SITE = key;
+        if !h().is_null() {
+            focus_site(&(*std::ptr::addr_of!(PENDING_SITE)).clone());
+        }
+    }
 }
 
 /// 按"单位"匹配备忘：备忘录的 site 与给定的配置名/分组互相包含即算命中。
@@ -203,32 +238,145 @@ fn matches(m: &Memo, q: &str) -> bool {
         || m.note.to_lowercase().contains(&q)
 }
 
-unsafe fn refresh_list() {
-    let lv = GetDlgItem(h(), IDC_LIST);
-    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+unsafe fn insert_tree_item(tv: HWND, parent: HWND, text: &str, param: usize) -> HWND {
+    let mut t = w(text);
+    let mut item: TVITEMW = zeroed();
+    item.mask = (TVIF_TEXT | TVIF_PARAM) as u32;
+    item.pszText = t.as_mut_ptr();
+    item.cchTextMax = t.len() as i32;
+    item.lParam = param as isize;
+    let mut ins: TVINSERTSTRUCTW = zeroed();
+    ins.hParent = parent as isize;
+    ins.hInsertAfter = TVI_LAST;
+    ins.Anonymous.item = item;
+    SendMessageW(tv, TVM_INSERTITEMW, 0, &ins as *const _ as isize) as HWND
+}
+
+/// 读树节点文字（用于按单位名做联动匹配）
+unsafe fn tree_item_text(tv: HWND, node: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let mut item: TVITEMW = zeroed();
+    item.hItem = node as isize;
+    item.mask = TVIF_TEXT as u32;
+    item.pszText = buf.as_mut_ptr();
+    item.cchTextMax = buf.len() as i32;
+    SendMessageW(tv, TVM_GETITEMW, 0, &mut item as *mut _ as isize);
+    from_wide(buf.as_ptr())
+}
+
+/// 按 单位 → 分类 → 条目 三级重建整棵树。
+///
+/// 根节点文字末尾带「（N）」计数；条目的 lParam 直接存 MEMOS 下标，
+/// 所以单击/双击时不需要再维护"句柄 → 下标"的旁路映射。
+unsafe fn refresh_tree() {
+    let tv = GetDlgItem(h(), IDC_LIST);
+    // 防御：WM_CREATE 早期若句柄还没就绪，直接跳过，避免把树画到空窗口上
+    // （这正是旧版列表首次打开空白的根因）
+    if tv.is_null() {
+        return;
+    }
+    SendMessageW(tv, TVM_DELETEITEM, 0, TVI_ROOT as isize);
+
     let qv = (*std::ptr::addr_of!(FILTER)).clone();
     let memos = &*std::ptr::addr_of!(MEMOS);
+    // 先按单位聚合，保持原始顺序；没有单位的统一进「未填单位」根节点
+    let mut sites: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, m) in memos.iter().enumerate() {
         if !matches(m, &qv) {
             continue;
         }
-        let mut cols = [m.site.clone(), m.category.clone(), m.name.clone(), m.addr.clone(), m.note.clone()];
-        let mut it: LVITEMW = zeroed();
-        it.mask = (LVIF_TEXT | LVIF_PARAM) as u32;
-        it.iItem = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
-        let mut t0 = w(&cols[0]);
-        it.pszText = t0.as_mut_ptr();
-        it.lParam = i as isize;
-        let row = SendMessageW(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize);
-        for (c, text) in cols.iter_mut().enumerate().skip(1) {
-            let mut t = w(text);
-            let mut sub: LVITEMW = zeroed();
-            sub.mask = LVIF_TEXT as u32;
-            sub.iItem = row as i32;
-            sub.iSubItem = c as i32;
-            sub.pszText = t.as_mut_ptr();
-            SendMessageW(lv, LVM_SETITEM, 0, &sub as *const _ as isize);
+        let site = if m.site.trim().is_empty() { NO_SITE.to_string() } else { m.site.trim().to_string() };
+        if let Some(g) = sites.iter_mut().find(|g| g.0 == site) {
+            g.1.push(i);
+        } else {
+            sites.push((site, vec![i]));
         }
+    }
+
+    let pending = (*std::ptr::addr_of!(PENDING_SITE)).clone();
+    for (site, idxs) in &sites {
+        let root = insert_tree_item(tv, std::ptr::null_mut(), &format!("{}（{}）", site, idxs.len()), NODE_GROUP);
+
+        let mut cats: Vec<(String, Vec<usize>)> = Vec::new();
+        for i in idxs {
+            let m = &memos[*i];
+            let cat = if m.category.trim().is_empty() { "其它".to_string() } else { m.category.trim().to_string() };
+            if let Some(c) = cats.iter_mut().find(|c| c.0 == cat) {
+                c.1.push(*i);
+            } else {
+                cats.push((cat, vec![*i]));
+            }
+        }
+        for (cat, kids) in &cats {
+            let cnode = insert_tree_item(tv, root, &format!("{}（{}）", cat, kids.len()), NODE_GROUP);
+            for i in kids {
+                let m = &memos[*i];
+                let text = if m.addr.trim().is_empty() {
+                    m.name.clone()
+                } else {
+                    format!("{}  —  {}", m.name, m.addr)
+                };
+                insert_tree_item(tv, cnode, &text, *i);
+            }
+            // 分类层恒展开：用户看到的是分组结构，点一下就能收起
+            SendMessageW(tv, TVM_EXPAND, TVE_EXPAND as usize, cnode as isize);
+        }
+
+        // 有联动单位时只展开它，其余单位保持折叠——突出"当前现场"的备忘
+        if pending.is_empty() || site_key_matches(site, &pending) {
+            SendMessageW(tv, TVM_EXPAND, TVE_EXPAND as usize, root as isize);
+        }
+    }
+    if !pending.is_empty() {
+        focus_site(&pending);
+    }
+}
+
+/// 找到匹配单位的根节点，展开整条分支并选中、滚动到可见。
+unsafe fn focus_site(hint: &str) {
+    let tv = GetDlgItem(h(), IDC_LIST);
+    if tv.is_null() {
+        return;
+    }
+    let mut root = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) as HWND;
+    while !root.is_null() {
+        let text = tree_item_text(tv, root);
+        // 去掉根节点末尾的「（N）」计数再匹配；单位名自己带括号也不影响
+        let site = text.rsplit_once('（').map(|x| x.0).unwrap_or(&text);
+        if site_key_matches(site, hint) {
+            SendMessageW(tv, TVM_EXPAND, TVE_EXPAND as usize, root as isize);
+            let mut c = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_CHILD as usize, root as isize) as HWND;
+            while !c.is_null() {
+                SendMessageW(tv, TVM_EXPAND, TVE_EXPAND as usize, c as isize);
+                c = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_NEXT as usize, c as isize) as HWND;
+            }
+            SendMessageW(tv, TVM_SELECTITEM, TVGN_CARET as usize, root as isize);
+            SendMessageW(tv, TVM_ENSUREVISIBLE, 0, root as isize);
+            return;
+        }
+        root = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_NEXT as usize, root as isize) as HWND;
+    }
+}
+
+/// 当前树里选中的备忘下标；选中分组节点或没选中时返回 None
+unsafe fn selected_memo_index() -> Option<usize> {
+    let tv = GetDlgItem(h(), IDC_LIST);
+    if tv.is_null() {
+        return None;
+    }
+    let node = SendMessageW(tv, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) as HWND;
+    if node.is_null() {
+        return None;
+    }
+    let mut item: TVITEMW = zeroed();
+    item.hItem = node as isize;
+    item.mask = TVIF_PARAM as u32;
+    SendMessageW(tv, TVM_GETITEMW, 0, &mut item as *mut _ as isize);
+    let idx = item.lParam as usize;
+    if idx == NODE_GROUP || idx >= (*std::ptr::addr_of!(MEMOS)).len() {
+        None
+    } else {
+        Some(idx)
     }
 }
 
@@ -263,29 +411,18 @@ unsafe fn fill_form(i: usize) {
 }
 
 unsafe fn clear_form() {
+    blank_form();
+    SetFocus(GetDlgItem(h(), IDC_NAME));
+}
+
+/// 清空表单但不抢焦点：树上浏览分组时用，否则键盘上下键会被拽到输入框里
+unsafe fn blank_form() {
     SEL = usize::MAX;
     set_edit(IDC_SITE, "");
     set_edit(IDC_CAT, "");
     set_edit(IDC_NAME, "");
     set_edit(IDC_ADDR, "");
     set_edit(IDC_NOTE, "");
-    SetFocus(GetDlgItem(h(), IDC_NAME));
-}
-
-/// 当前列表里选中的那条在 MEMOS 里的下标
-unsafe fn selected_index() -> Option<usize> {
-    let lv = GetDlgItem(h(), IDC_LIST);
-    let row = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, 0x2 /* LVNI_SELECTED */);
-    if row < 0 {
-        return None;
-    }
-    let mut it: LVITEMW = zeroed();
-    it.mask = LVIF_PARAM as u32;
-    it.iItem = row as i32;
-    if SendMessageW(lv, LVM_GETITEMW, 0, &mut it as *mut _ as isize) == 0 {
-        return None;
-    }
-    Some(it.lParam as usize)
 }
 
 unsafe fn do_add() {
@@ -316,12 +453,12 @@ unsafe fn do_save() {
     }
     persist();
     invalidate_cache();
-    refresh_list();
+    refresh_tree();
     log_line("地址备忘：已保存");
 }
 
 unsafe fn do_del() {
-    let idx = selected_index().or(if SEL != usize::MAX { Some(SEL) } else { None });
+    let idx = selected_memo_index().or(if SEL != usize::MAX { Some(SEL) } else { None });
     let Some(i) = idx else {
         MessageBoxW(h(), w("先选中一条再删除。").as_ptr(), w("地址备忘").as_ptr(), MB_ICONINFORMATION);
         return;
@@ -343,14 +480,14 @@ unsafe fn do_del() {
     memos.remove(i);
     clear_form();
     persist();
-    refresh_list();
+    refresh_tree();
     log_line(&format!("地址备忘：已删除「{}」", name));
 }
 
 unsafe fn do_copy() {
     let addr = get_edit(IDC_ADDR).trim().to_string();
     let addr = if addr.is_empty() {
-        selected_index()
+        selected_memo_index()
             .and_then(|i| (&*std::ptr::addr_of!(MEMOS)).get(i).map(|m| m.addr.clone()))
             .unwrap_or_default()
     } else {
@@ -385,9 +522,13 @@ unsafe fn do_ping() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
+            // 必须先登记窗口句柄：build / refresh_tree 取控件都走 h()。
+            // 旧版漏了这一步，WM_CREATE 期间 h() 返回空句柄 → 树画在空窗口上 →
+            // 第一次打开"一条都没加载"（数据其实读到了，只是没渲染出来）。
+            W = Some(hwnd);
             MEMOS = load();
             build(hwnd);
-            refresh_list();
+            refresh_tree();
             0
         }
         WM_COMMAND => {
@@ -396,7 +537,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match id as i32 {
                 IDC_SEARCH if code == EN_CHANGE_CODE as usize => {
                     FILTER = get_edit(IDC_SEARCH);
-                    refresh_list();
+                    refresh_tree();
                 }
                 IDC_ADD => do_add(),
                 IDC_SAVE => do_save(),
@@ -414,9 +555,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let nm = lp as *const windows_sys::Win32::UI::Controls::NMHDR;
             if !nm.is_null() && (*nm).idFrom == IDC_LIST as usize {
                 let code = (*nm).code;
-                if code == LVN_ITEMCHANGED {
-                    if let Some(i) = selected_index() {
-                        fill_form(i);
+                if code == TVN_SELCHANGEDW {
+                    let ntv = lp as *const NMTREEVIEWW;
+                    let idx = if ntv.is_null() { usize::MAX } else { (*ntv).itemNew.lParam as usize };
+                    if idx != NODE_GROUP && idx < (*std::ptr::addr_of!(MEMOS)).len() {
+                        fill_form(idx);
+                    } else {
+                        // 点的是单位/分类节点：只清表单，不把焦点抢到输入框，
+                        // 否则树上按上下键浏览会被打断
+                        blank_form();
                     }
                 } else if code == NM_DBLCLK {
                     do_copy();
@@ -449,13 +596,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 unsafe fn build(hwnd: HWND) {
     ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 10, 10, 300, 24, IDC_SEARCH);
     set_cue_in(hwnd, IDC_SEARCH, "搜索分类、名称、地址、备注");
-    ctl_in(hwnd, "STATIC", "双击一行 = 复制地址；选中后可点「Ping」测试连通", 0, 0, 320, 14, 440, 18, -1);
+    ctl_in(hwnd, "STATIC", "单位 → 分类 → 条目，点 +/- 折叠；双击条目复制地址", 0, 0, 320, 14, 440, 18, -1);
 
-    let lv = ctl_in(
+    // 树状折叠：和主界面的配置树用同一套控件/样式，视觉与操作手感一致
+    let tv = ctl_in(
         hwnd,
-        "SysListView32",
+        "SysTreeView32",
         "",
-        (LVS_REPORT | LVS_SINGLESEL | WS_TABSTOP) as u32,
+        (TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS
+            | TVS_FULLROWSELECT | WS_TABSTOP) as u32,
         WS_EX_CLIENTEDGE,
         10,
         40,
@@ -463,23 +612,7 @@ unsafe fn build(hwnd: HWND) {
         240,
         IDC_LIST,
     );
-    apply_font(lv, crate::ui_main::ui_font());
-    let cols = [("单位", 100), ("分类", 70), ("名称", 150), ("地址", 200), ("备注", 240)];
-    for (i, (name, cx)) in cols.iter().enumerate() {
-        let mut col: windows_sys::Win32::UI::Controls::LVCOLUMNW = zeroed();
-        col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
-        col.fmt = LVCFMT_LEFT as i32;
-        col.cx = *cx;
-        let mut t = w(name);
-        col.pszText = t.as_mut_ptr();
-        SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);
-    }
-    SendMessageW(
-        lv,
-        LVM_SETEXTENDEDLISTVIEWSTYLE,
-        0,
-        (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize,
-    );
+    apply_font(tv, crate::ui_main::ui_font());
 
     ctl_in(hwnd, "STATIC", "单位", 0, 0, 10, 296, 32, 18, -1);
     ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 46, 292, 140, 24, IDC_SITE);
@@ -638,6 +771,18 @@ mod tests {
         // 没填单位的不参与匹配（否则会把所有备忘都带出来）
         let nosite = Memo { site: String::new(), ..m.clone() };
         assert!(!site_matches(&nosite, "xx林业局"));
+    }
+
+    #[test]
+    fn site_group_match_handles_display_name_and_empty_hint() {
+        // 树根节点文字带「（N）」计数，focus_site 会先去掉再匹配
+        assert!(site_key_matches("XX林业局", "xx林业局-办公网"));
+        assert!(site_key_matches("XX林业局视频会议", "xx林业局"));
+        // 空提示不展开任何单位，避免打开备忘录时把所有分组都选中一遍
+        assert!(!site_key_matches("XX林业局", ""));
+        assert!(!site_key_matches("  ", "xx林业局"));
+        // 「未填单位」只是显示名，不能拿它去和真实配置联动
+        assert!(!site_key_matches(NO_SITE, "xx林业局"));
     }
 
     #[test]

@@ -1874,6 +1874,8 @@ unsafe fn on_net_job_done(job: NetJob) {
         } else {
             job.label.clone()
         };
+        // 应用成功后把备忘树切到该单位并展开（窗口关着就存起来，打开时兑现）
+        crate::memo::reveal_site(&hint);
         let body = format!("{}{}", o.summary(), site_memo_block(&hint));
         log_append(&format!("[{}] ✔ {}", now(), o.summary().replace('\n', " ")));
         MessageBoxW(ui().hwnd, w(&body).as_ptr(), w(&title).as_ptr(), MB_ICONINFORMATION);
@@ -2366,6 +2368,12 @@ unsafe fn on_tree_notify(nm: *const NMTREEVIEWW) -> LRESULT {
         let param = (*nm).itemNew.lParam as usize;
         if param & GROUP_FLAG == 0 {
             load_profile(param);
+            // 左边一选中配置，就让右边备忘树自动展开这个单位；
+            // 备忘窗口没开也没关系，reveal_site 会记下来，下次打开时兑现。
+            if param < ui().store.data.profiles.len() {
+                let p = &ui().store.data.profiles[param];
+                crate::memo::reveal_site(&format!("{} {}", p.name, p.group));
+            }
         }
     } else if code == NM_DBLCLK {
         apply_current();
