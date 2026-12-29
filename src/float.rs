@@ -569,20 +569,28 @@ unsafe fn measure_window_width(h: HWND) -> i32 {
     let (_, double) = window_height(h);
     let mem_dc = CreateCompatibleDC(null_mut());
     let old = SelectObject(mem_dc, font(h) as _);
-    let pad = scale_for(h, 12);
+    // 必须与 paint() 的 pad 一致（6），否则列布局下测量从 12 起、绘制从 6 起，
+    // 两行列起点会整体偏移 6px，右侧留白也对不上。
+    let pad = scale_for(h, 6);
     let gap = scale_for(h, 12);
     let (row1, row2) = row_segments(&s, &cfg);
-    let mut w1 = pad;
-    for (label, val) in &row1 {
-        w1 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
-    }
-    let mut w2 = pad;
-    for (label, val) in &row2 {
-        w2 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
-    }
-    // 双行：两行各自独立，取较宽者；单行：两段接在同一行尾部，宽度必须相加。
-    // 铁律是"画什么就量什么"——否则内容会被窗口右缘裁掉。
-    let w = if double { w1.max(w2) } else { w1 + (w2 - pad) };
+    // 布局 1 走固定列规整：宽度只由标签 + 数值模板决定，与实时数值位数无关，
+    // 窗口宽度不再随网速跳动（数据条右缘锚定，宽度一变左缘就跟著抖）。
+    let w = if let Some(cl) = column_layout(mem_dc, pad, gap, double, &cfg, &row1, &row2) {
+        cl.total
+    } else {
+        let mut w1 = pad;
+        for (label, val) in &row1 {
+            w1 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
+        }
+        let mut w2 = pad;
+        for (label, val) in &row2 {
+            w2 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
+        }
+        // 双行：两行各自独立，取较宽者；单行：两段接在同一行尾部，宽度必须相加。
+        // 铁律是"画什么就量什么"——否则内容会被窗口右缘裁掉。
+        if double { w1.max(w2) } else { w1 + (w2 - pad) }
+    };
     SelectObject(mem_dc, old);
     DeleteDC(mem_dc);
     w
@@ -658,6 +666,53 @@ fn row_segments(s: &perf::Snapshot, cfg: &Cfg) -> (Vec<(String, String)>, Vec<(S
         }
     }
     (a, b)
+}
+
+/// 布局 1 的固定列规整（测量与绘制共用，保证"画什么就量什么"）。
+/// 每列 = 标签最大宽 + 数值模板宽 + gap；模板宽度是常量，
+/// 因此实时数值变成 1 位或 4 位都不会改变列起点，也不会改变窗口宽度。
+/// 布局 0 用 None 走原来的顺序拼接（两行内容组不同，无需对齐）。
+struct ColumnLayout {
+    /// 每列标签起点
+    col_x: Vec<i32>,
+    /// 每列数值起点（标签起点 + 该列标签最大宽）
+    val_x: Vec<i32>,
+    /// 总宽
+    total: i32,
+}
+
+unsafe fn column_layout(
+    dc: HDC,
+    pad: i32,
+    gap: i32,
+    double: bool,
+    cfg: &Cfg,
+    row1: &[(String, String)],
+    row2: &[(String, String)],
+) -> Option<ColumnLayout> {
+    if cfg.double_layout != 1 || !double {
+        return None;
+    }
+    // 覆盖 speed() 的全部输出形态：999 B/s / 999.9 KB/s / 999.9 MB/s / 999.99 GB/s
+    const NET_TMPL: &str = "999.99 GB/s";
+    const PCT_TMPL: &str = "100%";
+    let n = row1.len().max(row2.len());
+    let mut cl = ColumnLayout { col_x: Vec::with_capacity(n), val_x: Vec::with_capacity(n), total: pad };
+    for j in 0..n {
+        let l1 = row1.get(j).map(|(l, _)| measure_dc(dc, l)).unwrap_or(0);
+        let l2 = row2.get(j).map(|(l, _)| measure_dc(dc, l)).unwrap_or(0);
+        let lw = l1.max(l2);
+        let lab = row1
+            .get(j)
+            .or_else(|| row2.get(j))
+            .map(|(l, _)| l.as_str())
+            .unwrap_or("");
+        let tmpl = if lab == "↑" || lab == "↓" { NET_TMPL } else { PCT_TMPL };
+        cl.col_x.push(cl.total);
+        cl.val_x.push(cl.total + lw);
+        cl.total += lw + measure_dc(dc, tmpl) + gap;
+    }
+    Some(cl)
 }
 
 /// 配色方案（0 深色 / 1 浅色 / 2 蓝色）
@@ -901,30 +956,61 @@ unsafe fn paint(hwnd: HWND) {
 
     // 第一行：按布局生成。双行时第二行画另一组，单行时接在第一行尾部。
     let (row1, row2) = row_segments(&s, &cfg);
-    let mut x = pad;
-    for (label, val) in row1 {
-        let (lc, vc) = match label.as_str() {
-            "↑" => (pal.up, pal.val),
-            "↓" => (pal.down, pal.val),
-            _ => (pal.label, pal.val),
-        };
-        SetTextColor(mem, lc);
-        text_out(mem, &mut x, 0, line_h, &label);
-        SetTextColor(mem, vc);
-        text_out(mem, &mut x, 0, line_h, &val);
-        x += gap;
-    }
-    let (y2, mut x2) = if double { (line_h, pad) } else { (0, x) };
-    for (label, val) in row2 {
-        let (lc, vc) = match label.as_str() {
-            "⚡" | "🔋" => (pal.bat, pal.val),
-            _ => (pal.label, pal.val),
-        };
-        SetTextColor(mem, lc);
-        text_out(mem, &mut x2, y2, line_h, &label);
-        SetTextColor(mem, vc);
-        text_out(mem, &mut x2, y2, line_h, &val);
-        x2 += gap;
+    let cl = column_layout(mem, pad, gap, double, &cfg, &row1, &row2);
+    if let Some(cl) = cl {
+        // 固定列对齐：两行同列从同一 x 起画，标签与数值各自对齐；
+        // 列宽来自模板而非实时数值，数字位数变化时后面的列纹丝不动。
+        for (j, (label, val)) in row1.iter().enumerate() {
+            let (lc, vc) = match label.as_str() {
+                "↑" => (pal.up, pal.val),
+                "↓" => (pal.down, pal.val),
+                _ => (pal.label, pal.val),
+            };
+            let mut x = cl.col_x[j];
+            let mut vx = cl.val_x[j];
+            SetTextColor(mem, lc);
+            text_out(mem, &mut x, 0, line_h, label);
+            SetTextColor(mem, vc);
+            text_out(mem, &mut vx, 0, line_h, val);
+        }
+        for (j, (label, val)) in row2.iter().enumerate() {
+            let (lc, vc) = match label.as_str() {
+                "⚡" | "🔋" => (pal.bat, pal.val),
+                _ => (pal.label, pal.val),
+            };
+            let mut x = cl.col_x[j];
+            let mut vx = cl.val_x[j];
+            SetTextColor(mem, lc);
+            text_out(mem, &mut x, line_h, line_h, label);
+            SetTextColor(mem, vc);
+            text_out(mem, &mut vx, line_h, line_h, val);
+        }
+    } else {
+        let mut x = pad;
+        for (label, val) in &row1 {
+            let (lc, vc) = match label.as_str() {
+                "↑" => (pal.up, pal.val),
+                "↓" => (pal.down, pal.val),
+                _ => (pal.label, pal.val),
+            };
+            SetTextColor(mem, lc);
+            text_out(mem, &mut x, 0, line_h, label);
+            SetTextColor(mem, vc);
+            text_out(mem, &mut x, 0, line_h, val);
+            x += gap;
+        }
+        let (y2, mut x2) = if double { (line_h, pad) } else { (0, x) };
+        for (label, val) in &row2 {
+            let (lc, vc) = match label.as_str() {
+                "⚡" | "🔋" => (pal.bat, pal.val),
+                _ => (pal.label, pal.val),
+            };
+            SetTextColor(mem, lc);
+            text_out(mem, &mut x2, y2, line_h, label);
+            SetTextColor(mem, vc);
+            text_out(mem, &mut x2, y2, line_h, val);
+            x2 += gap;
+        }
     }
 
     BitBlt(hdc, 0, 0, wd, ht, mem, 0, 0, SRCCOPY);
