@@ -34,8 +34,9 @@ const IDC_MENU_DECOR: i32 = 60;
 const IDC_PAGE: i32 = 13;
 const IDC_SAVE: i32 = 14;
 const IDC_CANCEL: i32 = 15;
-/// 顶层页签按钮（90..=93）：0 常规 / 1 托盘动作 / 2 任务栏数据条 / 3 灵动岛
-const IDC_TAB_BASE: i32 = 90;
+/// 顶层页签按钮（140..=143）：0 常规 / 1 托盘动作 / 2 任务栏数据条 / 3 灵动岛
+/// 注意：不能落在 80..=97 灵动岛页控件 ID 区间内，否则点复选框会触发页签切换。
+const IDC_TAB_BASE: i32 = 140;
 /// 顶层页数
 const TOP_PAGES: usize = 4;
 /// 顶部页签栏占用的高度：各页内容整体下移这么多
@@ -1029,6 +1030,8 @@ unsafe fn build() {
 
     // ===== 第 2 页：任务栏数据条（TrafficMonitor 核心能力 Rust 重写） =====
     *std::ptr::addr_of_mut!(BUILDING) = Some(2);
+    // 必须显式重置：上一页用的是 TOPBAR_H - 120，不重置会让本页控件上移 76px 压住页签栏
+    *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H;
     flat_header("任务栏数据条", 14, 8, CW - 28, bold);
     check("启用任务栏数据条", 14, 38, 300, IDC_FL_ON);
     check("双行显示（第一行网速，第二行其余指标）", 14, 64, 400, IDC_FL_DOUBLE);
