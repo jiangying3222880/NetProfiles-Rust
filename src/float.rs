@@ -188,9 +188,15 @@ fn cfg_cached() -> Cfg {
     m.lock().map(|g| *g).unwrap_or_else(|e| *e.into_inner())
 }
 
-/// 重新读盘刷新缓存 + 回填字号（启动时、设置对话框保存后各调一次）。
+/// 重新读盘刷新缓存 + 回填字号/开关（启动时、设置对话框保存后各调一次）。
+///
+/// 开关必须在这里同步：设置页把 `float.enabled` 写盘后调用 `reload_cfg()` + `apply()`，
+/// 但 `enabled()` 读的是 ENABLED 原子缓存。旧版只在 init/set_enabled 里更新它，
+/// 于是"启用任务栏数据条"勾上保存后，配置明明是 true，窗口却不出现、重开设置
+/// 又显示未勾选 —— 看上去就是"启用不了"。
 pub fn reload_cfg() {
     let fresh = Cfg::load();
+    ENABLED.store(store_enabled(), Ordering::Relaxed);
     let old_mode = cfg_cached().mode;
     CFG_FONT.store(fresh.font_px, Ordering::Relaxed);
     let m = CFG_CACHE.get_or_init(|| Mutex::new(fresh));
@@ -304,10 +310,9 @@ pub fn apply() {
 /// （此刻 Store 已可用，窗口已建立，托盘也已就位）。
 pub fn init() {
     perf::spawn();
-    // 整个进程只读这一次盘：填配置缓存 + 回填字号 + 回填开关。
+    // 整个进程只读这一次盘：填配置缓存 + 回填字号 + 回填开关（reload_cfg 内部完成）。
     // 之后绘制/定时器路径一律走缓存。
     reload_cfg();
-    ENABLED.store(store_enabled(), Ordering::Relaxed);
     let c = cfg_cached();
     float_log(&format!(
         "init: enabled={} mode={} double={} font={}",
