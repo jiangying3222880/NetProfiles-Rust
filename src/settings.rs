@@ -61,6 +61,8 @@ const IDC_FL_NIC_LIST: i32 = 131;
 /// 任务栏数据条自定义颜色：160..=163 自绘色块（名称/数值/↑/↓），164 恢复预设
 const IDC_FL_COLOR_BASE: i32 = 160;
 const IDC_FL_COLOR_RESET: i32 = 164;
+/// 双行布局下拉
+const IDC_FL_LAYOUT: i32 = 170;
 // 灵动岛：二级平铺子页签（200..=206），与顶层 140..=143、控件 300.. 互不冲突
 const IDC_IS_SUB_BASE: i32 = 200;
 const IS_SUB_PAGES: usize = 8;
@@ -856,6 +858,10 @@ unsafe fn save() {
     // 任务栏数据条（float.*）
     store.s_set_bool("float.enabled", get_check(IDC_FL_ON));
     store.s_set_bool("float.double", get_check(IDC_FL_DOUBLE));
+    store.s_set_int(
+        "float.double.layout",
+        SendMessageW(GetDlgItem(h(), IDC_FL_LAYOUT), CB_GETCURSEL, 0, 0).clamp(0, 1) as i64,
+    );
     store.s_set_bool("float.show.net", get_check(IDC_FL_NET));
     store.s_set_bool("float.show.cpu", get_check(IDC_FL_CPU));
     store.s_set_bool("float.show.mem", get_check(IDC_FL_MEM));
@@ -1382,7 +1388,8 @@ unsafe fn build() {
     *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H;
     flat_header("任务栏数据条", 14, 8, CW - 28, bold);
     check("启用任务栏数据条", 14, 38, 300, IDC_FL_ON);
-    check("双行显示（第一行网速，第二行其余指标）", 14, 64, 400, IDC_FL_DOUBLE);
+    check("双行显示", 14, 64, 100, IDC_FL_DOUBLE);
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP as u32, 120, 62, 346, 200, IDC_FL_LAYOUT);
     flat_header("显示项", 14, 96, CW - 28, bold);
     check("网速", 14, 122, 120, IDC_FL_NET);
     check("CPU", 154, 122, 120, IDC_FL_CPU);
@@ -1442,6 +1449,14 @@ unsafe fn build() {
 
     let fc = crate::float::cfg_now();
     FL_COLORS = fc.colors;
+    let cb = GetDlgItem(h(), IDC_FL_LAYOUT);
+    for t in [
+        "第一行 上传/下载 · 第二行 系统指标（默认）",
+        "第一行 上传·内存·磁盘 / 第二行 下载·CPU·GPU",
+    ] {
+        SendMessageW(cb, CB_ADDSTRING, 0, w(t).as_ptr() as LPARAM);
+    }
+    SendMessageW(cb, CB_SETCURSEL, fc.double_layout.clamp(0, 1) as usize, 0);
     set_check(IDC_FL_ON, crate::float::enabled());
     set_check(IDC_FL_DOUBLE, fc.double);
     set_check(IDC_FL_NET, fc.show_net);

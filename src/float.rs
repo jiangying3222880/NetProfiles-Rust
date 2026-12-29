@@ -127,8 +127,10 @@ struct Cfg {
     palette: i32,
     /// 左键动作：0=无，1=网络详情，2=历史流量，3=设置
     left_action: i32,
-    /// 双行：第一行网速，第二行其余指标。任务栏高度不够两行时自动降级单行。
+    /// 双行显示：任务栏高度不够两行时自动降级单行
     double: bool,
+    /// 双行布局：0 = 网速行/系统指标行；1 = 上传·内存·磁盘 / 下载·CPU·GPU
+    double_layout: i32,
     show_net: bool,
     show_cpu: bool,
     show_mem: bool,
@@ -151,6 +153,7 @@ impl Cfg {
             palette: st.s_int("float.palette", 0).clamp(0, 2) as i32,
             left_action: st.s_int("float.action.left", 1).clamp(0, 3) as i32,
             double: st.s_bool("float.double", false),
+            double_layout: st.s_int("float.double.layout", 0).clamp(0, 1) as i32,
             show_net: st.s_bool("float.show.net", true),
             show_cpu: st.s_bool("float.show.cpu", true),
             show_mem: st.s_bool("float.show.mem", true),
@@ -174,6 +177,20 @@ impl Cfg {
     /// 第二行（其余系统指标）有没有东西。
     fn metrics_on(&self) -> bool {
         self.show_cpu || self.show_mem || self.show_gpu || self.show_disk || self.show_battery
+    }
+    /// 当前布局下第一行有没有内容
+    fn first_on(&self) -> bool {
+        match self.double_layout {
+            1 => self.show_net || self.show_mem || self.show_disk,
+            _ => self.net_on(),
+        }
+    }
+    /// 当前布局下第二行有没有内容
+    fn second_on(&self) -> bool {
+        match self.double_layout {
+            1 => self.show_net || self.show_cpu || self.show_gpu || self.show_battery,
+            _ => self.metrics_on(),
+        }
     }
 }
 
@@ -239,6 +256,7 @@ pub struct FloatCfgPub {
     pub palette: i32,
     pub left_action: i32,
     pub double: bool,
+    pub double_layout: i32,
     pub show_net: bool,
     pub show_cpu: bool,
     pub show_mem: bool,
@@ -259,6 +277,7 @@ pub fn cfg_now() -> FloatCfgPub {
         palette: c.palette,
         left_action: c.left_action,
         double: c.double,
+        double_layout: c.double_layout,
         show_net: c.show_net,
         show_cpu: c.show_cpu,
         show_mem: c.show_mem,
@@ -517,7 +536,7 @@ unsafe fn window_height(h: HWND) -> (i32, bool) {
     let cfg = cfg_cached();
     if cfg.mode == 1 {
         let row = scale_for(h, cfg.font_px + 8);
-        return if cfg.double && cfg.net_on() && cfg.metrics_on() {
+        return if cfg.double && cfg.first_on() && cfg.second_on() {
             (row * 2, true)
         } else {
             (row, false)
@@ -531,10 +550,11 @@ unsafe fn window_height(h: HWND) -> (i32, bool) {
     } else {
         scale_for(h, 44)
     };
-    let want_double = cfg.double && cfg.net_on() && cfg.metrics_on();
-    // 两行各自要容下"字号 + 上下留白"。按当前字号动态算，不再写死 54：
-    // 默认 13px 字号 → 单行 19px → 38px 即可，40px 的默认任务栏刚好够两行。
-    let row_need = scale_for(h, cfg.font_px + 6);
+    let want_double = cfg.double && cfg.first_on() && cfg.second_on();
+    // 两行各自要容下"字号 + 少量上下留白"。默认 13px 字号 → 单行 17px →
+    // 34px 即可，40px 的默认任务栏够用；之前按 +6 算（38px）在高 DPI 缩放后
+    // 会超过任务栏高度而降级单行，用户勾了双行却看不到两行。
+    let row_need = scale_for(h, cfg.font_px + 4);
     if want_double && bar_h >= row_need * 2 {
         (bar_h - 2, true)
     } else {
@@ -551,17 +571,18 @@ unsafe fn measure_window_width(h: HWND) -> i32 {
     let old = SelectObject(mem_dc, font(h) as _);
     let pad = scale_for(h, 12);
     let gap = scale_for(h, 12);
-    let mut net_w = pad;
-    for (label, val) in net_segments(&s, &cfg) {
-        net_w += measure_dc(mem_dc, &label) + measure_dc(mem_dc, &val) + gap;
+    let (row1, row2) = row_segments(&s, &cfg);
+    let mut w1 = pad;
+    for (label, val) in &row1 {
+        w1 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
     }
-    let mut met_w = pad;
-    for (label, val) in metric_segments(&s, &cfg) {
-        met_w += measure_dc(mem_dc, &label) + measure_dc(mem_dc, &val) + gap;
+    let mut w2 = pad;
+    for (label, val) in &row2 {
+        w2 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
     }
     // 双行：两行各自独立，取较宽者；单行：两段接在同一行尾部，宽度必须相加。
     // 铁律是"画什么就量什么"——否则内容会被窗口右缘裁掉。
-    let w = if double { net_w.max(met_w) } else { net_w + (met_w - pad) };
+    let w = if double { w1.max(w2) } else { w1 + (w2 - pad) };
     SelectObject(mem_dc, old);
     DeleteDC(mem_dc);
     w
@@ -602,6 +623,41 @@ fn metric_segments(s: &perf::Snapshot, cfg: &Cfg) -> Vec<(String, String)> {
         }
     }
     v
+}
+
+/// 按布局生成两行内容；单行模式下两段会接在同一行。
+/// 布局 0（默认）：第一行网速 ↑↓，第二行系统指标。
+/// 布局 1（用户指定）：第一行 上传·内存·磁盘，第二行 下载·CPU·GPU。
+/// 各显示项的开关仍然生效；电池（若开启）归到第二行。
+fn row_segments(s: &perf::Snapshot, cfg: &Cfg) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    if cfg.double_layout != 1 {
+        return (net_segments(s, cfg), metric_segments(s, cfg));
+    }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    if cfg.show_net {
+        a.push(("↑".to_string(), perf::Snapshot::speed(s.tx_bps)));
+        b.push(("↓".to_string(), perf::Snapshot::speed(s.rx_bps)));
+    }
+    if cfg.show_mem {
+        a.push(("内存".to_string(), perf::Snapshot::pct(s.mem)));
+    }
+    if cfg.show_disk {
+        a.push(("磁盘".to_string(), perf::Snapshot::pct(s.disk)));
+    }
+    if cfg.show_cpu {
+        b.push(("CPU".to_string(), perf::Snapshot::pct(s.cpu)));
+    }
+    if cfg.show_gpu {
+        b.push(("GPU".to_string(), perf::Snapshot::pct(s.gpu)));
+    }
+    if cfg.show_battery {
+        if let Some(p) = s.battery {
+            let label = if s.charging { "⚡" } else { "🔋" };
+            b.push((label.to_string(), format!("{}%", p)));
+        }
+    }
+    (a, b)
 }
 
 /// 配色方案（0 深色 / 1 浅色 / 2 蓝色）
@@ -843,9 +899,10 @@ unsafe fn paint(hwnd: HWND) {
     let pad = scale_for(hwnd, 6);
     let gap = scale_for(hwnd, 12);
 
-    // 第一行：网速。双行时第二行画其余指标，单行时接在第一行尾部。
+    // 第一行：按布局生成。双行时第二行画另一组，单行时接在第一行尾部。
+    let (row1, row2) = row_segments(&s, &cfg);
     let mut x = pad;
-    for (label, val) in net_segments(&s, &cfg) {
+    for (label, val) in row1 {
         let (lc, vc) = match label.as_str() {
             "↑" => (pal.up, pal.val),
             "↓" => (pal.down, pal.val),
@@ -858,7 +915,7 @@ unsafe fn paint(hwnd: HWND) {
         x += gap;
     }
     let (y2, mut x2) = if double { (line_h, pad) } else { (0, x) };
-    for (label, val) in metric_segments(&s, &cfg) {
+    for (label, val) in row2 {
         let (lc, vc) = match label.as_str() {
             "⚡" | "🔋" => (pal.bat, pal.val),
             _ => (pal.label, pal.val),
