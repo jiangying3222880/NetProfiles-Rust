@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_INFORMATION,
-    STARTF_USESHOWWINDOW, STARTUPINFOW,
+    CreateMutexW, CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -174,7 +174,9 @@ fn run(args: &str) -> bool {
             null(),
             null(),
             0,
-            CREATE_NO_WINDOW | DETACHED_PROCESS,
+            // 注意：CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥，同时传会返回
+            // ERROR_INVALID_PARAMETER(87)，导致 CreateProcessW 直接失败。
+            CREATE_NO_WINDOW,
             null(),
             dir_w.as_ptr(),
             &si,

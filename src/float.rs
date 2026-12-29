@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W, InvalidateRect,
@@ -48,6 +48,8 @@ static CFG_FONT: AtomicI32 = AtomicI32::new(13);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// 独立悬浮窗是否已被用户拖动过（拖动后不再每秒复位到默认角）
 static DRAGGED: AtomicBool = AtomicBool::new(false);
+/// 任务栏内嵌是否成功（提权进程对 explorer 可能 SetParent 失败，失败时退化为顶层窗）
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
 /// 拖动起点：(鼠标屏幕 x, y, 窗口 left, top)
 static mut DRAG: Option<(i32, i32, i32, i32)> = None;
 
@@ -240,8 +242,27 @@ pub fn init() {
     // 之后绘制/定时器路径一律走缓存。
     reload_cfg();
     ENABLED.store(store_enabled(), Ordering::Relaxed);
+    let c = cfg_cached();
+    float_log(&format!(
+        "init: enabled={} mode={} double={} font={}",
+        enabled(), c.mode, c.double, c.font_px
+    ));
     if enabled() {
         unsafe { show_window() };
+    }
+}
+
+/// 启动诊断日志（只写少量关键节点，不随刷新刷屏）
+fn float_log(msg: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("netprofiles-runtime.log")))
+    else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "float: {}", msg);
     }
 }
 
@@ -273,7 +294,7 @@ unsafe fn build_window() {
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     wc.lpszClassName = class.as_ptr();
-    RegisterClassW(&wc);
+    let atom = RegisterClassW(&wc);
     // 先按顶层窗口创建（TrafficMonitor 同款：创建后再 SetParent 进任务栏）
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -289,24 +310,43 @@ unsafe fn build_window() {
         hinst,
         null(),
     );
+    float_log(&format!(
+        "build_window: RegisterClass={} CreateWindowEx={:?} err={}",
+        atom, hwnd, GetLastError()
+    ));
     HWND = Some(hwnd);
 }
 
-/// 挂进任务栏并摆到时钟/托盘区左边。SetParent 失败（极少数受限环境）就保持
-/// 顶层窗口浮在任务栏上方原位，功能不受影响。
+/// 挂进任务栏并摆到时钟/托盘区左边。
+/// **铁律**：只有 GetParent(h) == tray 才能把样式改成 WS_CHILD；
+/// 否则无父的 WS_CHILD 窗口会被 Windows 彻底隐藏（EnumWindows 都找不到），
+/// 这是提权进程 SetParent 失败时"数据条凭空消失"的根因。
+/// 失败时保持顶层置顶窗，视觉上贴在任务栏上方，功能不受影响。
 unsafe fn embed_and_place(h: HWND) {
     if cfg_cached().mode == 1 {
-        // 独立悬浮窗：顶层置顶窗口，可拖动
+        EMBEDDED.store(false, Ordering::Relaxed);
         SetParent(h, null_mut());
         SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
         SetWindowLongW(h, GWL_EXSTYLE, (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) as i32);
     } else {
         let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
-        if !tray.is_null() {
+        let ok = if !tray.is_null() {
             SetParent(h, tray);
-            // 子窗口要剥掉 POPUP 类的顶层样式，换成 CHILD
-            SetWindowLongW(h, GWL_STYLE, (WS_CHILD | WS_VISIBLE) as i32);
-        }
+            let err = GetLastError();
+            let embedded = GetParent(h) == tray;
+            if embedded {
+                SetWindowLongW(h, GWL_STYLE, (WS_CHILD | WS_VISIBLE) as i32);
+            } else {
+                SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
+                SetWindowLongW(h, GWL_EXSTYLE, (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) as i32);
+            }
+            float_log(&format!("embed: SetParent embedded={} err={}", embedded, err));
+            embedded
+        } else {
+            float_log("embed: Shell_TrayWnd 未找到");
+            false
+        };
+        EMBEDDED.store(ok, Ordering::Relaxed);
     }
     place(h);
 }
@@ -346,26 +386,52 @@ unsafe fn place_taskbar(h: HWND) {
     }
     let mut cr: RECT = zeroed();
     GetClientRect(tray, &mut cr);
-    // 兜底：主屏宽度（多屏时虚拟屏 > 主屏，不能用 cr.right）
-    let mut x = GetSystemMetrics(SM_CXSCREEN) - wd - scale_for(h, 4);
-    // Win10：托盘区（TrayNotifyWnd）
+    let embedded = EMBEDDED.load(Ordering::Relaxed);
+    // 锚点：Win10/11 都有 TrayNotifyWnd，其内部有 TrayClockWClass
     let hnotify = FindWindowExW(tray, null_mut(), w("TrayNotifyWnd").as_ptr(), null());
-    if !hnotify.is_null() {
-        // (0,0) 从 TrayNotifyWnd 客户区映射到 tray 客户区 = 它左上角在任务栏客户区的位置
-        let mut pt = POINT { x: 0, y: 0 };
-        MapWindowPoints(hnotify, tray, &mut pt, 1);
-        x = pt.x - wd - GAP;
-    } else {
-        // Win11：没有 TrayNotifyWnd，用时钟（TrayClockWClass）左缘做锚点
-        let hclock = FindWindowExW(tray, null_mut(), w("TrayClockWClass").as_ptr(), null());
-        if !hclock.is_null() {
+    let hclock = FindWindowExW(tray, null_mut(), w("TrayClockWClass").as_ptr(), null());
+    let (mut x, y) = if embedded {
+        // 兜底：主屏宽度（多屏时虚拟屏 > 主屏，不能用 cr.right）
+        let mut x = GetSystemMetrics(SM_CXSCREEN) - wd - scale_for(h, 4);
+        let anchor = if !hnotify.is_null() {
+            hnotify
+        } else if !hclock.is_null() {
+            hclock
+        } else {
+            null_mut()
+        };
+        if !anchor.is_null() {
+            // (0,0) 从锚点客户区映射到 tray 客户区 = 它左上角在任务栏客户区的位置
             let mut pt = POINT { x: 0, y: 0 };
-            MapWindowPoints(hclock, tray, &mut pt, 1);
+            MapWindowPoints(anchor, tray, &mut pt, 1);
             x = pt.x - wd - GAP;
         }
-    }
-    let y = (cr.bottom - ht) / 2;
+        (x, (cr.bottom - ht) / 2)
+    } else {
+        // 顶层模式：全部用屏幕坐标，贴在任务栏上沿、锚点左边
+        let mut x = GetSystemMetrics(SM_CXSCREEN) - wd - scale_for(h, 4);
+        let anchor = if !hnotify.is_null() {
+            hnotify
+        } else if !hclock.is_null() {
+            hclock
+        } else {
+            null_mut()
+        };
+        if !anchor.is_null() {
+            let mut ar: RECT = zeroed();
+            GetWindowRect(anchor, &mut ar);
+            x = ar.left - wd - GAP;
+        }
+        let mut tr: RECT = zeroed();
+        GetWindowRect(tray, &mut tr);
+        (x, tr.top - ht)
+    };
+    if x < 0 { x = 0; }
     MoveWindow(h, x, y, wd, ht, 0);
+    static LOG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOG_ONCE.swap(true, Ordering::Relaxed) {
+        float_log(&format!("place: embedded={} x={} y={} wd={} ht={} tray_cr={}", embedded, x, y, wd, ht, cr.bottom));
+    }
 }
 
 /// 窗口高度：单行 = 任务栏高；双行 = 任务栏够高（按字号动态判定）才生效，否则降级单行。
