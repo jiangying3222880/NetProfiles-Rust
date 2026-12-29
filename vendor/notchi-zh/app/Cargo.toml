@@ -5,7 +5,13 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Notchi: un notch vivo para Windows 10/11"
-build = "build.rs"
+# 作为 NetProfiles 的内置库编译时不跑 build.rs（宿主已有 manifest/图标，
+# 且离线环境无 embed-resource 依赖）；原 build.rs 保留在仓库中备查。
+build = false
+
+[lib]
+name = "notchi_app"
+path = "src/lib.rs"
 
 [[bin]]
 name = "notchi"
@@ -91,5 +97,4 @@ features = [
     "implement",
 ]
 
-[build-dependencies]
-embed-resource = "2.5"
+# [build-dependencies] embed-resource = "2.5"（同上，内置库模式不启用）

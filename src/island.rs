@@ -1,42 +1,27 @@
-//! 灵动岛：直接运行内置的 notchi 中文版源码组件（`vendor/notchi-zh`，MIT）。
+//! 灵动岛：notchi 中文版源码（`vendor/notchi-zh`，MIT）直接作为库链接进
+//! NetProfiles，在同一个进程的专用线程里运行完整灵动岛。
 //!
-//! 为什么用原版源码而不是自己画一颗胶囊：notchi 是一套完整的灵动岛应用
-//! （专辑封面、歌词、进度条、播放控制、国产播放器适配、番茄钟、喝水提醒、
-//! 剪贴板、文件架、通知中心监听、外设电量、全屏隐藏、中文设置页），
-//! 118 个 .rs 文件、743 项测试。自绘胶囊只能复刻外观，复刻不了这些能力，
-//! 所以按主人选定的方案把它作为 NetProfiles 的内置随行组件：
-//!
-//! * 源码归档在 `vendor/notchi-zh`（含 MIT LICENSE），编译产物随 NetProfiles
-//!   部署到 `Notchi/notchi.exe`；
-//! * 本模块只做生命周期控制：按 `island.enabled` 启停 notchi，提供打开
-//!   notchi 原生中文设置页的入口；
-//! * 启停走 notchi 自己的单实例命令（`--quit` / `--settings`），不硬杀进程，
-//!   保证它的配置与缓存正常落盘；
-//! * 关掉 notchi 的自启开关（改为由 NetProfiles 统一拉起），避免重复写
-//!   HKCU Run 自启动。
+//! 为什么不再单独拉起 notchi.exe：
+//! - 独立 exe 会被 UAC 提权后的宿主以高完整性级别启动，WinRT / D2D /
+//!   通知监听等组件在跨进程与高 IL 下不稳定，出现闪退；
+//! - 同进程内嵌后窗口、Direct2D 渲染、媒体/通知/外设/番茄钟等服务 100%
+//!   复用原版代码，但不再有第二进程、第二托盘图标、单实例互斥量与
+//!   `--quit`/`--settings` 命令行通讯；
+//! - 宿主 `panic = "unwind"`，灵动岛线程即使 panic 也只降级该线程，
+//!   不会带崩 NetProfiles 主程序，并会通过日志留下现场。
 //!
 //! 开关持久化在 profiles.json 的 `island.enabled`（兼容旧键 noticard.enabled）。
 
-use std::mem::zeroed;
-use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-    STARTUPINFOW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use notchi_app::Remote;
 
-/// notchi 的单实例互斥量名（见 vendor/notchi-zh/app/src/main.rs:79）
-const MUTEX_NAME: &str = "Local\\Notchi.Island";
-/// 组件相对 NetProfiles.exe 的路径
-const COMPONENT_DIR: &str = "Notchi";
-const COMPONENT_EXE: &str = "notchi.exe";
-
+/// 灵动岛线程是否在跑（线程退出时置 false）
+static RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<bool>> = Mutex::new(None);
-/// 串行化启停，防止设置页与启动流程同时拉起
+/// 串行化启停，防止设置页与启动流程同时操作
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// 设置页回填用
@@ -54,13 +39,13 @@ pub fn enabled() -> bool {
     st.s_bool("island.enabled", st.s_bool("noticard.enabled", true))
 }
 
-/// 进程启动时调用：按配置拉起内置 notchi。
+/// 进程启动时调用：按配置在同进程启动 notchi 灵动岛线程。
 pub fn init() {
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reload_cfg();
 }
 
-/// 设置页保存后调用：开关变化时立即启动或退出 notchi。
+/// 设置页保存后调用：开关变化时立即启动或退出灵动岛线程。
 pub fn reload_cfg() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let on = enabled();
@@ -79,7 +64,7 @@ pub fn reload_cfg() {
 /// 打开 notchi 自带的中文设置窗口（音乐/歌词/通知/番茄钟/外观等全部在这里）。
 pub fn open_settings() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !running() {
+    if !RUNNING.load(Ordering::Relaxed) {
         let mut st = crate::store::Store::load();
         st.s_set_bool("island.enabled", true);
         let _ = st.save();
@@ -88,115 +73,57 @@ pub fn open_settings() {
         }
         start();
     }
-    let _ = run("--settings");
-}
-
-/// 组件 exe 路径（NetProfiles.exe 同目录的 Notchi/notchi.exe）
-fn component_exe() -> Option<std::path::PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    Some(dir.join(COMPONENT_DIR).join(COMPONENT_EXE))
-}
-
-/// 组件是否在跑（查单实例命名互斥量；CreateMutexW + ERROR_ALREADY_EXISTS
-/// 不需要打开权限，跨权限级别也能准确判断）
-fn running() -> bool {
-    let name: Vec<u16> = w(MUTEX_NAME);
-    unsafe {
-        // Win32 铁律：CreateMutexW 成功时**不会**清零 LastError。
-        // float::init 刚在线程里留下 183(ERROR_ALREADY_EXISTS)，不先清零会把
-        // "首次创建成功"误判成"notchi 已在运行"，导致灵动岛永远不被拉起。
-        SetLastError(0);
-        let h: HANDLE = CreateMutexW(null(), 0, name.as_ptr());
-        if h.is_null() {
-            return false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if notchi_app::addon::signal_running(Remote::Settings).is_some() {
+            return;
         }
-        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
-        CloseHandle(h);
-        exists
+        std::thread::sleep(Duration::from_millis(100));
     }
+    write_log("打开灵动岛设置失败：helper 窗口未就绪");
 }
 
-/// 启动 notchi（无窗口句柄，静默后台）。
+/// 在专用线程里启动完整 notchi 灵动岛（同一进程，无外部 exe）。
 fn start() {
-    if running() {
-        return;
-    }
-    let Some(exe) = component_exe() else { return };
-    if !exe.is_file() {
-        write_log("notchi.exe 不存在，跳过灵动岛启动");
+    if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     disable_notchi_autostart();
-    match run("") {
-        Ok(()) => write_log("已启动内置灵动岛组件 notchi.exe"),
-        Err(e) => write_log(&format!("启动 notchi.exe 失败 GetLastError={}", e)),
-    }
-}
-
-/// 通过 notchi 的 --quit 命令优雅退出（等最多 3 秒），不硬杀。
-fn stop() {
-    if !running() {
+    let spawned = std::thread::Builder::new()
+        .name("notchi-island".into())
+        .spawn(|| {
+            let result = std::panic::catch_unwind(|| notchi_app::start_shared());
+            match result {
+                Ok(code) => write_log(&format!("灵动岛线程正常退出 code={code}")),
+                Err(_) => write_log("灵动岛线程 panic，宿主 NetProfiles 继续运行"),
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        RUNNING.store(false, Ordering::SeqCst);
+        write_log(&format!("启动灵动岛线程失败：{e}"));
         return;
     }
-    if run("--quit").is_ok() {
+    write_log("已在同进程启动内置灵动岛（notchi_app）");
+}
+
+/// 优雅退出灵动岛线程：向 notchi 的 helper 窗口发 Remote::Quit，
+/// 让它正常保存设置/数据并走出消息循环（不硬杀线程）。
+fn stop() {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    if notchi_app::addon::signal_running(Remote::Quit).is_some() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if !running() {
-                write_log("已退出内置灵动岛组件 notchi.exe");
+            if !RUNNING.load(Ordering::SeqCst) {
+                write_log("已退出内置灵动岛线程");
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    write_log("notchi.exe 未在 3 秒内退出，保留其自行收尾");
-}
-
-/// 运行组件：`args` 为空 = 启动，支持 `--quit` / `--settings`。
-fn run(args: &str) -> Result<(), u32> {
-    let Some(exe) = component_exe() else { return Err(2) };
-    let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let mut cmd: Vec<u16> = w("\"");
-    cmd.extend(exe.to_string_lossy().encode_utf16());
-    cmd.push('"' as u16);
-    if !args.is_empty() {
-        cmd.push(' ' as u16);
-        cmd.extend(args.encode_utf16());
-    }
-    cmd.push(0);
-
-    let dir_w: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let mut si: STARTUPINFOW = unsafe { zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE as u16;
-    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
-    let ok = unsafe {
-        // 同样先清零，失败时才能拿到本次 CreateProcessW 的真实错误码
-        SetLastError(0);
-        CreateProcessW(
-            null(),
-            cmd.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            // 注意：CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥，同时传会返回
-            // ERROR_INVALID_PARAMETER(87)，导致 CreateProcessW 直接失败。
-            CREATE_NO_WINDOW,
-            null(),
-            dir_w.as_ptr(),
-            &si,
-            &mut pi,
-        ) != 0
-    };
-    if ok {
-        unsafe {
-            let _ = CloseHandle(pi.hProcess);
-            let _ = CloseHandle(pi.hThread);
-        }
-        Ok(())
-    } else {
-        Err(unsafe { GetLastError() })
-    }
+    write_log("灵动岛线程未在 3 秒内退出，保留其自行收尾");
 }
 
 /// 把 notchi 的 autostart 关掉：由 NetProfiles 统一按 island.enabled 拉起，
@@ -236,8 +163,4 @@ fn write_log(msg: &str) {
         use std::io::Write;
         let _ = writeln!(f, "island: {}", msg);
     }
-}
-
-fn w(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

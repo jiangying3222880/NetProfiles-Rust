@@ -725,6 +725,10 @@ impl App {
         if self.tray.is_some() {
             return;
         }
+        // 由 NetProfiles 同进程承载时，宿主已有托盘图标，不再添加第二个。
+        if crate::SHARED_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         match Tray::add(self.helper) {
             Ok(t) => {
                 self.tray = Some(t);
