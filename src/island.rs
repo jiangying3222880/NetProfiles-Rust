@@ -24,13 +24,113 @@ static LAST: Mutex<Option<bool>> = Mutex::new(None);
 /// 串行化启停，防止设置页与启动流程同时操作
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 设置页回填用
+/// 设置页「灵动岛」标签填值 / 保存用（直接落在同一个设置窗内，不跳转）
 pub struct IslandCfg {
     pub enabled: bool,
+    pub hide_fullscreen: bool,
+    pub hide_in_capture: bool,
+    pub media_pill: bool,
+    pub lyrics_mode: bool,
+    pub lyrics_online: bool,
+    pub equalizer: bool,
+    pub notice_push: bool,
+    pub notice_wechat: bool,
+    pub devices: bool,
+    pub clock_date: bool,
+    pub notice_secs: i64,
+    /// 灵动岛大小百分比（80..160）
+    pub scale: i32,
+}
+
+fn notchi_settings_path() -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| std::path::PathBuf::from(d).join("Notchi").join("settings.json"))
 }
 
 pub fn cfg_now() -> IslandCfg {
-    IslandCfg { enabled: enabled() }
+    let val: serde_json::Value = notchi_settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let b = |k: &str, d: bool| val.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    let nb = |k: &str, d: bool| val.get("notices").and_then(|n| n.get(k)).and_then(|v| v.as_bool()).unwrap_or(d);
+    IslandCfg {
+        enabled: enabled(),
+        hide_fullscreen: b("hide_fullscreen", true),
+        hide_in_capture: b("hide_in_capture", false),
+        media_pill: val.get("media_keep").and_then(|v| v.as_str()) != Some("off"),
+        lyrics_mode: b("lyrics_mode", false),
+        lyrics_online: b("lyrics_online", true),
+        equalizer: b("equalizer", true),
+        notice_push: nb("push", true),
+        notice_wechat: nb("wechat", true),
+        devices: val.get("devices").and_then(|d| d.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
+        clock_date: b("clock_date", false),
+        notice_secs: val
+            .get("notices")
+            .and_then(|n| n.get("notice_secs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(6)
+            .clamp(2, 30),
+        scale: ((val.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) * 100.0).round() as i32)
+            .clamp(80, 160),
+    }
+}
+
+/// 把设置页「灵动岛」的改动同步到同进程运行中的 notchi：
+/// 优先走 WM_APP_NP_SETTINGS 即时生效并落盘；未运行时直接合并写 settings.json。
+pub fn apply_cfg(cfg: &IslandCfg) {
+    let patch = serde_json::json!({
+        "hide_fullscreen": cfg.hide_fullscreen,
+        "hide_in_capture": cfg.hide_in_capture,
+        "media_keep": if cfg.media_pill { "pill" } else { "off" },
+        "lyrics_mode": cfg.lyrics_mode,
+        "lyrics_online": cfg.lyrics_online,
+        "equalizer": cfg.equalizer,
+        "clock_date": cfg.clock_date,
+        "scale": cfg.scale as f64 / 100.0,
+        "notices": {
+            "push": cfg.notice_push,
+            "wechat": cfg.notice_wechat,
+            "notice_secs": cfg.notice_secs,
+        },
+        "devices": {
+            "enabled": cfg.devices,
+        },
+    });
+    if !notchi_app::apply_settings(&patch) {
+        merge_settings_file(&patch);
+    }
+}
+
+/// 灵动岛未运行时，把补丁递归合并进 settings.json（保留其余字段）
+fn merge_settings_file(patch: &serde_json::Value) {
+    let Some(path) = notchi_settings_path() else { return };
+    let mut cur: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({ "settings_version": 6, "autostart": false, "autostart_asked": true, "language": "Zh", "language_chosen": true }));
+    fn merge(dst: &mut serde_json::Value, src: &serde_json::Value) {
+        match (dst.as_object_mut(), src.as_object()) {
+            (Some(d), Some(s)) => {
+                for (k, v) in s {
+                    match (d.get_mut(k), v) {
+                        (Some(dv), sv) if dv.is_object() && sv.is_object() => merge(dv, sv),
+                        _ => { d.insert(k.clone(), v.clone()); }
+                    }
+                }
+            }
+            _ => *dst = src.clone(),
+        }
+    }
+    merge(&mut cur, patch);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&cur) {
+        let _ = std::fs::write(&path, text);
+    }
 }
 
 /// 灵动岛开关（读 profiles.json；兼容旧键 noticard.enabled）
@@ -61,28 +161,6 @@ pub fn reload_cfg() {
     *last = Some(on);
 }
 
-/// 打开 notchi 自带的中文设置窗口（音乐/歌词/通知/番茄钟/外观等全部在这里）。
-pub fn open_settings() {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !RUNNING.load(Ordering::Relaxed) {
-        let mut st = crate::store::Store::load();
-        st.s_set_bool("island.enabled", true);
-        let _ = st.save();
-        if let Ok(mut last) = LAST.lock() {
-            *last = Some(true);
-        }
-        start();
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if notchi_app::addon::signal_running(Remote::Settings).is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    write_log("打开灵动岛设置失败：helper 窗口未就绪");
-}
-
 /// 在专用线程里启动完整 notchi 灵动岛（同一进程，无外部 exe）。
 fn start() {
     if RUNNING.swap(true, Ordering::SeqCst) {
@@ -111,9 +189,11 @@ fn start() {
 /// 让它正常保存设置/数据并走出消息循环（不硬杀线程）。
 fn stop() {
     if !RUNNING.load(Ordering::SeqCst) {
+        // 兜底：即使状态不同步，也把本进程可能残留的 helper 关掉
+        let _ = notchi_app::signal_self(Remote::Quit);
         return;
     }
-    if notchi_app::addon::signal_running(Remote::Quit).is_some() {
+    if notchi_app::signal_self(Remote::Quit).is_some() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if !RUNNING.load(Ordering::SeqCst) {

@@ -21,6 +21,9 @@ pub const WM_APP_GPU_READY: u32 = WM_APP + 5;
 /// `notchi_core::addon::Remote`, `lParam`: su versión; D141). Devuelve 1 si
 /// esta instancia va a salir.
 pub const WM_APP_REMOTE: u32 = WM_APP + 6;
+/// 宿主 NetProfiles 同进程下发设置补丁（`lParam` 为 &serde_json::Value 指针，
+/// 同步 SendMessageTimeoutW，返回后才释放）。
+pub const WM_APP_NP_SETTINGS: u32 = WM_APP + 20;
 
 /// Un HWND que puede cruzar hilos (solo para PostMessage).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -44,6 +44,63 @@ mod winfmt;
 /// 是否由 NetProfiles 同进程承载（`app::try_add_tray` 据此跳过托盘图标）。
 pub static SHARED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 向同进程运行中的灵动岛下发设置补丁（同步等待应用完成并落盘）。
+/// 返回 false 表示灵动岛未运行或超时；调用方应回退为直接写 settings.json。
+pub fn apply_settings(patch: &serde_json::Value) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    unsafe {
+        let Ok(hwnd) = FindWindowW(crate::window::HELPER_CLASS, PCWSTR::null()) else {
+            return false;
+        };
+        // 只操作本进程的 helper 窗口，避免误伤同机上另一个 notchi 实例
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            crate::events::WM_APP_NP_SETTINGS,
+            WPARAM(0),
+            LPARAM(patch as *const serde_json::Value as isize),
+            SMTO_ABORTIFHUNG,
+            3000,
+            Some(&mut result),
+        );
+        ok.0 != 0 && result == 1
+    }
+}
+
+/// 向本进程内的灵动岛发远程命令（Quit / Settings），带 PID 校验。
+pub fn signal_self(remote: Remote) -> Option<bool> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    unsafe {
+        let hwnd = FindWindowW(crate::window::HELPER_CLASS, PCWSTR::null()).ok()?;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return None;
+        }
+        let version = notchi_core::addon::pack_version(env!("CARGO_PKG_VERSION"));
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            crate::events::WM_APP_REMOTE,
+            WPARAM(remote as usize),
+            LPARAM(version as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut result),
+        );
+        (ok.0 != 0).then_some(result == 1)
+    }
+}
+
 /// 在专用线程内启动完整 notchi 灵动岛；消息循环退出后返回。
 /// 调用方应包一层 `catch_unwind`，避免工作线程 panic 影响宿主进程。
 pub fn start_shared() -> i32 {

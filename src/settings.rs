@@ -57,9 +57,20 @@ const IDC_FL_PAL_BASE: i32 = 110;  // 110 深色 / 111 浅色 / 112 蓝色
 const IDC_FL_ACT_BASE: i32 = 120;  // 120 无 / 121 网络详情 / 122 历史流量 / 123 设置
 const IDC_FL_NIC_AUTO: i32 = 130;
 const IDC_FL_NIC_LIST: i32 = 131;
-// 灵动岛页（80..=85）
+// 灵动岛页（80..=97）：全部直接在本页设置，不跳转到外部窗口
 const IDC_IS_ON: i32 = 80;
-const IDC_IS_SETUP: i32 = 85;
+const IDC_IS_FS: i32 = 86;
+const IDC_IS_CAPTURE: i32 = 87;
+const IDC_IS_PILL: i32 = 88;
+const IDC_IS_LYRICS: i32 = 89;
+const IDC_IS_LYRICS_ONLINE: i32 = 90;
+const IDC_IS_EQ: i32 = 91;
+const IDC_IS_NOTICE_PUSH: i32 = 92;
+const IDC_IS_NOTICE_WECHAT: i32 = 93;
+const IDC_IS_DEVICES: i32 = 94;
+const IDC_IS_DATE: i32 = 95;
+const IDC_IS_STAY: i32 = 96;
+const IDC_IS_SCALE: i32 = 97;
 // 每页控件（三页复用，切换时换内容）
 const IDC_CONTENT: i32 = 20;
 // 配置切换面板
@@ -499,12 +510,36 @@ unsafe fn save() {
     );
     let nic = list_selected_text(h(), IDC_FL_NIC_LIST).unwrap_or_else(|| "auto".into());
     store.s_set_str("float.nic", &nic);
-    // 灵动岛（island.enabled）：细项全部在内置 notchi 自己的中文设置页里
-    store.s_set_bool("island.enabled", get_check(IDC_IS_ON));
+    // 灵动岛：开关键在 profiles.json，细项直接下发到同进程内置 notchi 并落盘
+    let ic = crate::island::IslandCfg {
+        enabled: get_check(IDC_IS_ON),
+        hide_fullscreen: get_check(IDC_IS_FS),
+        hide_in_capture: get_check(IDC_IS_CAPTURE),
+        media_pill: get_check(IDC_IS_PILL),
+        lyrics_mode: get_check(IDC_IS_LYRICS),
+        lyrics_online: get_check(IDC_IS_LYRICS_ONLINE),
+        equalizer: get_check(IDC_IS_EQ),
+        notice_push: get_check(IDC_IS_NOTICE_PUSH),
+        notice_wechat: get_check(IDC_IS_NOTICE_WECHAT),
+        devices: get_check(IDC_IS_DEVICES),
+        clock_date: get_check(IDC_IS_DATE),
+        notice_secs: get_text(GetDlgItem(h(), IDC_IS_STAY))
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(6)
+            .clamp(2, 30),
+        scale: get_text(GetDlgItem(h(), IDC_IS_SCALE))
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(100)
+            .clamp(80, 160),
+    };
+    store.s_set_bool("island.enabled", ic.enabled);
     if let Err(e) = store.save() {
         MessageBoxW(h(), w(&e).as_ptr(), w("保存失败").as_ptr(), 0x10);
         return;
     }
+    crate::island::apply_cfg(&ic);
     // 开机自启
     let want = get_check(IDC_AUTOSTART);
     let cur = netinfo::is_auto_start();
@@ -869,6 +904,9 @@ unsafe fn build() {
 
     // ===== 第 1 页：托盘动作 =====
     *std::ptr::addr_of_mut!(BUILDING) = Some(1);
+    // 控件 y 沿用旧版 120px 顶栏的坐标；平铺标签后顶部只有 44px，
+    // 统一上移 76px，消掉页签下方那一截空白。
+    *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H - 120;
     // ===== 设置对象 =====
     let l = ctl("STATIC", "设置对象:", SS_RIGHT as u32, 14, 120, 70, 18, -1);
     let _ = l;
@@ -1055,34 +1093,54 @@ unsafe fn build() {
         SendMessageW(lb, LB_SETCURSEL as u32, sel as WPARAM, 0);
     }
 
-    // ===== 第 3 页：灵动岛（内置 notchi 中文版源码组件） =====
+    // ===== 第 3 页：灵动岛（内置 notchi 源码，全部在本页平铺设置） =====
     *std::ptr::addr_of_mut!(BUILDING) = Some(3);
+    *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H;
     flat_header("灵动岛", 14, 8, CW - 28, bold);
-    check("启用灵动岛（屏幕正上方）", 14, 38, 300, IDC_IS_ON);
-    ctl(
-        "BUTTON",
-        "打开灵动岛完整设置…",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        14,
-        78,
-        220,
-        32,
-        IDC_IS_SETUP,
-    );
-    flat_header("内置功能", 14, 130, CW - 28, bold);
+    check("启用灵动岛（屏幕正上方）", 14, 36, 300, IDC_IS_ON);
+    flat_header("显示与交互", 14, 66, CW - 28, bold);
+    check("全屏应用时隐藏", 14, 92, 210, IDC_IS_FS);
+    check("截图 / 录屏时隐藏", 240, 92, 220, IDC_IS_CAPTURE);
+    check("播放时显示音乐胶囊", 14, 118, 210, IDC_IS_PILL);
+    check("展开时显示歌词", 240, 118, 220, IDC_IS_LYRICS);
+    check("在线搜索歌词", 14, 144, 210, IDC_IS_LYRICS_ONLINE);
+    check("显示均衡器", 240, 144, 220, IDC_IS_EQ);
+    check("系统通知提醒", 14, 170, 210, IDC_IS_NOTICE_PUSH);
+    check("微信消息提醒", 240, 170, 220, IDC_IS_NOTICE_WECHAT);
+    check("外设电量", 14, 196, 210, IDC_IS_DEVICES);
+    check("关闭态显示日期", 240, 196, 220, IDC_IS_DATE);
+    flat_header("细节", 14, 226, CW - 28, bold);
+    let ls = ctl("STATIC", "通知停留秒数（2-30）", 0, 14, 254, 150, 18, -1);
+    let _ = ls;
+    ctl("EDIT", "6", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 168, 250, 60, 24, IDC_IS_STAY);
+    let lsc = ctl("STATIC", "大小百分比（80-160）", 0, 248, 254, 150, 18, -1);
+    let _ = lsc;
+    ctl("EDIT", "100", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 402, 250, 60, 24, IDC_IS_SCALE);
     let tipi = ctl(
         "STATIC",
-        "采用 notchi 原版源码（MIT），完整支持：专辑封面 / 歌词 / 进度条 /\r\n播放控制 / 国产播放器适配 / 系统通知大卡 / 番茄钟 / 喝水提醒 /\r\n剪贴板 / 文件架 / 外设电量 / 全屏自动隐藏。\r\n点上方按钮打开灵动岛自己的中文设置页调整全部细节。",
+        "采用 notchi 原版源码（MIT）：专辑封面 / 播放控制 / 番茄钟 / 喝水提醒 /\r\n剪贴板 / 文件架等能力全部内置，保存后立即生效，无需重启。",
         0,
         14,
-        162,
+        290,
         CW - 28,
-        88,
+        42,
         -1,
     );
     let _ = tipi;
     let ic = crate::island::cfg_now();
     set_check(IDC_IS_ON, ic.enabled);
+    set_check(IDC_IS_FS, ic.hide_fullscreen);
+    set_check(IDC_IS_CAPTURE, ic.hide_in_capture);
+    set_check(IDC_IS_PILL, ic.media_pill);
+    set_check(IDC_IS_LYRICS, ic.lyrics_mode);
+    set_check(IDC_IS_LYRICS_ONLINE, ic.lyrics_online);
+    set_check(IDC_IS_EQ, ic.equalizer);
+    set_check(IDC_IS_NOTICE_PUSH, ic.notice_push);
+    set_check(IDC_IS_NOTICE_WECHAT, ic.notice_wechat);
+    set_check(IDC_IS_DEVICES, ic.devices);
+    set_check(IDC_IS_DATE, ic.clock_date);
+    set_text(GetDlgItem(h(), IDC_IS_STAY), &ic.notice_secs.to_string());
+    set_text(GetDlgItem(h(), IDC_IS_SCALE), &ic.scale.to_string());
 
     // ===== 底部按钮（主按钮靠右，owner-draw 实心蓝底） =====
     *std::ptr::addr_of_mut!(BUILDING) = None;
@@ -1161,7 +1219,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 点「自动」= 清空网卡列表选中
                     SendMessageW(GetDlgItem(hwnd, IDC_FL_NIC_LIST), LB_SETCURSEL as u32, (-1isize) as WPARAM, 0);
                 }
-                IDC_IS_SETUP => crate::island::open_settings(),
                 IDC_IMPORT => do_import(),
                 IDC_EXPORT => do_export(),
                 IDC_IMPORT_CSV => do_import_csv(),

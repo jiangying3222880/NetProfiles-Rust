@@ -6,7 +6,8 @@ use crate::activities;
 use crate::clock;
 use crate::commands::{ClipCmd, Command, MediaCmd, PomodoroCmd, ShelfCmd, TodoCmd};
 use crate::events::{
-    AppEvent, EventSink, SendHwnd, WM_APP_APPBAR, WM_APP_EVENT, WM_APP_FRAME, WM_APP_GPU_READY, WM_APP_REMOTE, WM_APP_TRAY,
+    AppEvent, EventSink, SendHwnd, WM_APP_APPBAR, WM_APP_EVENT, WM_APP_FRAME, WM_APP_GPU_READY, WM_APP_NP_SETTINGS,
+    WM_APP_REMOTE, WM_APP_TRAY,
 };
 use crate::gfx::{px_rect, px_union, scale_about, union_rect, Canvas, Gfx, HitMask, Renderer};
 use crate::island::{shoulder_for, Geom, Island, HIT_MARGIN, MAX_SHOULDER};
@@ -1281,6 +1282,39 @@ impl App {
             return Some(LRESULT(0));
         }
         match msg {
+            WM_APP_NP_SETTINGS => {
+                // 宿主 NetProfiles 同进程同步发来的设置补丁：只覆盖补丁里的字段，
+                // 其余中文设置（番茄钟 / 玻璃 / 皮肤等）保持用户原值。
+                let patch = unsafe { &*(lp.0 as *const serde_json::Value) };
+                if let Some(obj) = patch.as_object() {
+                    if let Ok(mut merged) = serde_json::to_value(&self.st.settings) {
+                        if let Some(target) = merged.as_object_mut() {
+                            for (k, v) in obj {
+                                // 嵌套对象（notices / devices / pomodoro…）递归合并，
+                                // 只覆盖补丁点名的字段，其余保持用户原值。
+                                match (target.get_mut(k), v) {
+                                    (Some(serde_json::Value::Object(dst)), serde_json::Value::Object(src)) => {
+                                        for (sk, sv) in src {
+                                            dst.insert(sk.clone(), sv.clone());
+                                        }
+                                    }
+                                    _ => {
+                                        target.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(new) = serde_json::from_value::<notchi_core::settings::Settings>(merged) {
+                            let changed = new != self.st.settings;
+                            self.apply_settings(new);
+                            if changed {
+                                self.save_settings_now();
+                            }
+                        }
+                    }
+                }
+                Some(LRESULT(1))
+            }
             WM_APP_TRAY => {
                 let ev = (lp.0 & 0xffff) as u32;
                 match ev {
