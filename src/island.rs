@@ -24,84 +24,30 @@ static LAST: Mutex<Option<bool>> = Mutex::new(None);
 /// 串行化启停，防止设置页与启动流程同时操作
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 设置页「灵动岛」标签填值 / 保存用（直接落在同一个设置窗内，不跳转）
-pub struct IslandCfg {
-    pub enabled: bool,
-    pub hide_fullscreen: bool,
-    pub hide_in_capture: bool,
-    pub media_pill: bool,
-    pub lyrics_mode: bool,
-    pub lyrics_online: bool,
-    pub equalizer: bool,
-    pub notice_push: bool,
-    pub notice_wechat: bool,
-    pub devices: bool,
-    pub clock_date: bool,
-    pub notice_secs: i64,
-    /// 灵动岛大小百分比（80..160）
-    pub scale: i32,
-}
-
 /// 必须复用 notchi 原版路径（`%APPDATA%\Notchi\settings.json`，可被 STABAR_HOME 覆盖）。
 /// 曾经误用 `%LOCALAPPDATA%\Notchi\`（那是缓存/日志目录），导致设置页读到一份
 /// 自己写出来的垃圾配置：点保存后重开永远显示默认值，真实灵动岛也读不到改动。
-fn notchi_settings_path() -> Option<std::path::PathBuf> {
+pub fn notchi_settings_path() -> Option<std::path::PathBuf> {
     Some(notchi_app::paths::settings_path())
 }
 
-pub fn cfg_now() -> IslandCfg {
-    let val: serde_json::Value = notchi_settings_path()
+/// 读取 notchi 原版完整设置（不裁剪字段）：设置页 7 个平铺子页直接按
+/// 字段路径读写这份 JSON，这样新增字段不用再改 Rust 结构体。
+pub fn cfg_json() -> serde_json::Value {
+    notchi_settings_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let b = |k: &str, d: bool| val.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-    let nb = |k: &str, d: bool| val.get("notices").and_then(|n| n.get(k)).and_then(|v| v.as_bool()).unwrap_or(d);
-    IslandCfg {
-        enabled: enabled(),
-        hide_fullscreen: b("hide_fullscreen", true),
-        hide_in_capture: b("hide_in_capture", false),
-        media_pill: val.get("media_keep").and_then(|v| v.as_str()) != Some("off"),
-        lyrics_mode: b("lyrics_mode", false),
-        lyrics_online: b("lyrics_online", true),
-        equalizer: b("equalizer", true),
-        notice_push: nb("push", true),
-        notice_wechat: nb("wechat", true),
-        devices: val.get("devices").and_then(|d| d.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
-        clock_date: b("clock_date", false),
-        notice_secs: val
-            .get("notices")
-            .and_then(|n| n.get("notice_secs"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(6)
-            .clamp(2, 30),
-        scale: ((val.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) * 100.0).round() as i32)
-            .clamp(80, 160),
-    }
+        .unwrap_or(serde_json::Value::Null)
 }
 
-/// 把设置页「灵动岛」的改动同步到同进程运行中的 notchi：
+/// 把设置页的补丁同步到同进程运行中的 notchi：
 /// 优先走 WM_APP_NP_SETTINGS 即时生效并落盘；未运行时直接合并写 settings.json。
-pub fn apply_cfg(cfg: &IslandCfg) {
-    let patch = serde_json::json!({
-        "hide_fullscreen": cfg.hide_fullscreen,
-        "hide_in_capture": cfg.hide_in_capture,
-        "media_keep": if cfg.media_pill { "pill" } else { "off" },
-        "lyrics_mode": cfg.lyrics_mode,
-        "lyrics_online": cfg.lyrics_online,
-        "equalizer": cfg.equalizer,
-        "clock_date": cfg.clock_date,
-        "scale": cfg.scale as f64 / 100.0,
-        "notices": {
-            "push": cfg.notice_push,
-            "wechat": cfg.notice_wechat,
-            "notice_secs": cfg.notice_secs,
-        },
-        "devices": {
-            "enabled": cfg.devices,
-        },
-    });
-    if !notchi_app::apply_settings(&patch) {
-        merge_settings_file(&patch);
+pub fn apply_patch(patch: &serde_json::Value) {
+    if !patch.as_object().map_or(false, |o| !o.is_empty()) {
+        return;
+    }
+    if !notchi_app::apply_settings(patch) {
+        merge_settings_file(patch);
     }
 }
 

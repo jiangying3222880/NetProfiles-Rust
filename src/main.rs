@@ -545,6 +545,12 @@ fn devtools_dispatch(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
             if let Some(t) = std::env::args().find(|a| a.starts_with("/setpage=")) {
                 settings::debug_select_page(t["/setpage=".len()..].parse().unwrap_or(0));
             }
+            if let Some(t) = std::env::args().find(|a| a.starts_with("/settop=")) {
+                settings::debug_select_top(t["/settop=".len()..].parse().unwrap_or(0));
+            }
+            if let Some(t) = std::env::args().find(|a| a.starts_with("/setsub=")) {
+                settings::debug_select_island_sub(t["/setsub=".len()..].parse().unwrap_or(0));
+            }
         }
         // /memo：直接打开地址备忘（截图核对多 IP 版式用）
         if std::env::args().any(|a| a == "/memo") {

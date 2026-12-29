@@ -58,20 +58,21 @@ const IDC_FL_PAL_BASE: i32 = 110;  // 110 深色 / 111 浅色 / 112 蓝色
 const IDC_FL_ACT_BASE: i32 = 120;  // 120 无 / 121 网络详情 / 122 历史流量 / 123 设置
 const IDC_FL_NIC_AUTO: i32 = 130;
 const IDC_FL_NIC_LIST: i32 = 131;
-// 灵动岛页（80..=97）：全部直接在本页设置，不跳转到外部窗口
+// 灵动岛：二级平铺子页签（200..=206），与顶层 140..=143、控件 300.. 互不冲突
+const IDC_IS_SUB_BASE: i32 = 200;
+const IS_SUB_PAGES: usize = 8;
+/// 灵动岛启用开关（唯一落在 profiles.json 的灵动岛键）
 const IDC_IS_ON: i32 = 80;
-const IDC_IS_FS: i32 = 86;
-const IDC_IS_CAPTURE: i32 = 87;
-const IDC_IS_PILL: i32 = 88;
-const IDC_IS_LYRICS: i32 = 89;
-const IDC_IS_LYRICS_ONLINE: i32 = 90;
-const IDC_IS_EQ: i32 = 91;
-const IDC_IS_NOTICE_PUSH: i32 = 92;
-const IDC_IS_NOTICE_WECHAT: i32 = 93;
-const IDC_IS_DEVICES: i32 = 94;
-const IDC_IS_DATE: i32 = 95;
-const IDC_IS_STAY: i32 = 96;
-const IDC_IS_SCALE: i32 = 97;
+/// 页面顺序列表 / 上移 / 下移
+const IDC_IS_ORDER: i32 = 300;
+const IDC_IS_ORDER_UP: i32 = 301;
+const IDC_IS_ORDER_DOWN: i32 = 302;
+/// 关于页：打开数据目录 / 日志 / 许可证
+const IDC_IS_OPEN_DIR: i32 = 303;
+const IDC_IS_OPEN_LOG: i32 = 304;
+const IDC_IS_OPEN_CFG: i32 = 305;
+/// 灵动岛所有设置控件的起始 ID（含上面 300..305，之后按 BUILD_IS_ID 递增）
+const IDC_IS_BASE: i32 = 306;
 // 每页控件（三页复用，切换时换内容）
 const IDC_CONTENT: i32 = 20;
 // 配置切换面板
@@ -121,6 +122,46 @@ static mut BUILDING: Option<usize> = None;
 /// 登记期间的 Y 偏移（给顶部页签栏让位）
 static mut BUILD_DY: i32 = 0;
 
+// ===== 灵动岛完整设置（原版 settings.json 全字段，7 个平铺子页） =====
+/// 当前灵动岛子页
+static mut IS_SUB: usize = 0;
+/// 每个子页的控件清单（顶层第 3 页显隐之外，再按子页切显隐）
+static mut IS_SUB_CTRLS: [Vec<HWND>; IS_SUB_PAGES] = [
+    Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+];
+/// 正在往哪个灵动岛子页登记控件；None = 子页签栏本身（所有子页都可见）
+static mut BUILDING_SUB: Option<usize> = None;
+/// 控件 ID 自动分配器
+static mut BUILD_IS_ID: i32 = IDC_IS_BASE;
+/// 打开设置窗时读到的原版完整配置
+static mut IS_CFG: Option<serde_json::Value> = None;
+/// 控件 ID → settings.json 字段路径
+static mut IS_FIELDS: Vec<(i32, Field)> = Vec::new();
+/// 页面顺序（LISTBOX 内容，保存时写 pages.order）
+static mut IS_ORDER: Vec<String> = Vec::new();
+
+#[derive(Clone, Copy)]
+enum Field {
+    /// 复选框 → bool
+    Bool(&'static str),
+    /// 整数输入框 → 上下限内整数
+    Int(&'static str, i64, i64),
+    /// 小数输入框 → 上下限内浮点
+    Float(&'static str, f64, f64),
+    /// 文本输入框 → string
+    Str(&'static str),
+    /// 逗号分隔文本 → string 数组
+    StrList(&'static str),
+    /// 下拉框 → 枚举字符串（字段路径 / serde 值 / 界面中文标签）
+    Enum(&'static str, &'static [&'static str], &'static [&'static str]),
+    /// 百分比输入框（80..160）→ /100.0 的浮点
+    Percent(&'static str, i32, i32),
+    /// 语言下拉：选「跟随系统」时 language_chosen=false
+    Language,
+    /// 勾选时写 "Primary"（不勾选则保持原值）
+    PrimaryIfTrue(&'static str),
+}
+
 unsafe fn h() -> HWND {
     match &*std::ptr::addr_of!(HWND) {
         Some(x) => *x,
@@ -129,6 +170,23 @@ unsafe fn h() -> HWND {
 }
 
 /// 调试用：直接切到指定显示内容页（0 配置切换 / 1 网卡详情 / 2 快捷入口），供截图核对版式
+/// 调试用：直接切到指定顶层页 / 灵动岛子页（配合 /settings /settop= /setsub= 截图核对版式）
+pub fn debug_select_top(p: usize) {
+    unsafe {
+        show_top(p.min(TOP_PAGES - 1));
+        for i in 0..TOP_PAGES as i32 {
+            let hb = GetDlgItem(h(), IDC_TAB_BASE + i);
+            if !hb.is_null() {
+                InvalidateRect(hb, null(), 0);
+            }
+        }
+    }
+}
+
+pub fn debug_select_island_sub(p: usize) {
+    unsafe { show_island_sub(p.min(IS_SUB_PAGES - 1)) };
+}
+
 pub fn debug_select_page(p: usize) {
     unsafe {
         let hw = h();
@@ -158,6 +216,15 @@ pub fn show(parent: HWND) {
         for v in (*std::ptr::addr_of_mut!(PAGE_CTRLS)).iter_mut() {
             v.clear();
         }
+        for v in (*std::ptr::addr_of_mut!(IS_SUB_CTRLS)).iter_mut() {
+            v.clear();
+        }
+        IS_SUB = 0;
+        IS_CFG = None;
+        IS_FIELDS = Vec::new();
+        IS_ORDER = Vec::new();
+        BUILDING_SUB = None;
+        BUILD_IS_ID = IDC_IS_BASE;
         let store = crate::ui_main::store();
         CONTENT = [store.content_of(0), store.content_of(1), store.content_of(2)];
         CFG = [
@@ -246,12 +313,232 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
     // 按页登记，换页时整页切显隐
     if let Some(p) = *std::ptr::addr_of!(BUILDING) {
         (*std::ptr::addr_of_mut!(PAGE_CTRLS))[p].push(h);
+        // 灵动岛页再按二级子页登记（子页签栏本身 BUILDING_SUB=None，始终可见）
+        if p == 3 {
+            if let Some(s) = *std::ptr::addr_of!(BUILDING_SUB) {
+                (*std::ptr::addr_of_mut!(IS_SUB_CTRLS))[s].push(h);
+            }
+        }
     }
     h
 }
 
 unsafe fn check(text: &str, x: i32, y: i32, wd: i32, id: i32) -> HWND {
     ctl("BUTTON", text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, x, y, wd, 22, id)
+}
+
+// ===== 灵动岛设置：按字段路径读写原版 settings.json =====
+fn is_get<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = v;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn is_bool(path: &str, d: bool) -> bool {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path).and_then(|x| x.as_bool()).unwrap_or(d),
+            None => d,
+        }
+    }
+}
+
+fn is_i64(path: &str, d: i64) -> i64 {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path).and_then(|x| x.as_i64()).unwrap_or(d),
+            None => d,
+        }
+    }
+}
+
+fn is_f64(path: &str, d: f64) -> f64 {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path).and_then(|x| x.as_f64()).unwrap_or(d),
+            None => d,
+        }
+    }
+}
+
+fn is_str(path: &str, d: &str) -> String {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path).and_then(|x| x.as_str()).unwrap_or(d).to_string(),
+            None => d.to_string(),
+        }
+    }
+}
+
+fn is_primary(path: &str) -> bool {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path).and_then(|x| x.as_str()).map_or(true, |s| s == "Primary"),
+            None => true,
+        }
+    }
+}
+
+fn is_list(path: &str) -> Vec<String> {
+    unsafe {
+        match &*std::ptr::addr_of!(IS_CFG) {
+            Some(v) => is_get(v, path)
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(|t| t.to_string())).collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// 在补丁里按 "a.b.c" 路径建立嵌套对象并写值
+fn patch_set(patch: &mut serde_json::Value, path: &str, val: serde_json::Value) {
+    let segs: Vec<&str> = path.split('.').collect();
+    let mut cur = patch;
+    for seg in &segs[..segs.len() - 1] {
+        let obj = cur.as_object_mut().expect("patch must be object");
+        cur = obj.entry(*seg).or_insert_with(|| serde_json::json!({}));
+        if !cur.is_object() {
+            *cur = serde_json::json!({});
+        }
+    }
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert(segs[segs.len() - 1].to_string(), val);
+    }
+}
+
+unsafe fn next_is_id() -> i32 {
+    let id = *std::ptr::addr_of!(BUILD_IS_ID);
+    *std::ptr::addr_of_mut!(BUILD_IS_ID) = id + 1;
+    id
+}
+
+/// 登记一个灵动岛设置控件：创建 + 从 IS_CFG 回填 + 记录字段路径
+unsafe fn field_ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: i32, field: Field) -> HWND {
+    let id = next_is_id();
+    let hw = ctl(class, text, style, x, y, wd, ht, id);
+    match field {
+        Field::Bool(p) => set_check(id, is_bool(p, false)),
+        Field::Int(p, _, _) => set_text(hw, &is_i64(p, 0).to_string()),
+        Field::Float(p, _, _) => set_text(hw, &format!("{:.3}", is_f64(p, 0.0))),
+        Field::Str(p) => set_text(hw, &is_str(p, "")),
+        Field::StrList(p) => set_text(hw, &is_list(p).join(", ")),
+        Field::Percent(p, _, _) => set_text(hw, &((is_f64(p, 1.0) * 100.0).round() as i64).to_string()),
+        Field::Enum(p, vals, labels) => {
+            for &o in labels {
+                SendMessageW(hw, CB_ADDSTRING, 0, w(o).as_ptr() as isize);
+            }
+            let cur = is_str(p, vals.first().copied().unwrap_or(""));
+            let sel = vals.iter().position(|&o| o == cur).unwrap_or(0);
+            SendMessageW(hw, CB_SETCURSEL, sel, 0);
+        }
+        Field::Language => {
+            for o in ["跟随系统", "English", "Español", "中文"] {
+                SendMessageW(hw, CB_ADDSTRING, 0, w(o).as_ptr() as isize);
+            }
+            let chosen = is_bool("language_chosen", true);
+            let sel = if !chosen {
+                0
+            } else {
+                match is_str("language", "Zh").as_str() {
+                    "En" => 1,
+                    "Es" => 2,
+                    _ => 3,
+                }
+            };
+            SendMessageW(hw, CB_SETCURSEL, sel, 0);
+        }
+        Field::PrimaryIfTrue(p) => set_check(id, is_primary(p)),
+    }
+    (*std::ptr::addr_of_mut!(IS_FIELDS)).push((id, field));
+    hw
+}
+
+/// 复选框快捷构造（自动分配 ID + 字段登记）
+unsafe fn f_check(text: &str, x: i32, y: i32, wd: i32, path: &'static str) -> HWND {
+    field_ctl("BUTTON", text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, x, y, wd, 22, Field::Bool(path))
+}
+
+/// 数字/文本输入框 + 左侧标签
+unsafe fn f_edit(label: &str, lx: i32, y: i32, lw: i32, ex: i32, ew: i32, field: Field) -> HWND {
+    let _ = ctl("STATIC", label, 0, lx, y + 3, lw, 18, -1);
+    field_ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, ex, y, ew, 24, field)
+    // 注：field_ctl 的第 2 个参数是初始文本，填值在回填分支里统一做
+}
+
+/// 下拉框 + 左侧标签
+unsafe fn f_combo(
+    label: &str,
+    lx: i32,
+    y: i32,
+    lw: i32,
+    ex: i32,
+    ew: i32,
+    vals: &'static [&'static str],
+    labels: &'static [&'static str],
+    path: &'static str,
+) -> HWND {
+    let _ = ctl("STATIC", label, 0, lx, y + 3, lw, 18, -1);
+    field_ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, ex, y, ew, 200, Field::Enum(path, vals, labels))
+}
+
+/// 收集灵动岛所有控件的值，生成递归补丁
+unsafe fn collect_island_patch() -> serde_json::Value {
+    let mut patch = serde_json::json!({});
+    let fields = (*std::ptr::addr_of!(IS_FIELDS)).clone();
+    for (id, f) in fields {
+        let hw = GetDlgItem(h(), id);
+        match f {
+            Field::Bool(p) => patch_set(&mut patch, p, serde_json::json!(get_check(id))),
+            Field::Int(p, lo, hi) => {
+                let v = get_text(hw).trim().parse::<i64>().unwrap_or(lo).clamp(lo, hi);
+                patch_set(&mut patch, p, serde_json::json!(v));
+            }
+            Field::Float(p, lo, hi) => {
+                let v = get_text(hw).trim().parse::<f64>().unwrap_or(lo).clamp(lo, hi);
+                patch_set(&mut patch, p, serde_json::json!(v));
+            }
+            Field::Str(p) => patch_set(&mut patch, p, serde_json::json!(get_text(hw))),
+            Field::StrList(p) => {
+                let arr: Vec<String> = get_text(hw)
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                patch_set(&mut patch, p, serde_json::json!(arr));
+            }
+            Field::Enum(p, vals, _) => {
+                let i = SendMessageW(hw, CB_GETCURSEL, 0, 0);
+                let s = if i < 0 { vals.first().copied().unwrap_or("") } else { vals.get(i as usize).copied().unwrap_or("") };
+                patch_set(&mut patch, p, serde_json::json!(s));
+            }
+            Field::Percent(p, lo, hi) => {
+                let v = get_text(hw).trim().parse::<i32>().unwrap_or(100).clamp(lo, hi);
+                patch_set(&mut patch, p, serde_json::json!(v as f64 / 100.0));
+            }
+            Field::Language => {
+                let i = SendMessageW(hw, CB_GETCURSEL, 0, 0);
+                let (chosen, lang) = match i {
+                    0 => (false, "Zh"),
+                    1 => (true, "En"),
+                    2 => (true, "Es"),
+                    _ => (true, "Zh"),
+                };
+                patch_set(&mut patch, "language_chosen", serde_json::json!(chosen));
+                patch_set(&mut patch, "language", serde_json::json!(lang));
+            }
+            Field::PrimaryIfTrue(p) => {
+                if get_check(id) {
+                    patch_set(&mut patch, p, serde_json::json!("Primary"));
+                }
+            }
+        }
+    }
+    // 页面顺序（上移/下移按钮直接改 IS_ORDER）
+    patch_set(&mut patch, "pages.order", serde_json::json!(*std::ptr::addr_of!(IS_ORDER)));
+    patch
 }
 
 unsafe fn load_page_controls() {
@@ -511,36 +798,14 @@ unsafe fn save() {
     );
     let nic = list_selected_text(h(), IDC_FL_NIC_LIST).unwrap_or_else(|| "auto".into());
     store.s_set_str("float.nic", &nic);
-    // 灵动岛：开关键在 profiles.json，细项直接下发到同进程内置 notchi 并落盘
-    let ic = crate::island::IslandCfg {
-        enabled: get_check(IDC_IS_ON),
-        hide_fullscreen: get_check(IDC_IS_FS),
-        hide_in_capture: get_check(IDC_IS_CAPTURE),
-        media_pill: get_check(IDC_IS_PILL),
-        lyrics_mode: get_check(IDC_IS_LYRICS),
-        lyrics_online: get_check(IDC_IS_LYRICS_ONLINE),
-        equalizer: get_check(IDC_IS_EQ),
-        notice_push: get_check(IDC_IS_NOTICE_PUSH),
-        notice_wechat: get_check(IDC_IS_NOTICE_WECHAT),
-        devices: get_check(IDC_IS_DEVICES),
-        clock_date: get_check(IDC_IS_DATE),
-        notice_secs: get_text(GetDlgItem(h(), IDC_IS_STAY))
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(6)
-            .clamp(2, 30),
-        scale: get_text(GetDlgItem(h(), IDC_IS_SCALE))
-            .trim()
-            .parse::<i32>()
-            .unwrap_or(100)
-            .clamp(80, 160),
-    };
-    store.s_set_bool("island.enabled", ic.enabled);
+    // 灵动岛：开关键在 profiles.json，其余全部字段生成补丁下发到同进程内置 notchi
+    let island_patch = collect_island_patch();
+    store.s_set_bool("island.enabled", get_check(IDC_IS_ON));
     if let Err(e) = store.save() {
         MessageBoxW(h(), w(&e).as_ptr(), w("保存失败").as_ptr(), 0x10);
         return;
     }
-    crate::island::apply_cfg(&ic);
+    crate::island::apply_patch(&island_patch);
     // 开机自启
     let want = get_check(IDC_AUTOSTART);
     let cur = netinfo::is_auto_start();
@@ -1096,54 +1361,8 @@ unsafe fn build() {
         SendMessageW(lb, LB_SETCURSEL as u32, sel as WPARAM, 0);
     }
 
-    // ===== 第 3 页：灵动岛（内置 notchi 源码，全部在本页平铺设置） =====
-    *std::ptr::addr_of_mut!(BUILDING) = Some(3);
-    *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H;
-    flat_header("灵动岛", 14, 8, CW - 28, bold);
-    check("启用灵动岛（屏幕正上方）", 14, 36, 300, IDC_IS_ON);
-    flat_header("显示与交互", 14, 66, CW - 28, bold);
-    check("全屏应用时隐藏", 14, 92, 210, IDC_IS_FS);
-    check("截图 / 录屏时隐藏", 240, 92, 220, IDC_IS_CAPTURE);
-    check("播放时显示音乐胶囊", 14, 118, 210, IDC_IS_PILL);
-    check("展开时显示歌词", 240, 118, 220, IDC_IS_LYRICS);
-    check("在线搜索歌词", 14, 144, 210, IDC_IS_LYRICS_ONLINE);
-    check("显示均衡器", 240, 144, 220, IDC_IS_EQ);
-    check("系统通知提醒", 14, 170, 210, IDC_IS_NOTICE_PUSH);
-    check("微信消息提醒", 240, 170, 220, IDC_IS_NOTICE_WECHAT);
-    check("外设电量", 14, 196, 210, IDC_IS_DEVICES);
-    check("关闭态显示日期", 240, 196, 220, IDC_IS_DATE);
-    flat_header("细节", 14, 226, CW - 28, bold);
-    let ls = ctl("STATIC", "通知停留秒数（2-30）", 0, 14, 254, 150, 18, -1);
-    let _ = ls;
-    ctl("EDIT", "6", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 168, 250, 60, 24, IDC_IS_STAY);
-    let lsc = ctl("STATIC", "大小百分比（80-160）", 0, 248, 254, 150, 18, -1);
-    let _ = lsc;
-    ctl("EDIT", "100", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 402, 250, 60, 24, IDC_IS_SCALE);
-    let tipi = ctl(
-        "STATIC",
-        "采用 notchi 原版源码（MIT）：专辑封面 / 播放控制 / 番茄钟 / 喝水提醒 /\r\n剪贴板 / 文件架等能力全部内置，保存后立即生效，无需重启。",
-        0,
-        14,
-        290,
-        CW - 28,
-        42,
-        -1,
-    );
-    let _ = tipi;
-    let ic = crate::island::cfg_now();
-    set_check(IDC_IS_ON, ic.enabled);
-    set_check(IDC_IS_FS, ic.hide_fullscreen);
-    set_check(IDC_IS_CAPTURE, ic.hide_in_capture);
-    set_check(IDC_IS_PILL, ic.media_pill);
-    set_check(IDC_IS_LYRICS, ic.lyrics_mode);
-    set_check(IDC_IS_LYRICS_ONLINE, ic.lyrics_online);
-    set_check(IDC_IS_EQ, ic.equalizer);
-    set_check(IDC_IS_NOTICE_PUSH, ic.notice_push);
-    set_check(IDC_IS_NOTICE_WECHAT, ic.notice_wechat);
-    set_check(IDC_IS_DEVICES, ic.devices);
-    set_check(IDC_IS_DATE, ic.clock_date);
-    set_text(GetDlgItem(h(), IDC_IS_STAY), &ic.notice_secs.to_string());
-    set_text(GetDlgItem(h(), IDC_IS_SCALE), &ic.scale.to_string());
+    // ===== 第 3 页：灵动岛（内置 notchi 源码，原版全部设置平铺到 8 个子页） =====
+    build_island_pages(bold);
 
     // ===== 底部按钮（主按钮靠右，owner-draw 实心蓝底） =====
     *std::ptr::addr_of_mut!(BUILDING) = None;
@@ -1167,6 +1386,330 @@ unsafe fn build() {
     show_top(0);
 }
 
+/// 灵动岛设置：把 notchi 原版 12 个 Section 的全部字段平铺到 8 个子页。
+/// 字段路径与 `%APPDATA%\Notchi\settings.json` 一一对应，保存时生成递归补丁
+/// 通过 WM_APP_NP_SETTINGS 即时下发给同进程内的灵动岛。
+unsafe fn build_island_pages(bold: HFONT) {
+    const V_HOVER: &[&str] = &["Fast", "Normal", "Slow", "ClickOnly"];
+    const L_HOVER: &[&str] = &["快速", "正常", "缓慢", "仅点击"];
+    const V_CLICK: &[&str] = &["Minimal", "NextMonitor"];
+    const L_CLICK: &[&str] = &["精简显示", "下一块屏幕"];
+    const V_STYLE: &[&str] = &["Classic", "Smoke", "Frost", "Liquid", "Light"];
+    const L_STYLE: &[&str] = &["经典", "烟熏", "磨砂", "液态", "浅色"];
+    const V_DATE: &[&str] = &["Full", "Short", "DayMonth", "Numeric"];
+    const L_DATE: &[&str] = &["完整", "简短", "日和月", "纯数字"];
+    const V_TIME: &[&str] = &["System", "H24", "H12"];
+    const L_TIME: &[&str] = &["跟随 Windows", "24 小时", "12 小时"];
+    const V_GMODE: &[&str] = &["Auto", "Dark", "Light"];
+    const L_GMODE: &[&str] = &["自动", "深色", "浅色"];
+    const V_FLU: &[&str] = &["Saver", "Normal", "High", "Max"];
+    const L_FLU: &[&str] = &["省电", "正常", "高", "最高"];
+    const V_QUA: &[&str] = &["Fast", "Balanced", "Best"];
+    const L_QUA: &[&str] = &["快速", "均衡", "最佳"];
+    const V_KEEP: &[&str] = &["off", "card", "pill"];
+    const L_KEEP: &[&str] = &["不常驻", "展开音乐卡片", "灵动岛胶囊"];
+    const PAGE_KEYS: [&str; 7] = ["music", "pomodoro", "water", "shelf", "todo", "devices", "clipboard"];
+    const PAGE_NAMES: [&str; 7] = ["音乐与视频", "番茄钟", "喝水", "暂存架", "任务", "设备", "剪贴板"];
+
+    *std::ptr::addr_of_mut!(BUILDING) = Some(3);
+    *std::ptr::addr_of_mut!(BUILD_DY) = TOPBAR_H;
+    *std::ptr::addr_of_mut!(IS_CFG) = Some(crate::island::cfg_json());
+    *std::ptr::addr_of_mut!(IS_FIELDS) = Vec::new();
+    *std::ptr::addr_of_mut!(BUILD_IS_ID) = IDC_IS_BASE;
+
+    // ---- 全局：标题、总开关、二级平铺子页签（所有子页可见） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = None;
+    flat_header("灵动岛", 14, 8, CW - 28, bold);
+    let _ = check("启用灵动岛（屏幕正上方）", 14, 34, 300, IDC_IS_ON);
+    set_check(IDC_IS_ON, crate::island::enabled());
+    let sub_w = (CW - 28) / IS_SUB_PAGES as i32;
+    for (i, name) in ["基础", "外观", "玻璃", "页面", "通知", "媒体", "工具", "关于"].iter().enumerate() {
+        let _ = ctl(
+            "BUTTON",
+            name,
+            BS_PUSHBUTTON as u32 | BS_OWNERDRAW as u32 | WS_TABSTOP,
+            14 + i as i32 * sub_w,
+            62,
+            sub_w,
+            26,
+            IDC_IS_SUB_BASE + i as i32,
+        );
+    }
+
+    // ---- 子页 0：基础（General + Display） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(0);
+    flat_header("常规", 14, 96, CW - 28, bold);
+    f_combo("展开方式", 14, 124, 76, 94, 126, V_HOVER, L_HOVER, "hover");
+    f_check("悬停时上浮", 248, 124, 210, "lift_on_hover");
+    f_combo("右键单击", 14, 154, 76, 94, 126, V_CLICK, L_CLICK, "right_click");
+    let _ = ctl("STATIC", "界面语言", 0, 248, 157, 70, 18, -1);
+    let _ = field_ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 322, 154, 140, 200, Field::Language);
+    flat_header("显示", 14, 190, CW - 28, bold);
+    {
+        let id = next_is_id();
+        let _ = check("跟随主屏幕", 14, 216, 210, id);
+        (*std::ptr::addr_of_mut!(IS_FIELDS)).push((id, Field::PrimaryIfTrue("monitor")));
+        set_check(id, is_primary("monitor"));
+    }
+    f_edit("大小 %（80-160）", 248, 214, 104, 356, 60, Field::Percent("scale", 80, 160));
+    f_check("截图 / 录屏时隐藏", 14, 244, 210, "hide_in_capture");
+    f_check("全屏应用时隐藏", 248, 244, 210, "hide_fullscreen");
+    let _ = ctl("STATIC", "说明：开机启动由 NetProfiles 的「常规 → 开机自动启动」统一接管；\r\n灵动岛不再单独写自启动项。", 0, 14, 282, CW - 28, 40, -1);
+
+    // ---- 子页 1：外观（Appearance） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(1);
+    flat_header("外观样式", 14, 96, CW - 28, bold);
+    f_combo("岛样式", 14, 124, 70, 88, 130, V_STYLE, L_STYLE, "style");
+    f_check("跟随 RustyFiles 皮肤", 248, 124, 218, "follow_rusty_skin");
+    f_check("精简（收起成细线）", 14, 152, 210, "minimal");
+    f_check("收起态显示完整日期", 248, 152, 218, "clock_date");
+    f_combo("日期格式", 14, 180, 70, 88, 130, V_DATE, L_DATE, "date_format");
+    f_combo("时间格式", 248, 180, 70, 322, 140, V_TIME, L_TIME, "time_format");
+    flat_header("隐藏灵动岛", 14, 216, CW - 28, bold);
+    f_check("截屏和共享屏幕时隐藏", 14, 244, 210, "hide_in_capture");
+    f_check("全屏时隐藏", 248, 244, 210, "hide_fullscreen");
+    let _ = ctl("STATIC", "玻璃材质（磨砂 / 液态）的模糊、透视、镜片、边缘、色散、\r\n饱和度、阴影等参数见「玻璃」子页。", 0, 14, 282, CW - 28, 40, -1);
+
+    // ---- 子页 2：玻璃（frost_glass / liquid_glass 全参数，两列并排） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(2);
+    flat_header("磨砂玻璃（Frost）", 14, 96, 218, bold);
+    flat_header("液态玻璃（Liquid）", 248, 96, 218, bold);
+    let floats: [(&str, &str, f64, f64); 7] = [
+        ("模糊", "blur", 0.25, 3.0),
+        ("透视", "see_through", 0.40, 1.0),
+        ("镜片", "lens", 0.0, 1.15),
+        ("边缘", "rim", 0.0, 2.0),
+        ("色散", "dispersion", 0.0, 0.08),
+        ("饱和", "saturation", 0.5, 2.2),
+        ("阴影", "shadow", 0.0, 2.0),
+    ];
+    for (col, prefix) in [(0i32, "frost_glass"), (234i32, "liquid_glass")] {
+        let x = 14 + col;
+        f_combo("模式", x, 124, 40, x + 42, 88, V_GMODE, L_GMODE, Box::leak(format!("{prefix}.mode").into_boxed_str()));
+        f_combo("流畅", x, 150, 40, x + 42, 88, V_FLU, L_FLU, Box::leak(format!("{prefix}.fluency").into_boxed_str()));
+        f_combo("质量", x, 176, 40, x + 42, 88, V_QUA, L_QUA, Box::leak(format!("{prefix}.blur_quality").into_boxed_str()));
+        for (i, (label, key, lo, hi)) in floats.iter().enumerate() {
+            let row = i / 2;
+            let half = i % 2;
+            let lx = x + half as i32 * 106;
+            f_edit(label, lx, 206 + row as i32 * 26, 46, lx + 48, 50,
+                Field::Float(Box::leak(format!("{prefix}.{key}").into_boxed_str()), *lo, *hi));
+        }
+        f_check("静止时冻结", x, 318, 200, Box::leak(format!("{prefix}.freeze_in_rest").into_boxed_str()));
+    }
+    let _ = ctl("STATIC", "数值范围由 notchi 原版 GlassPrefs 限定，超出会自动截断。\r\n只有「磨砂 / 液态」样式会使用对应的那一组参数。", 0, 14, 360, CW - 28, 40, -1);
+
+    // ---- 子页 3：页面（Pages 开关 + 顺序 + 剪贴板） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(3);
+    flat_header("启用页面", 14, 96, CW - 28, bold);
+    for (i, key) in PAGE_KEYS.iter().enumerate() {
+        let col = (i % 2) as i32;
+        let row = (i / 2) as i32;
+        f_check(PAGE_NAMES[i], 14 + col * 234, 124 + row * 26, 210,
+            Box::leak(format!("pages.{key}").into_boxed_str()));
+    }
+    f_check("保留剪贴板历史", 14, 228, 210, "keep_clipboard");
+    flat_header("页面顺序（选中后上移 / 下移）", 14, 258, CW - 28, bold);
+    let lb = ctl("LISTBOX", "", LBS_NOTIFY as u32 | WS_VSCROLL as u32 | WS_BORDER as u32 | WS_TABSTOP as u32,
+        14, 286, 286, 150, IDC_IS_ORDER);
+    // 按 settings.json 的 pages.order 回填（缺失项按默认顺序补在末尾）
+    let mut order = is_list("pages.order");
+    for k in PAGE_KEYS {
+        if !order.iter().any(|s| s == k) {
+            order.push(k.to_string());
+        }
+    }
+    order.retain(|s| PAGE_KEYS.contains(&s.as_str()));
+    *std::ptr::addr_of_mut!(IS_ORDER) = order.clone();
+    for k in &order {
+        let i = PAGE_KEYS.iter().position(|p| p == k).unwrap_or(0);
+        SendMessageW(lb, LB_ADDSTRING as u32, 0, w(PAGE_NAMES[i]).as_ptr() as LPARAM);
+    }
+    ctl("BUTTON", "上移", BS_PUSHBUTTON as u32 | WS_TABSTOP, 312, 286, 76, 28, IDC_IS_ORDER_UP);
+    ctl("BUTTON", "下移", BS_PUSHBUTTON as u32 | WS_TABSTOP, 312, 320, 76, 28, IDC_IS_ORDER_DOWN);
+    let _ = ctl("STATIC", "页面开关与顺序对应原版「页面」设置页，\r\n保存后立即生效。", 0, 312, 360, 150, 40, -1);
+
+    // ---- 子页 4：通知与 HUD + 宠物 ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(4);
+    flat_header("系统通知", 14, 96, CW - 28, bold);
+    let notices: [(&str, &str); 5] = [
+        ("充电器接入提醒", "notices.charger"),
+        ("耳机连接提醒", "notices.headphones"),
+        ("网络断开提醒", "notices.network"),
+        ("系统通知提醒", "notices.push"),
+        ("微信消息提醒", "notices.wechat"),
+    ];
+    for (i, (label, key)) in notices.iter().enumerate() {
+        f_check(label, 14 + (i % 2) as i32 * 234, 124 + (i / 2) as i32 * 26, 210, key);
+    }
+    f_edit("通知停留秒数（2-30）", 14, 204, 160, 178, 60, Field::Int("notices.notice_secs", 2, 30));
+    flat_header("HUD 提示", 14, 240, CW - 28, bold);
+    let huds: [(&str, &str); 4] = [
+        ("音量 HUD", "huds.volume"),
+        ("亮度 HUD", "huds.brightness"),
+        ("大写锁定 HUD", "huds.caps_lock"),
+        ("输入法切换 HUD", "huds.language"),
+    ];
+    for (i, (label, key)) in huds.iter().enumerate() {
+        f_check(label, 14 + (i % 2) as i32 * 234, 268 + (i / 2) as i32 * 26, 210, key);
+    }
+    flat_header("宠物", 14, 330, CW - 28, bold);
+    f_check("启用宠物", 14, 358, 210, "mascot");
+    f_edit("出现等待秒数（30-180）", 248, 356, 150, 402, 60, Field::Int("mascot_after_s", 30, 180));
+
+    // ---- 子页 5：音乐与视频 + 设备 ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(5);
+    flat_header("音乐与视频", 14, 96, CW - 28, bold);
+    f_check("展开时显示歌词", 14, 124, 210, "lyrics_mode");
+    f_check("在线搜索歌词", 248, 124, 210, "lyrics_online");
+    f_check("收起态显示均衡器", 14, 150, 210, "equalizer");
+    f_check("收起态显示视频缩略图", 248, 150, 210, "video_thumb");
+    f_combo("播放时常驻显示", 14, 180, 120, 138, 180, V_KEEP, L_KEEP, "media_keep");
+    flat_header("外设电量", 14, 216, CW - 28, bold);
+    f_check("启用外设电量服务", 14, 244, 210, "devices.enabled");
+    f_check("在收起态电量条显示", 248, 244, 210, "devices.in_bar");
+    f_check("低电量提醒", 14, 270, 210, "devices.low_alert");
+    f_edit("低电量阈值 %（5-50）", 248, 268, 150, 402, 60, Field::Int("devices.low_threshold", 5, 50));
+    let _ = ctl("STATIC", "隐藏的设备 ID（逗号分隔）", 0, 14, 304, 200, 18, -1);
+    let _ = field_ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 14, 326, CW - 28, 24, Field::StrList("devices.hidden"));
+    let _ = ctl("STATIC", "设备页开关在「页面」子页；此处只管电量服务与提醒参数。", 0, 14, 360, CW - 28, 20, -1);
+
+    // ---- 子页 6：工具（番茄钟 / 喝水 / 任务） ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(6);
+    flat_header("番茄钟", 14, 96, CW - 28, bold);
+    let pomo_ints: [(&str, &str, i64, i64); 4] = [
+        ("专注分钟", "pomodoro.focus_min", 1, 120),
+        ("短休分钟", "pomodoro.short_min", 1, 60),
+        ("长休分钟", "pomodoro.long_min", 1, 60),
+        ("长休间隔", "pomodoro.long_every", 0, 20),
+    ];
+    for (i, (label, key, lo, hi)) in pomo_ints.iter().enumerate() {
+        f_edit(label, 14 + (i % 2) as i32 * 234, 122 + (i / 2) as i32 * 26, 76,
+            94 + (i % 2) as i32 * 234, 60, Field::Int(key, *lo, *hi));
+    }
+    let pomo_bools: [(&str, &str); 5] = [
+        ("自动开始休息", "pomodoro.auto_breaks"),
+        ("休息后自动专注", "pomodoro.auto_focus"),
+        ("启动时开始专注", "pomodoro.start_on_launch"),
+        ("阶段结束展开岛", "pomodoro.open_on_end"),
+        ("阶段提示音", "pomodoro.sound"),
+    ];
+    for (i, (label, key)) in pomo_bools.iter().enumerate() {
+        f_check(label, 14 + (i % 2) as i32 * 234, 178 + (i / 2) as i32 * 26, 210, key);
+    }
+    let pomo_names: [(&str, &str); 3] = [
+        ("专注名称", "pomodoro.focus_name"),
+        ("短休名称", "pomodoro.short_name"),
+        ("长休名称", "pomodoro.long_name"),
+    ];
+    for (i, (label, key)) in pomo_names.iter().enumerate() {
+        f_edit(label, 14 + (i % 2) as i32 * 234, 262 + (i / 2) as i32 * 26, 70,
+            88 + (i % 2) as i32 * 234, 120, Field::Str(key));
+    }
+    flat_header("喝水提醒", 14, 318, CW - 28, bold);
+    let water_ints: [(&str, &str, i64, i64); 5] = [
+        ("目标毫升", "water.goal_ml", 100, 5000),
+        ("每口毫升", "water.sip_ml", 50, 1000),
+        ("间隔分钟", "water.every_min", 5, 240),
+        ("起始小时", "water.from_hour", 0, 23),
+        ("结束小时", "water.to_hour", 0, 23),
+    ];
+    for (i, (label, key, lo, hi)) in water_ints.iter().enumerate() {
+        f_edit(label, 14 + (i % 2) as i32 * 234, 344 + (i / 2) as i32 * 26, 70,
+            88 + (i % 2) as i32 * 234, 60, Field::Int(key, *lo, *hi));
+    }
+    f_check("开启喝水提醒", 14, 418, 210, "water.reminders");
+    flat_header("任务", 14, 446, CW - 28, bold);
+    f_check("任务到期提醒", 14, 472, 210, "todo.alerts");
+    f_edit("稍后提醒分钟", 248, 470, 100, 352, 60, Field::Int("todo.snooze_min", 1, 120));
+
+    // ---- 子页 7：关于 ----
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(7);
+    flat_header("关于灵动岛", 14, 96, CW - 28, bold);
+    let _ = ctl(
+        "STATIC",
+        "采用 notchi 中文版源码（MIT）同进程内置，非外部 exe。\r\n原版 12 个设置分组已全部平铺到「基础 / 外观 / 玻璃 / 页面 /\r\n通知 / 媒体 / 工具 / 关于」8 个子页，保存后立即生效。",
+        0, 14, 124, CW - 28, 66, -1,
+    );
+    let cfg_path = crate::island::notchi_settings_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let _ = ctl("STATIC", &format!("配置文件：{}", cfg_path), 0, 14, 200, CW - 28, 20, -1);
+    ctl("BUTTON", "打开数据目录", BS_PUSHBUTTON as u32 | WS_TABSTOP, 14, 232, 130, 28, IDC_IS_OPEN_DIR);
+    ctl("BUTTON", "打开日志", BS_PUSHBUTTON as u32 | WS_TABSTOP, 154, 232, 130, 28, IDC_IS_OPEN_LOG);
+    ctl("BUTTON", "打开设置文件", BS_PUSHBUTTON as u32 | WS_TABSTOP, 294, 232, 172, 28, IDC_IS_OPEN_CFG);
+    let _ = ctl(
+        "STATIC",
+        "已完整迁移：常规与显示 / 外观样式 / 玻璃材质 / 页面开关与顺序 /\r\n通知与 HUD / 音乐与视频 / 外设电量 / 番茄钟 / 喝水 /\r\n任务 / 宠物 / 剪贴板，共 70 余个字段，与原版\r\nsettings.json 一一对应，保存后立即生效，无需重启。",
+        0, 14, 278, CW - 28, 120, -1,
+    );
+
+    *std::ptr::addr_of_mut!(BUILDING_SUB) = None;
+}
+
+/// 切灵动岛子页：在第 3 页整页可见的前提下，再按子页切显隐
+unsafe fn show_island_sub(p: usize) {
+    *std::ptr::addr_of_mut!(IS_SUB) = p;
+    for i in 0..IS_SUB_PAGES {
+        let show = i == p;
+        for &hw in (*std::ptr::addr_of!(IS_SUB_CTRLS))[i].iter() {
+            ShowWindow(hw, if show { SW_SHOW } else { SW_HIDE });
+        }
+    }
+    for i in 0..IS_SUB_PAGES as i32 {
+        let hb = GetDlgItem(h(), IDC_IS_SUB_BASE + i);
+        if !hb.is_null() {
+            InvalidateRect(hb, null(), 0);
+        }
+    }
+}
+
+/// 页面顺序：上移 / 下移选中项并重建 LISTBOX
+unsafe fn shift_island_order(delta: isize) {
+    let lb = GetDlgItem(h(), IDC_IS_ORDER);
+    let sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    let n = (*std::ptr::addr_of!(IS_ORDER)).len() as isize;
+    if sel < 0 || sel + delta < 0 || sel + delta >= n {
+        return;
+    }
+    let a = sel as usize;
+    let b = (sel + delta) as usize;
+    (*std::ptr::addr_of_mut!(IS_ORDER)).swap(a, b);
+    const KEYS: [&str; 7] = ["music", "pomodoro", "water", "shelf", "todo", "devices", "clipboard"];
+    const NAMES: [&str; 7] = ["音乐与视频", "番茄钟", "喝水", "暂存架", "任务", "设备", "剪贴板"];
+    SendMessageW(lb, LB_RESETCONTENT as u32, 0, 0);
+    for k in &*std::ptr::addr_of!(IS_ORDER) {
+        let i = KEYS.iter().position(|p| p == k).unwrap_or(0);
+        SendMessageW(lb, LB_ADDSTRING as u32, 0, w(NAMES[i]).as_ptr() as LPARAM);
+    }
+    SendMessageW(lb, LB_SETCURSEL as u32, (sel + delta) as WPARAM, 0);
+}
+
+/// 关于页：用资源管理器打开 notchi 的数据目录 / 日志 / 设置文件
+unsafe fn open_island_path(which: i32) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let path = match which {
+        IDC_IS_OPEN_DIR => notchi_app_settings_dir(),
+        IDC_IS_OPEN_LOG => Some(notchi_log_path()),
+        _ => crate::island::notchi_settings_path(),
+    };
+    let Some(p) = path else { return };
+    ShellExecuteW(std::ptr::null_mut(), w("open").as_ptr(), w(&p.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+fn notchi_app_settings_dir() -> Option<std::path::PathBuf> {
+    crate::island::notchi_settings_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+fn notchi_log_path() -> std::path::PathBuf {
+    // 与 notchi_app::paths::log_path() 一致（缓存目录）
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Notchi")
+        .join("notchi.log")
+}
+
 /// 切顶层页签：整页显隐（控件不重建，用户未保存的改动不会丢）。
 unsafe fn show_top(p: usize) {
     *std::ptr::addr_of_mut!(TOP) = p;
@@ -1179,6 +1722,10 @@ unsafe fn show_top(p: usize) {
     if p == 1 {
         // 托盘动作页内部还要按"显示内容"切三个面板
         show_panels((*std::ptr::addr_of!(CONTENT))[1] as usize);
+    }
+    if p == 3 {
+        // 灵动岛页内部还有 8 个平铺子页
+        show_island_sub(*std::ptr::addr_of!(IS_SUB));
     }
 }
 
@@ -1218,6 +1765,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 IDC_CANCEL | IDCLOSE => {
                     DestroyWindow(hwnd);
                 }
+                // 灵动岛二级平铺子页
+                _ if (IDC_IS_SUB_BASE..IDC_IS_SUB_BASE + IS_SUB_PAGES as i32).contains(&id) => {
+                    show_island_sub((id - IDC_IS_SUB_BASE) as usize);
+                }
+                IDC_IS_ORDER_UP => shift_island_order(-1),
+                IDC_IS_ORDER_DOWN => shift_island_order(1),
+                IDC_IS_OPEN_DIR | IDC_IS_OPEN_LOG | IDC_IS_OPEN_CFG => open_island_path(id),
                 IDC_FL_NIC_AUTO => {
                     // 点「自动」= 清空网卡列表选中
                     SendMessageW(GetDlgItem(hwnd, IDC_FL_NIC_LIST), LB_SETCURSEL as u32, (-1isize) as WPARAM, 0);
@@ -1238,6 +1792,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 1
             } else if (IDC_TAB_BASE..IDC_TAB_BASE + TOP_PAGES as i32).contains(&id) {
                 let selected = (id - IDC_TAB_BASE) as usize == *std::ptr::addr_of!(TOP);
+                unsafe { crate::theme::draw_tab(dis, selected) };
+                1
+            } else if (IDC_IS_SUB_BASE..IDC_IS_SUB_BASE + IS_SUB_PAGES as i32).contains(&id)
+                && *std::ptr::addr_of!(TOP) == 3
+            {
+                let selected = (id - IDC_IS_SUB_BASE) as usize == *std::ptr::addr_of!(IS_SUB);
                 unsafe { crate::theme::draw_tab(dis, selected) };
                 1
             } else {
