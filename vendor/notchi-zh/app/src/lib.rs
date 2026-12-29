@@ -29,7 +29,7 @@ mod island;
 mod language;
 mod mascot;
 mod pages;
-mod paths;
+pub mod paths;
 mod saver;
 pub mod services;
 mod settings_window;

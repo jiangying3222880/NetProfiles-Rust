@@ -42,10 +42,11 @@ pub struct IslandCfg {
     pub scale: i32,
 }
 
+/// 必须复用 notchi 原版路径（`%APPDATA%\Notchi\settings.json`，可被 STABAR_HOME 覆盖）。
+/// 曾经误用 `%LOCALAPPDATA%\Notchi\`（那是缓存/日志目录），导致设置页读到一份
+/// 自己写出来的垃圾配置：点保存后重开永远显示默认值，真实灵动岛也读不到改动。
 fn notchi_settings_path() -> Option<std::path::PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|d| std::path::PathBuf::from(d).join("Notchi").join("settings.json"))
+    Some(notchi_app::paths::settings_path())
 }
 
 pub fn cfg_now() -> IslandCfg {
@@ -209,8 +210,7 @@ fn stop() {
 /// 把 notchi 的 autostart 关掉：由 NetProfiles 统一按 island.enabled 拉起，
 /// 防止它自己往 HKCU Run 里再写一条自启动。只改这一个字段，其余中文设置全保留。
 fn disable_notchi_autostart() {
-    let Ok(appdata) = std::env::var("APPDATA") else { return };
-    let file = std::path::PathBuf::from(appdata).join("Notchi").join("settings.json");
+    let Some(file) = notchi_settings_path() else { return };
     let text = match std::fs::read_to_string(&file) {
         Ok(s) => s,
         Err(_) => {
