@@ -50,6 +50,7 @@ const IDC_FL_GPU: i32 = 75;
 const IDC_FL_DISK: i32 = 76;
 const IDC_FL_BATTERY: i32 = 77;
 const IDC_FL_FONT: i32 = 78;
+const IDC_FL_TRANSPARENT: i32 = 79;
 // 任务栏数据条页扩展（TrafficMonitor 核心能力）
 const IDC_FL_MODE_BASE: i32 = 100; // 100 任务栏内嵌 / 101 独立悬浮窗
 const IDC_FL_PAL_BASE: i32 = 110;  // 110 深色 / 111 浅色 / 112 蓝色
@@ -484,6 +485,7 @@ unsafe fn save() {
     store.s_set_bool("float.show.gpu", get_check(IDC_FL_GPU));
     store.s_set_bool("float.show.disk", get_check(IDC_FL_DISK));
     store.s_set_bool("float.show.battery", get_check(IDC_FL_BATTERY));
+    store.s_set_bool("float.transparent", get_check(IDC_FL_TRANSPARENT));
     let fpx = get_text(GetDlgItem(h(), IDC_FL_FONT)).trim().parse::<i64>().unwrap_or(13).clamp(10, 20);
     store.s_set_int("float.font", fpx);
     store.s_set_int("float.mode", if get_check(IDC_FL_MODE_BASE + 1) { 1 } else { 0 });
@@ -1002,6 +1004,7 @@ unsafe fn build() {
     let lf = ctl("STATIC", "字号（10-20）", 0, 14, 184, 90, 18, -1);
     let _ = lf;
     ctl("EDIT", "13", ES_AUTOHSCROLL as u32 | WS_TABSTOP, 110, 180, 60, 24, IDC_FL_FONT);
+    check("透明背景（只显示文字）", 184, 180, 240, IDC_FL_TRANSPARENT);
 
     flat_header("显示形态（滚轮 = 音量，中键 = 静音，右键 = 隐藏）", 14, 212, CW - 28, bold);
     ctl("BUTTON", "任务栏内嵌", BS_AUTORADIOBUTTON as u32 | WS_GROUP as u32 | WS_TABSTOP as u32, 14, 234, 160, 26, IDC_FL_MODE_BASE);
@@ -1032,6 +1035,7 @@ unsafe fn build() {
     set_check(IDC_FL_GPU, fc.show_gpu);
     set_check(IDC_FL_DISK, fc.show_disk);
     set_check(IDC_FL_BATTERY, fc.show_battery);
+    set_check(IDC_FL_TRANSPARENT, fc.transparent);
     set_text(GetDlgItem(h(), IDC_FL_FONT), &fc.font_px.to_string());
     for i in 0..2 { set_check(IDC_FL_MODE_BASE + i, fc.mode == i); }
     for i in 0..3 { set_check(IDC_FL_PAL_BASE + i, fc.palette == i); }

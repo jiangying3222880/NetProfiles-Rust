@@ -22,7 +22,7 @@ use std::ptr::null;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
     STARTUPINFOW,
@@ -88,7 +88,7 @@ pub fn open_settings() {
         }
         start();
     }
-    run("--settings");
+    let _ = run("--settings");
 }
 
 /// 组件 exe 路径（NetProfiles.exe 同目录的 Notchi/notchi.exe）
@@ -102,6 +102,10 @@ fn component_exe() -> Option<std::path::PathBuf> {
 fn running() -> bool {
     let name: Vec<u16> = w(MUTEX_NAME);
     unsafe {
+        // Win32 铁律：CreateMutexW 成功时**不会**清零 LastError。
+        // float::init 刚在线程里留下 183(ERROR_ALREADY_EXISTS)，不先清零会把
+        // "首次创建成功"误判成"notchi 已在运行"，导致灵动岛永远不被拉起。
+        SetLastError(0);
         let h: HANDLE = CreateMutexW(null(), 0, name.as_ptr());
         if h.is_null() {
             return false;
@@ -123,10 +127,9 @@ fn start() {
         return;
     }
     disable_notchi_autostart();
-    if run("") {
-        write_log("已启动内置灵动岛组件 notchi.exe");
-    } else {
-        write_log("启动 notchi.exe 失败");
+    match run("") {
+        Ok(()) => write_log("已启动内置灵动岛组件 notchi.exe"),
+        Err(e) => write_log(&format!("启动 notchi.exe 失败 GetLastError={}", e)),
     }
 }
 
@@ -135,7 +138,7 @@ fn stop() {
     if !running() {
         return;
     }
-    if run("--quit") {
+    if run("--quit").is_ok() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if !running() {
@@ -149,8 +152,8 @@ fn stop() {
 }
 
 /// 运行组件：`args` 为空 = 启动，支持 `--quit` / `--settings`。
-fn run(args: &str) -> bool {
-    let Some(exe) = component_exe() else { return false };
+fn run(args: &str) -> Result<(), u32> {
+    let Some(exe) = component_exe() else { return Err(2) };
     let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut cmd: Vec<u16> = w("\"");
     cmd.extend(exe.to_string_lossy().encode_utf16());
@@ -168,6 +171,8 @@ fn run(args: &str) -> bool {
     si.wShowWindow = SW_HIDE as u16;
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     let ok = unsafe {
+        // 同样先清零，失败时才能拿到本次 CreateProcessW 的真实错误码
+        SetLastError(0);
         CreateProcessW(
             null(),
             cmd.as_mut_ptr(),
@@ -188,8 +193,10 @@ fn run(args: &str) -> bool {
             let _ = CloseHandle(pi.hProcess);
             let _ = CloseHandle(pi.hThread);
         }
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
     }
-    ok
 }
 
 /// 把 notchi 的 autostart 关掉：由 NetProfiles 统一按 island.enabled 拉起，

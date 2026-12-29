@@ -19,11 +19,12 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W, InvalidateRect,
-    MapWindowPoints, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, FillRect, GetDC, GetTextExtentPoint32W, InvalidateRect,
+    MapWindowPoints, RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, ValidateRect,
+    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS,
+    RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
@@ -56,6 +57,22 @@ static mut DRAG: Option<(i32, i32, i32, i32)> = None;
 /// windows-sys 0.59 没有导出 RGB 宏（traytip.rs 同款）
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// 透明背景色键（COLORREF）：极冷门组合，不会与任何文字颜色冲突。
+/// 透明模式下用这个颜色填背景，再由 SetLayeredWindowAttributes(LWA_COLORKEY) 抠掉。
+const COLOR_KEY: u32 = rgb(1, 2, 3);
+
+/// 按配置开/关色键透明（Win8+ 支持子窗口 WS_EX_LAYERED）
+unsafe fn apply_transparency(h: HWND, on: bool) {
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    let new_ex = if on { ex | WS_EX_LAYERED } else { ex & !WS_EX_LAYERED };
+    if new_ex != ex {
+        SetWindowLongW(h, GWL_EXSTYLE, new_ex as i32);
+    }
+    if on {
+        SetLayeredWindowAttributes(h, COLOR_KEY, 0, LWA_COLORKEY);
+    }
 }
 
 #[link(name = "user32")]
@@ -93,6 +110,8 @@ struct Cfg {
     show_gpu: bool,
     show_disk: bool,
     show_battery: bool,
+    /// 透明背景：只显示文字，背景透出任务栏（TrafficMonitor 同款色键透明）
+    transparent: bool,
     /// 字号基准（96 DPI 像素，默认 13）
     font_px: i32,
 }
@@ -110,7 +129,8 @@ impl Cfg {
             show_mem: st.s_bool("float.show.mem", true),
             show_gpu: st.s_bool("float.show.gpu", true),
             show_disk: st.s_bool("float.show.disk", true),
-            show_battery: st.s_bool("float.show.battery", true),
+            show_battery: st.s_bool("float.show.battery", false),
+            transparent: st.s_bool("float.transparent", false),
             font_px: st.s_int("float.font", 13).clamp(10, 20) as i32,
         }
     }
@@ -178,6 +198,7 @@ pub struct FloatCfgPub {
     pub show_gpu: bool,
     pub show_disk: bool,
     pub show_battery: bool,
+    pub transparent: bool,
     pub font_px: i32,
 }
 
@@ -195,6 +216,7 @@ pub fn cfg_now() -> FloatCfgPub {
         show_gpu: c.show_gpu,
         show_disk: c.show_disk,
         show_battery: c.show_battery,
+        transparent: c.transparent,
         font_px: c.font_px,
     }
 }
@@ -333,14 +355,20 @@ unsafe fn embed_and_place(h: HWND) {
         let ok = if !tray.is_null() {
             SetParent(h, tray);
             let err = GetLastError();
-            let embedded = GetParent(h) == tray;
+            // 跨进程（提权 NetProfiles → 普通权限 explorer）时 GetParent 会返回 NULL，
+            // 必须用 GetAncestor(GA_PARENT) 才能拿到真实父窗口。
+            let ancestor = GetAncestor(h, GA_PARENT);
+            let embedded = ancestor == tray;
             if embedded {
                 SetWindowLongW(h, GWL_STYLE, (WS_CHILD | WS_VISIBLE) as i32);
             } else {
                 SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
                 SetWindowLongW(h, GWL_EXSTYLE, (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) as i32);
             }
-            float_log(&format!("embed: SetParent embedded={} err={}", embedded, err));
+            float_log(&format!(
+                "embed: SetParent embedded={} err={} GetParent={:?} GetAncestor={:?}",
+                embedded, err, GetParent(h), ancestor
+            ));
             embedded
         } else {
             float_log("embed: Shell_TrayWnd 未找到");
@@ -348,6 +376,7 @@ unsafe fn embed_and_place(h: HWND) {
         };
         EMBEDDED.store(ok, Ordering::Relaxed);
     }
+    apply_transparency(h, cfg_cached().transparent);
     place(h);
 }
 
@@ -633,11 +662,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if hide == visible {
                 ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
-            // 数据刷新 + 重定位（托盘区宽度随图标增减变化）
-            InvalidateRect(hwnd, null(), 0);
+            // 先重定位，再强制整窗同步重绘（消除宽度变化瞬间的旧字残留）
             place(hwnd);
+            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
             0
         }
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(hwnd);
             0
@@ -719,13 +749,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// 双缓冲绘制：内存 DC 画完一次性 BitBlt 到屏幕，避免深色底反复刷新闪烁。
+/// 双缓冲绘制：内存 DC 画完一次性 BitBlt 到屏幕。
+/// 用 GetDC（无裁剪区）整窗覆盖 + ValidateRect，避免宽度自适应变化时
+/// 只重绘局部失效区、旧文字 `↑`/`CP` 残留在左缘形成重影。
 unsafe fn paint(hwnd: HWND) {
     let s = perf::latest();
     let cfg = cfg_cached();
     let (_, double) = window_height(hwnd);
-    let mut ps: PAINTSTRUCT = zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let hdc = GetDC(hwnd);
     if hdc.is_null() {
         return;
     }
@@ -741,7 +772,8 @@ unsafe fn paint(hwnd: HWND) {
     SetBkMode(mem, TRANSPARENT as i32);
 
     let pal = palette(cfg.palette);
-    let bg = CreateSolidBrush(pal.bg) as HBRUSH;
+    // 透明模式下用色键填背景，稍后由 SetLayeredWindowAttributes(LWA_COLORKEY) 抠掉
+    let bg = CreateSolidBrush(if cfg.transparent { COLOR_KEY } else { pal.bg }) as HBRUSH;
     let mut full: RECT = RECT { left: 0, top: 0, right: wd, bottom: ht };
     FillRect(mem, &mut full, bg);
     DeleteObject(bg as _);
@@ -782,7 +814,8 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(mem, old_font);
     DeleteObject(bmp as _);
     DeleteDC(mem);
-    EndPaint(hwnd, &ps);
+    ReleaseDC(hwnd, hdc);
+    ValidateRect(hwnd, null());
 }
 
 /// 文本绘制：垂直居中于 [top, top+line_h]，x 递增（调用方继续画下一段）
