@@ -81,8 +81,7 @@ fn generate_manifest(out_dir: &Path, version: &str) -> Result<(), String> {
     if !text.contains(&format!("version=\"{}\"", v)) {
         return Err(format!("生成的清单里没有 version=\"{v}\"，模板化失败。"));
     }
-    fs::write(out_dir.join("app.gen.manifest"), text.as_bytes())
-        .map_err(|e| format!("写 app.gen.manifest 失败: {}", e))
+    fs::write(out_dir.join("app.gen.manifest"), text.as_bytes()).map_err(|e| format!("写 app.gen.manifest 失败: {}", e))
 }
 
 /// app.rc 里引入 VERSIONINFO 的那一行（build.rs 生成完整脚本时把它展开）。
@@ -158,8 +157,7 @@ fn rc_path(p: &Path) -> String {
 /// VERSIONINFO 块 → 把两处资源文件名替换成绝对路径 → 写出一份自包含的
 /// `app.gen.rc`，windres 只编这一个文件，没有任何 include 环节。
 fn generate_full_rc(out_dir: &Path, pkg_dir: &Path, version: &str) -> Result<(), String> {
-    let template =
-        fs::read_to_string("app.rc").map_err(|e| format!("读 app.rc 失败: {e}"))?;
+    let template = fs::read_to_string("app.rc").map_err(|e| format!("读 app.rc 失败: {e}"))?;
     if !template.contains(VERSIONINFO_INCLUDE) {
         return Err(format!(
             "app.rc 里找不到 `{VERSIONINFO_INCLUDE}` 这一行。\n\
@@ -173,10 +171,7 @@ fn generate_full_rc(out_dir: &Path, pkg_dir: &Path, version: &str) -> Result<(),
         // 资源文件引用改绝对路径：生成出来的 app.gen.rc 在 OUT_DIR，
         // 靠相对路径找 app.ico 会依赖 windres 的搜索基准，不确定。
         .replace(r#""app.ico""#, &format!("\"{}\"", rc_path(&pkg_dir.join("app.ico"))))
-        .replace(
-            r#""app.gen.manifest""#,
-            &format!("\"{}\"", rc_path(&out_dir.join("app.gen.manifest"))),
-        );
+        .replace(r#""app.gen.manifest""#, &format!("\"{}\"", rc_path(&out_dir.join("app.gen.manifest"))));
 
     // 自检：版本号真的进到脚本里了吗？（防"生成了但内容不对"）
     let (a, b, c, d) = four_part_version(version);
@@ -185,8 +180,7 @@ fn generate_full_rc(out_dir: &Path, pkg_dir: &Path, version: &str) -> Result<(),
         return Err(format!("生成的资源脚本里没有 `{needle}`，版本号注入失败。"));
     }
 
-    fs::write(out_dir.join("app.gen.rc"), text.as_bytes())
-        .map_err(|e| format!("写 app.gen.rc 失败: {e}"))
+    fs::write(out_dir.join("app.gen.rc"), text.as_bytes()).map_err(|e| format!("写 app.gen.rc 失败: {e}"))
 }
 
 /// 把 app.rc（图标 + 清单资源）用 windres 编成 COFF 目标文件并链入 exe。

@@ -234,7 +234,8 @@ fn query_all(with_password: bool) -> Vec<WifiInfo> {
                     read_password(handle, &it.interface_guid, &pname, &mut info);
                 }
                 out.push(info);
-            }        }
+            }
+        }
         WlanFreeMemory(list as *mut c_void);
         WlanCloseHandle(handle, std::ptr::null_mut());
         out
@@ -446,15 +447,7 @@ unsafe fn read_password_via_api(handle: isize, guid: &Guid, profile_name: &str, 
     let mut xml: *mut u16 = std::ptr::null_mut();
     let mut flags: u32 = WLAN_PROFILE_GET_PLAINTEXT_KEY;
     let mut granted: u32 = 0;
-    let rc = WlanGetProfile(
-        handle,
-        guid,
-        name.as_ptr(),
-        std::ptr::null_mut(),
-        &mut xml,
-        &mut flags,
-        &mut granted,
-    );
+    let rc = WlanGetProfile(handle, guid, name.as_ptr(), std::ptr::null_mut(), &mut xml, &mut flags, &mut granted);
     if rc != ERROR_SUCCESS || xml.is_null() {
         info.password_note = Some(match rc {
             5 => "拒绝访问（需管理员权限）".into(), // ERROR_ACCESS_DENIED
@@ -688,10 +681,7 @@ unsafe fn profile_names(handle: isize, interface_guid: &str) -> Vec<String> {
     let tmp = std::env::temp_dir().join(format!(
         "np_wlan_list_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
     ));
     let _ = std::fs::create_dir_all(&tmp);
     let folder = tmp.to_string_lossy().to_string();
@@ -723,9 +713,7 @@ fn parse_guid(s: &str) -> Guid {
         data1: u32::from_str_radix(&hex[0..8], 16).unwrap_or(0),
         data2: u16::from_str_radix(&hex[8..12], 16).unwrap_or(0),
         data3: u16::from_str_radix(&hex[12..16], 16).unwrap_or(0),
-        data4: [
-            b(16), b(18), b(20), b(22), b(24), b(26), b(28), b(30),
-        ],
+        data4: [b(16), b(18), b(20), b(22), b(24), b(26), b(28), b(30)],
     }
 }
 
@@ -801,10 +789,7 @@ fn dpapi_unprotect(hex_str: &str) -> Option<String> {
         return None;
     }
     unsafe {
-        let in_blob = DataBlob {
-            cb_data: data.len() as u32,
-            pb_data: data.as_mut_ptr(),
-        };
+        let in_blob = DataBlob { cb_data: data.len() as u32, pb_data: data.as_mut_ptr() };
         let mut out_blob: DataBlob = std::mem::zeroed();
         let ok = CryptUnprotectData(
             &in_blob,
@@ -821,10 +806,7 @@ fn dpapi_unprotect(hex_str: &str) -> Option<String> {
         let plain = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
         // 明文口令是 UTF-16LE
         let s = if plain.len() >= 2 && plain.len() % 2 == 0 {
-            let units: Vec<u16> = plain
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let units: Vec<u16> = plain.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
             String::from_utf16_lossy(&units[..end])
         } else {
@@ -867,10 +849,7 @@ fn read_password_via_netsh(profile_name: &str) -> Option<(Option<String>, Option
     let tmp = std::env::temp_dir().join(format!(
         "np_wlan_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
     ));
     let _ = std::fs::create_dir_all(&tmp);
     let folder = tmp.to_string_lossy().to_string();
@@ -940,10 +919,7 @@ pub fn debug_dump() -> String {
             w.auth,
             w.cipher,
             w.password.clone().unwrap_or_else(|| "（无）".into()),
-            w.password_note
-                .as_ref()
-                .map(|n| format!("  [{}]", n))
-                .unwrap_or_default()
+            w.password_note.as_ref().map(|n| format!("  [{}]", n)).unwrap_or_default()
         ));
     }
     s.push_str("\r\n== 已保存的配置文件(含口令) ==\r\n");
@@ -1022,10 +998,7 @@ mod tests {
             data3: 0x42e7,
             data4: [0xac, 0xb3, 0xfe, 0xd4, 0x4f, 0x5e, 0xa0, 0x29],
         };
-        assert_eq!(
-            g.to_braced_upper(),
-            "{42CF2D6C-435C-42E7-ACB3-FED44F5EA029}"
-        );
+        assert_eq!(g.to_braced_upper(), "{42CF2D6C-435C-42E7-ACB3-FED44F5EA029}");
     }
 
     #[test]

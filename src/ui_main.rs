@@ -15,15 +15,14 @@ use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDFRAME,
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDDS_ITEMPREPAINT, CDDS_PREPAINT, EM_REPLACESEL,
     EM_SETSEL, HDM_GETITEMRECT, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT,
-    LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE,
-    NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
-    TVGN_DROPHILITE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT, TVI_LAST, TVI_ROOT,
-    TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT, TVM_GETITEMSTATE,
-    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETINSERTMARK, TVM_SETITEMW,
-    TVN_BEGINDRAGW, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    TVN_SELCHANGEDW,
+    LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK,
+    NMCUSTOMDRAW, NMTREEVIEWW, TVHITTESTINFO, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_DROPHILITE, TVGN_LASTVISIBLE,
+    TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT, TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW,
+    TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT, TVM_GETITEMSTATE, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETINSERTMARK, TVM_SETITEMW, TVN_BEGINDRAGW, TVS_FULLROWSELECT,
+    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVN_SELCHANGEDW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
@@ -239,17 +238,7 @@ unsafe fn button(x: i32, y: i32, wd: i32, text: &str, id: i32) -> HWND {
 
 /// 主操作按钮：owner-draw 实心蓝底 + 粗体白字，与次操作拉开层级
 unsafe fn primary_button(x: i32, y: i32, wd: i32, text: &str, id: i32) -> HWND {
-    let h = ctl(
-        "BUTTON",
-        text,
-        WS_TABSTOP | BS_OWNERDRAW as u32,
-        0,
-        x,
-        y,
-        wd,
-        BTN_H,
-        id,
-    );
+    let h = ctl("BUTTON", text, WS_TABSTOP | BS_OWNERDRAW as u32, 0, x, y, wd, BTN_H, id);
     apply_font(h, bold_font());
     h
 }
@@ -346,7 +335,8 @@ unsafe fn build_controls() {
     let ip_ed = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX, 176, FIELD_W, 25, IDC_IPS);
     crate::util::set_cue(ip_ed, "如 192.168.1.10");
     label(LX2, 180, LABEL_W, "掩码");
-    let mask_ed = ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 176, FIELD2_W, 25, IDC_MASK);
+    let mask_ed =
+        ctl("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP, WS_EX_CLIENTEDGE, CX2, 176, FIELD2_W, 25, IDC_MASK);
     crate::util::set_cue(mask_ed, "如 255.255.255.0");
 
     // 第 5 行：网关 / DNS
@@ -382,17 +372,7 @@ unsafe fn build_controls() {
         24,
         IDC_MULTI,
     );
-    ctl(
-        "STATIC",
-        "双击单元格修改，双击空白处新增一行",
-        0,
-        0,
-        RX + 254,
-        300,
-        330,
-        18,
-        -1,
-    );
+    ctl("STATIC", "双击单元格修改，双击空白处新增一行", 0, 0, RX + 254, 300, 330, 18, -1);
     button(CX2 + FIELD2_W - 96, 294, 96, "删除 IP", IDC_IPDEL);
     let lv = ctl(
         "SysListView32",
@@ -618,16 +598,14 @@ fn do_undo() {
 /// 撤销的前置校验（读快照 + 确认框），通过后直接投递工作线程。
 /// 返回 false 表示用户取消或数据不可用——调用方据此释放忙碌槽位。
 unsafe fn undo_prechecks_ok() -> bool {
-    let snap: serde_json::Value = match std::fs::read_to_string(snap_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-    {
-        Some(v) => v,
-        None => {
-            MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
-            return false;
-        }
-    };
+    let snap: serde_json::Value =
+        match std::fs::read_to_string(snap_file()).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            Some(v) => v,
+            None => {
+                MessageBoxW(ui().hwnd, w("没有可撤销的快照。").as_ptr(), w("撤销上次").as_ptr(), MB_ICONINFORMATION);
+                return false;
+            }
+        };
     let p = profile_from_snapshot(&snap);
     let adapter = p.adapter.clone();
     if adapter.is_empty() {
@@ -671,7 +649,8 @@ pub fn current_site_hint() -> String {
             return String::new();
         };
         let u = &**p;
-        let best = u.store.data.profiles.iter().filter(|x| !x.lastUsed.is_empty()).max_by(|a, b| a.lastUsed.cmp(&b.lastUsed));
+        let best =
+            u.store.data.profiles.iter().filter(|x| !x.lastUsed.is_empty()).max_by(|a, b| a.lastUsed.cmp(&b.lastUsed));
         match best {
             Some(x) => format!("{} {}", x.name, x.group).trim().to_string(),
             None => String::new(),
@@ -1481,7 +1460,10 @@ unsafe fn load_profile(i: usize) {
             if resolved.matched_by == crate::bindings::MatchKind::Guid && select_adapter(&resolved.name) {
                 log_append(&format!(
                     "[{}] 配置「{}」原网卡「{}」已改名，按网卡身份对应到「{}」",
-                    now(), p.name, p.adapter, resolved.name
+                    now(),
+                    p.name,
+                    p.adapter,
+                    resolved.name
                 ));
             } else {
                 // 下拉清空：adapter_name() 返回空，保存会写空网卡、应用会明确提示"请选择网卡"，
@@ -1489,7 +1471,9 @@ unsafe fn load_profile(i: usize) {
                 SendMessageW(GetDlgItem(ui().hwnd, IDC_ADAPTER), CB_SETCURSEL, usize::MAX, 0);
                 log_append(&format!(
                     "[{}] 配置「{}」的网卡「{}」已不在，请重新选择网卡后再保存/应用",
-                    now(), p.name, p.adapter
+                    now(),
+                    p.name,
+                    p.adapter
                 ));
             }
         }
@@ -1707,7 +1691,8 @@ unsafe fn cancel_cell_edit() {
 /// 单元格编辑框的键盘处理：回车提交并下移一行，Tab 提交并右移一列，Esc 取消
 unsafe extern "system" fn cell_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    let call = |h: HWND, m: u32, w: WPARAM, l: LPARAM| -> LRESULT { CallWindowProcW(std::mem::transmute(old), h, m, w, l) };
+    let call =
+        |h: HWND, m: u32, w: WPARAM, l: LPARAM| -> LRESULT { CallWindowProcW(std::mem::transmute(old), h, m, w, l) };
     match msg {
         // 主消息循环用 IsDialogMessageW 做对话框式焦点切换，Tab/回车/Esc 会先被它吃掉，
         // 根本到不了这个编辑框。声明"这些键我自己处理"，它们才会真正送进来。
@@ -1868,11 +1853,8 @@ unsafe fn save_current() -> Result<(), String> {
     // 名称改了 = 另存新配置（对齐 C# 版）：不覆盖原条目，
     // 以编辑区内容新建一条，归入编辑区当前填的分组。
     // 自动新建的那条已经是新对象，别再走一次"另存为"。
-    let orig_name = if auto_new {
-        get_text(GetDlgItem(ui().hwnd, IDC_NAME))
-    } else {
-        ui().store.data.profiles[i].name.clone()
-    };
+    let orig_name =
+        if auto_new { get_text(GetDlgItem(ui().hwnd, IDC_NAME)) } else { ui().store.data.profiles[i].name.clone() };
     let new_name = get_text(GetDlgItem(ui().hwnd, IDC_NAME));
     let (idx, as_new) = if !new_name.is_empty() && new_name != orig_name {
         let mut p = Profile::default();
@@ -1926,11 +1908,7 @@ unsafe fn save_current() -> Result<(), String> {
     }
     load_profile(idx);
     if auto_new {
-        log_append(&format!(
-            "[{}] 已按右侧填写的内容新建配置「{}」",
-            now(),
-            ui().store.data.profiles[idx].name
-        ));
+        log_append(&format!("[{}] 已按右侧填写的内容新建配置「{}」", now(), ui().store.data.profiles[idx].name));
     } else if as_new {
         log_append(&format!(
             "[{}] 名称已改动，已另存为新配置「{}」（原「{}」保留）",
@@ -2254,151 +2232,141 @@ unsafe fn apply_profile_prechecks_ok(idx: usize) -> bool {
     if idx >= ui().store.data.profiles.len() {
         return false;
     }
-        // 仅当主窗口当前选中的就是这条配置时才从编辑框回读。
-        // 无条件回读会把编辑框里"另一条配置"的内容写进本条并保存——
-        // 托盘应用配置 B 时编辑框里是配置 A，结果 A 的数据覆盖 B（已实测复现的严重 bug）。
-        if ui().current == Some(idx) {
-            // 回读失败（掩码与 IP 数量对不上）必须中止：拿旧数据去应用会让
-            // 用户以为改生效了，实际网卡上还是老配置。
-            if let Err(e) = read_profile(idx) {
-                MessageBoxW(
-                    ui().hwnd,
-                    w(&format!("配置内容有问题，已取消应用：\n\n{}", e)).as_ptr(),
-                    w("应用配置").as_ptr(),
-                    MB_ICONERROR,
-                );
-                return false;
-            }
-        }
-        let p = ui().store.data.profiles[idx].clone();
-        let data_file = ui().store.data_file.clone();
-        // P1-1：优先用「配置 → 网卡 GUID」的绑定反查**当前**连接名。
-        //
-        // 背景：配置里存的是连接名，用户改名 / USB 网卡换口（Windows 会生成
-        // 「以太网 3」这种新名字）之后，所有旧配置一起报「此网络连接不存在」。
-        // GUID 随硬件不变，所以按 GUID 反查能跨改名继续工作。
-        //
-        // 绑定 key 用 Profile.id；老配置 id 为空时退回 name（名字本身可能变，
-        // 但这类配置本来也没有绑定，行为与改动前一致）。
-        let bind_key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
-        let resolved = if p.adapter.is_empty() {
-            crate::bindings::ResolvedAdapter {
-                name: adapter_name(),
-                matched_by: crate::bindings::MatchKind::SavedName,
-            }
-        } else {
-            crate::bindings::resolve_adapter(&data_file, &bind_key, &p.adapter)
-        };
-        let adapter = resolved.name.clone();
-        if adapter.is_empty() {
+    // 仅当主窗口当前选中的就是这条配置时才从编辑框回读。
+    // 无条件回读会把编辑框里"另一条配置"的内容写进本条并保存——
+    // 托盘应用配置 B 时编辑框里是配置 A，结果 A 的数据覆盖 B（已实测复现的严重 bug）。
+    if ui().current == Some(idx) {
+        // 回读失败（掩码与 IP 数量对不上）必须中止：拿旧数据去应用会让
+        // 用户以为改生效了，实际网卡上还是老配置。
+        if let Err(e) = read_profile(idx) {
             MessageBoxW(
                 ui().hwnd,
-                w("这条配置没有指定网卡，请先在编辑区选择网卡。").as_ptr(),
-                w("应用配置").as_ptr(),
-                MB_ICONINFORMATION,
-            );
-            return false;
-        }
-        // 应用前白名单校验全部字段：确认框显示什么就应用什么，畸形值一律挡在 netsh 之前
-        let mut errs: Vec<String> = Vec::new();
-        for ip in &p.ips {
-            if crate::tools::parse_ipv4(ip).is_none() {
-                errs.push(format!("IP 地址不合法: {}", ip));
-            }
-        }
-        if !p.dhcp {
-            // 逐条校验：多 IP 时每个 IP 可以有自己的掩码，只查 p.mask 会漏掉其余几条
-            let masks: Vec<&String> = if p.masks.len() == p.ips.len() {
-                p.masks.iter().collect()
-            } else {
-                vec![&p.mask]
-            };
-            for m in masks {
-                if !mask_is_valid(m) {
-                    errs.push(format!("子网掩码不合法: {}", m));
-                }
-            }
-            if !p.masks.is_empty() && p.masks.len() != p.ips.len() {
-                errs.push(format!("掩码 {} 个与 IP {} 个数量不一致", p.masks.len(), p.ips.len()));
-            }
-        }
-        if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
-            errs.push(format!("网关不合法: {}", p.gateway));
-        }
-        // DNS 拆分必须与执行层共用同一个函数（netinfo::split_dns_list），
-        // 否则"8.8.8.8;8.8.4.4"这里能过、netsh 却收到带分号的非法参数
-        for d in netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)) {
-            if crate::tools::parse_ipv4(&d).is_none() {
-                errs.push(format!("DNS 不合法: {}", d));
-            }
-        }
-        if !errs.is_empty() {
-            MessageBoxW(
-                ui().hwnd,
-                w(&format!("配置内容有问题，已取消应用：\n\n{}", errs.join("\n"))).as_ptr(),
+                w(&format!("配置内容有问题，已取消应用：\n\n{}", e)).as_ptr(),
                 w("应用配置").as_ptr(),
                 MB_ICONERROR,
             );
             return false;
         }
-        // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
-        // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
-        let dns_all =
-            netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)).collect::<Vec<_>>();
-        let dns_show = if dns_all.is_empty() { "无".to_string() } else { dns_all.join(" / ") };
-        let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
-        // 多 IP 时逐条列出「IP / 掩码」，让用户一眼确认每个网段都对得上
-        let ip_lines = if p.ips.is_empty() {
-            "未设置 IP".to_string()
-        } else if p.ips.len() > 1 {
-            p.ips
-                .iter()
-                .enumerate()
-                .map(|(i, ip)| {
-                    let m = p.masks.get(i).map(|s| s.as_str()).unwrap_or(p.mask.as_str());
-                    format!("  {}. {} / {}", i + 1, ip, m)
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            ip_sum.clone()
-        };
-        let mask_show = if p.ips.len() > 1 { "见上（逐条对应）".to_string() } else { p.mask.clone() };
-        let detail = if p.dhcp {
-            format!("获取方式: 自动获取（DHCP）\nDNS: {}", dns_show)
-        } else {
-            format!(
-                "获取方式: 手动指定（静态）\nIP: {}\n掩码: {}\n网关: {}\nDNS: {}",
-                ip_lines,
-                mask_show,
-                if p.gateway.is_empty() { "无" } else { p.gateway.as_str() },
-                dns_show
-            )
-        };
-        // 网卡被改过名时明确告诉用户对应关系，否则用户看到的是一个
-        // 自己没选过的网卡名，会怀疑程序搞错了对象
-        let renamed_hint = if resolved.matched_by == crate::bindings::MatchKind::Guid && resolved.name != p.adapter {
-            format!("\n（该配置原绑定「{}」，网卡已改名，现按网卡身份自动对应到「{}」）", p.adapter, resolved.name)
-        } else {
-            String::new()
-        };
-        let r = MessageBoxW(
+    }
+    let p = ui().store.data.profiles[idx].clone();
+    let data_file = ui().store.data_file.clone();
+    // P1-1：优先用「配置 → 网卡 GUID」的绑定反查**当前**连接名。
+    //
+    // 背景：配置里存的是连接名，用户改名 / USB 网卡换口（Windows 会生成
+    // 「以太网 3」这种新名字）之后，所有旧配置一起报「此网络连接不存在」。
+    // GUID 随硬件不变，所以按 GUID 反查能跨改名继续工作。
+    //
+    // 绑定 key 用 Profile.id；老配置 id 为空时退回 name（名字本身可能变，
+    // 但这类配置本来也没有绑定，行为与改动前一致）。
+    let bind_key = if p.id.is_empty() { p.name.clone() } else { p.id.clone() };
+    let resolved = if p.adapter.is_empty() {
+        crate::bindings::ResolvedAdapter { name: adapter_name(), matched_by: crate::bindings::MatchKind::SavedName }
+    } else {
+        crate::bindings::resolve_adapter(&data_file, &bind_key, &p.adapter)
+    };
+    let adapter = resolved.name.clone();
+    if adapter.is_empty() {
+        MessageBoxW(
             ui().hwnd,
-            w(&format!(
-                "即将修改网卡【{}】{}\n\n{}\n\n网络会短暂中断几秒，确定继续？",
-                adapter, renamed_hint, detail
-            ))
-            .as_ptr(),
-            w(&format!("应用配置 - {}", p.name)).as_ptr(),
-            MB_OKCANCEL | MB_ICONQUESTION,
+            w("这条配置没有指定网卡，请先在编辑区选择网卡。").as_ptr(),
+            w("应用配置").as_ptr(),
+            MB_ICONINFORMATION,
         );
-        if r != IDOK {
-            return false;
+        return false;
+    }
+    // 应用前白名单校验全部字段：确认框显示什么就应用什么，畸形值一律挡在 netsh 之前
+    let mut errs: Vec<String> = Vec::new();
+    for ip in &p.ips {
+        if crate::tools::parse_ipv4(ip).is_none() {
+            errs.push(format!("IP 地址不合法: {}", ip));
         }
-        ui().store.data.lastAdapter = adapter.clone();
-        log_append(&format!("[{}] 正在应用「{}」到 {} ...", now(), p.name, adapter));
-        let _ = ui().store.save();
-        // netsh 整段放到工作线程：UI 线程只负责弹确认框与收结果
+    }
+    if !p.dhcp {
+        // 逐条校验：多 IP 时每个 IP 可以有自己的掩码，只查 p.mask 会漏掉其余几条
+        let masks: Vec<&String> = if p.masks.len() == p.ips.len() { p.masks.iter().collect() } else { vec![&p.mask] };
+        for m in masks {
+            if !mask_is_valid(m) {
+                errs.push(format!("子网掩码不合法: {}", m));
+            }
+        }
+        if !p.masks.is_empty() && p.masks.len() != p.ips.len() {
+            errs.push(format!("掩码 {} 个与 IP {} 个数量不一致", p.masks.len(), p.ips.len()));
+        }
+    }
+    if !p.gateway.is_empty() && crate::tools::parse_ipv4(&p.gateway).is_none() {
+        errs.push(format!("网关不合法: {}", p.gateway));
+    }
+    // DNS 拆分必须与执行层共用同一个函数（netinfo::split_dns_list），
+    // 否则"8.8.8.8;8.8.4.4"这里能过、netsh 却收到带分号的非法参数
+    for d in netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)) {
+        if crate::tools::parse_ipv4(&d).is_none() {
+            errs.push(format!("DNS 不合法: {}", d));
+        }
+    }
+    if !errs.is_empty() {
+        MessageBoxW(
+            ui().hwnd,
+            w(&format!("配置内容有问题，已取消应用：\n\n{}", errs.join("\n"))).as_ptr(),
+            w("应用配置").as_ptr(),
+            MB_ICONERROR,
+        );
+        return false;
+    }
+    // 确认框必须包含 DNS 与获取方式——此前不显示 DNS，
+    // 配合导入零校验可被静默把 DNS 指向恶意解析器（所见即所改）
+    let dns_all =
+        netinfo::split_dns_list(&p.dns1).into_iter().chain(netinfo::split_dns_list(&p.dns2)).collect::<Vec<_>>();
+    let dns_show = if dns_all.is_empty() { "无".to_string() } else { dns_all.join(" / ") };
+    let ip_sum = if p.ips.is_empty() { "未设置 IP".to_string() } else { p.ips.join(", ") };
+    // 多 IP 时逐条列出「IP / 掩码」，让用户一眼确认每个网段都对得上
+    let ip_lines = if p.ips.is_empty() {
+        "未设置 IP".to_string()
+    } else if p.ips.len() > 1 {
+        p.ips
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| {
+                let m = p.masks.get(i).map(|s| s.as_str()).unwrap_or(p.mask.as_str());
+                format!("  {}. {} / {}", i + 1, ip, m)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        ip_sum.clone()
+    };
+    let mask_show = if p.ips.len() > 1 { "见上（逐条对应）".to_string() } else { p.mask.clone() };
+    let detail = if p.dhcp {
+        format!("获取方式: 自动获取（DHCP）\nDNS: {}", dns_show)
+    } else {
+        format!(
+            "获取方式: 手动指定（静态）\nIP: {}\n掩码: {}\n网关: {}\nDNS: {}",
+            ip_lines,
+            mask_show,
+            if p.gateway.is_empty() { "无" } else { p.gateway.as_str() },
+            dns_show
+        )
+    };
+    // 网卡被改过名时明确告诉用户对应关系，否则用户看到的是一个
+    // 自己没选过的网卡名，会怀疑程序搞错了对象
+    let renamed_hint = if resolved.matched_by == crate::bindings::MatchKind::Guid && resolved.name != p.adapter {
+        format!("\n（该配置原绑定「{}」，网卡已改名，现按网卡身份自动对应到「{}」）", p.adapter, resolved.name)
+    } else {
+        String::new()
+    };
+    let r = MessageBoxW(
+        ui().hwnd,
+        w(&format!("即将修改网卡【{}】{}\n\n{}\n\n网络会短暂中断几秒，确定继续？", adapter, renamed_hint, detail))
+            .as_ptr(),
+        w(&format!("应用配置 - {}", p.name)).as_ptr(),
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if r != IDOK {
+        return false;
+    }
+    ui().store.data.lastAdapter = adapter.clone();
+    log_append(&format!("[{}] 正在应用「{}」到 {} ...", now(), p.name, adapter));
+    let _ = ui().store.save();
+    // netsh 整段放到工作线程：UI 线程只负责弹确认框与收结果
     spawn_net_job(JOB_APPLY, idx, p.name.clone(), adapter, p);
     true
 }

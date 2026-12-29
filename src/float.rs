@@ -1,0 +1,757 @@
+//! TrafficMonitor 式任务栏数据条：嵌进任务栏，显示网速/CPU/内存/GPU/磁盘/电池。
+//! 只放系统指标——音乐与通知属于灵动岛（island.rs），不在这里出现。
+//!
+//! 实现（照抄 TrafficMonitor 的成熟路线）：顶层窗口创建后 `SetParent` 进
+//! `Shell_TrayWnd`，时钟/托盘区左缘定位，每秒刷新数据与位置；explorer 重启后经
+//! "TaskbarCreated" 广播重新挂靠。SetParent 失败的受限环境退化为贴任务栏
+//! 上方的顶层窗口，功能不受影响。
+//!
+//! 交互：滚轮 = 音量 ±，中键 = 静音，右键 = 隐藏并记住（设置里可再打开）。
+//! 全屏应用（看视频/游戏）时自动隐藏。
+//!
+//! 显示项/布局/字号配置在 profiles.json 的 float.* 键（设置窗口的「任务栏数据条」页写）。
+
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W, InvalidateRect,
+    MapWindowPoints, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::perf;
+use crate::volume;
+
+/// 每秒刷新定时器（按窗口隔离，与其他窗口的定时器 ID 互不冲突）
+const TIMER_REFRESH: usize = 1;
+/// 贴托盘左边缘的间隙（TrafficMonitor 的 "+2" 同款）
+const GAP: i32 = 2;
+
+static mut HWND: Option<HWND> = None;
+static mut FONT: isize = 0;
+static mut FONT_DPI: u32 = 0;
+/// "TaskbarCreated" 注册消息号（>0xC000），explorer 重启广播；0 = 尚未注册
+static mut MSG_TASKBAR_CREATED: u32 = 0;
+/// 字号基准（96 DPI 像素）：绘制线程读，设置界面写
+static CFG_FONT: AtomicI32 = AtomicI32::new(13);
+/// 悬浮窗开关缓存：绘制/定时器路径只读它，绝不读盘
+static ENABLED: AtomicBool = AtomicBool::new(true);
+/// 独立悬浮窗是否已被用户拖动过（拖动后不再每秒复位到默认角）
+static DRAGGED: AtomicBool = AtomicBool::new(false);
+/// 拖动起点：(鼠标屏幕 x, y, 窗口 left, top)
+static mut DRAG: Option<(i32, i32, i32, i32)> = None;
+
+/// windows-sys 0.59 没有导出 RGB 宏（traytip.rs 同款）
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+/// 窗口所在显示器的 DPI；取不到退回 96（=100%）
+unsafe fn dpi(hwnd: HWND) -> u32 {
+    let d = GetDpiForWindow(hwnd);
+    if d == 0 { 96 } else { d }
+}
+
+/// 按 DPI 把 96 基准像素缩放到当前显示器（traytip.rs 同款）
+unsafe fn scale_for(hwnd: HWND, px: i32) -> i32 {
+    (px * dpi(hwnd) as i32 + 48) / 96
+}
+
+// ---------- 显示项配置 ----------
+
+/// 数据条的显示配置（profiles.json 的 float.* 键）。
+#[derive(Clone, Copy)]
+struct Cfg {
+    /// 形态：0=任务栏内嵌，1=独立悬浮窗（可拖动）
+    mode: i32,
+    /// 配色：0=深色，1=浅色，2=蓝色
+    palette: i32,
+    /// 左键动作：0=无，1=网络详情，2=历史流量，3=设置
+    left_action: i32,
+    /// 双行：第一行网速，第二行其余指标。任务栏高度不够两行时自动降级单行。
+    double: bool,
+    show_net: bool,
+    show_cpu: bool,
+    show_mem: bool,
+    show_gpu: bool,
+    show_disk: bool,
+    show_battery: bool,
+    /// 字号基准（96 DPI 像素，默认 13）
+    font_px: i32,
+}
+
+impl Cfg {
+    fn load() -> Self {
+        let st = crate::store::Store::load();
+        Self {
+            mode: st.s_int("float.mode", 0).clamp(0, 1) as i32,
+            palette: st.s_int("float.palette", 0).clamp(0, 2) as i32,
+            left_action: st.s_int("float.action.left", 1).clamp(0, 3) as i32,
+            double: st.s_bool("float.double", false),
+            show_net: st.s_bool("float.show.net", true),
+            show_cpu: st.s_bool("float.show.cpu", true),
+            show_mem: st.s_bool("float.show.mem", true),
+            show_gpu: st.s_bool("float.show.gpu", true),
+            show_disk: st.s_bool("float.show.disk", true),
+            show_battery: st.s_bool("float.show.battery", true),
+            font_px: st.s_int("float.font", 13).clamp(10, 20) as i32,
+        }
+    }
+    /// 第一行（网速）有没有东西。
+    fn net_on(&self) -> bool {
+        self.show_net
+    }
+    /// 第二行（其余系统指标）有没有东西。
+    fn metrics_on(&self) -> bool {
+        self.show_cpu || self.show_mem || self.show_gpu || self.show_disk || self.show_battery
+    }
+}
+
+/// 配置缓存。绘制/定时器路径每秒要读 6 次以上配置，原先每次都走
+/// `Store::load()`（读盘 + 解析 JSON + 损坏时弹 MessageBox），实测部署版
+/// 每秒往日志刷 13 行"加载配置"。现在整个进程只在启动和保存设置时读盘。
+static CFG_CACHE: OnceLock<Mutex<Cfg>> = OnceLock::new();
+
+/// 读缓存配置（绘制/定时器路径用；绝不碰磁盘）。
+fn cfg_cached() -> Cfg {
+    let m = CFG_CACHE.get_or_init(|| Mutex::new(Cfg::load()));
+    m.lock().map(|g| *g).unwrap_or_else(|e| *e.into_inner())
+}
+
+/// 重新读盘刷新缓存 + 回填字号（启动时、设置对话框保存后各调一次）。
+pub fn reload_cfg() {
+    let fresh = Cfg::load();
+    let old_mode = cfg_cached().mode;
+    CFG_FONT.store(fresh.font_px, Ordering::Relaxed);
+    let m = CFG_CACHE.get_or_init(|| Mutex::new(fresh));
+    if let Ok(mut g) = m.lock() {
+        *g = fresh;
+    }
+    // 形态变了：重建窗口（任务栏子窗口 ↔ 顶层悬浮窗的样式不同）
+    if old_mode != fresh.mode {
+        DRAGGED.store(false, Ordering::Relaxed);
+        unsafe {
+            if let Some(h) = *std::ptr::addr_of!(HWND) {
+                if !h.is_null() {
+                    DestroyWindow(h);
+                }
+            }
+            HWND = None;
+            if enabled() {
+                show_window();
+            }
+        }
+    }
+}
+
+/// 读盘取开关（只在 init / set_enabled 里用）。
+fn store_enabled() -> bool {
+    crate::store::Store::load().s_bool("float.enabled", true)
+}
+
+/// 设置对话框读当前配置用（float.rs 的 Cfg 对外快照）。
+pub struct FloatCfgPub {
+    pub mode: i32,
+    pub palette: i32,
+    pub left_action: i32,
+    pub double: bool,
+    pub show_net: bool,
+    pub show_cpu: bool,
+    pub show_mem: bool,
+    pub show_gpu: bool,
+    pub show_disk: bool,
+    pub show_battery: bool,
+    pub font_px: i32,
+}
+
+/// 读当前悬浮条配置（设置界面回填用）。
+pub fn cfg_now() -> FloatCfgPub {
+    let c = cfg_cached();
+    FloatCfgPub {
+        mode: c.mode,
+        palette: c.palette,
+        left_action: c.left_action,
+        double: c.double,
+        show_net: c.show_net,
+        show_cpu: c.show_cpu,
+        show_mem: c.show_mem,
+        show_gpu: c.show_gpu,
+        show_disk: c.show_disk,
+        show_battery: c.show_battery,
+        font_px: c.font_px,
+    }
+}
+
+// ---------- 开关（持久化走 profiles.json） ----------
+
+/// 悬浮窗开关（读缓存，默认开）
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// 显示/隐藏悬浮窗并持久化。重复调用同一状态是安全的（幂等）。
+pub fn set_enabled(on: bool) {
+    unsafe {
+        let mut st = crate::store::Store::load();
+        st.s_set_bool("float.enabled", on);
+        let _ = st.save();
+        ENABLED.store(on, Ordering::Relaxed);
+        if on {
+            show_window();
+        } else if let Some(h) = *std::ptr::addr_of!(HWND) {
+            KillTimer(h, TIMER_REFRESH);
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+/// 按当前缓存开关同步窗口显隐（设置页保存后调用）。
+pub fn apply() {
+    unsafe {
+        if enabled() {
+            show_window();
+        } else if let Some(h) = *std::ptr::addr_of!(HWND) {
+            KillTimer(h, TIMER_REFRESH);
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+/// 启动入口：开采集线程 + 按设置决定是否嵌进任务栏。在 ui_main::create() 之后调用
+/// （此刻 Store 已可用，窗口已建立，托盘也已就位）。
+pub fn init() {
+    perf::spawn();
+    // 整个进程只读这一次盘：填配置缓存 + 回填字号 + 回填开关。
+    // 之后绘制/定时器路径一律走缓存。
+    reload_cfg();
+    ENABLED.store(store_enabled(), Ordering::Relaxed);
+    if enabled() {
+        unsafe { show_window() };
+    }
+}
+
+// ---------- 窗口生命周期 ----------
+
+unsafe fn show_window() {
+    build_window();
+    let h = match *std::ptr::addr_of!(HWND) {
+        Some(x) if !x.is_null() => x,
+        _ => return,
+    };
+    embed_and_place(h);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    SetTimer(h, TIMER_REFRESH, 1000, None);
+    InvalidateRect(h, null(), 0);
+}
+
+unsafe fn build_window() {
+    if (*std::ptr::addr_of!(HWND)).is_some() {
+        return;
+    }
+    // explorer 重启后的重挂靠要用到这个消息号，注册一次存全局
+    let name = w("TaskbarCreated");
+    MSG_TASKBAR_CREATED = RegisterWindowMessageW(name.as_ptr());
+    let hinst = GetModuleHandleW(null());
+    let class = w("NPFloatWnd");
+    let mut wc: WNDCLASSW = zeroed();
+    wc.lpfnWndProc = Some(wndproc);
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    wc.lpszClassName = class.as_ptr();
+    RegisterClassW(&wc);
+    // 先按顶层窗口创建（TrafficMonitor 同款：创建后再 SetParent 进任务栏）
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class.as_ptr(),
+        w("").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        null_mut(),
+        null_mut(),
+        hinst,
+        null(),
+    );
+    HWND = Some(hwnd);
+}
+
+/// 挂进任务栏并摆到时钟/托盘区左边。SetParent 失败（极少数受限环境）就保持
+/// 顶层窗口浮在任务栏上方原位，功能不受影响。
+unsafe fn embed_and_place(h: HWND) {
+    if cfg_cached().mode == 1 {
+        // 独立悬浮窗：顶层置顶窗口，可拖动
+        SetParent(h, null_mut());
+        SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
+        SetWindowLongW(h, GWL_EXSTYLE, (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) as i32);
+    } else {
+        let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+        if !tray.is_null() {
+            SetParent(h, tray);
+            // 子窗口要剥掉 POPUP 类的顶层样式，换成 CHILD
+            SetWindowLongW(h, GWL_STYLE, (WS_CHILD | WS_VISIBLE) as i32);
+        }
+    }
+    place(h);
+}
+
+/// 摆位：按形态走任务栏内嵌定位或独立悬浮窗定位。
+unsafe fn place(h: HWND) {
+    if cfg_cached().mode == 1 {
+        let wd = measure_window_width(h);
+        let (ht, _) = window_height(h);
+        let mut wa: RECT = zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0) == 0 {
+            wa = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        }
+        // 默认贴主屏工作区右上角；用户拖动后不再强行复位（DRAGGED 标记）
+        if !DRAGGED.load(Ordering::Relaxed) {
+            MoveWindow(h, wa.right - wd - 16, wa.bottom - ht - 16, wd, ht, 0);
+        } else {
+            let mut rc: RECT = zeroed();
+            GetWindowRect(h, &mut rc);
+            MoveWindow(h, rc.left, rc.top, wd, ht, 0);
+        }
+        return;
+    }
+    place_taskbar(h);
+}
+
+/// 任务栏内嵌摆位：时钟（Win11）/托盘区（Win10）左边 - 窗宽，垂直居中任务栏。
+/// 子窗口坐标是任务栏客户区坐标，MoveWindow 相对父窗口客户区。
+/// 都找不到就贴主屏右边缘（注意 Win11 的 Shell_TrayWnd 客户区宽 = 整个虚拟屏宽，
+/// 拿 cr.right 当任务栏宽会把条子算到主屏外）。
+unsafe fn place_taskbar(h: HWND) {
+    let wd = measure_window_width(h);
+    let (ht, _) = window_height(h);
+    let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+    if tray.is_null() {
+        return;
+    }
+    let mut cr: RECT = zeroed();
+    GetClientRect(tray, &mut cr);
+    // 兜底：主屏宽度（多屏时虚拟屏 > 主屏，不能用 cr.right）
+    let mut x = GetSystemMetrics(SM_CXSCREEN) - wd - scale_for(h, 4);
+    // Win10：托盘区（TrayNotifyWnd）
+    let hnotify = FindWindowExW(tray, null_mut(), w("TrayNotifyWnd").as_ptr(), null());
+    if !hnotify.is_null() {
+        // (0,0) 从 TrayNotifyWnd 客户区映射到 tray 客户区 = 它左上角在任务栏客户区的位置
+        let mut pt = POINT { x: 0, y: 0 };
+        MapWindowPoints(hnotify, tray, &mut pt, 1);
+        x = pt.x - wd - GAP;
+    } else {
+        // Win11：没有 TrayNotifyWnd，用时钟（TrayClockWClass）左缘做锚点
+        let hclock = FindWindowExW(tray, null_mut(), w("TrayClockWClass").as_ptr(), null());
+        if !hclock.is_null() {
+            let mut pt = POINT { x: 0, y: 0 };
+            MapWindowPoints(hclock, tray, &mut pt, 1);
+            x = pt.x - wd - GAP;
+        }
+    }
+    let y = (cr.bottom - ht) / 2;
+    MoveWindow(h, x, y, wd, ht, 0);
+}
+
+/// 窗口高度：单行 = 任务栏高；双行 = 任务栏够高（按字号动态判定）才生效，否则降级单行。
+unsafe fn window_height(h: HWND) -> (i32, bool) {
+    let cfg = cfg_cached();
+    if cfg.mode == 1 {
+        let row = scale_for(h, cfg.font_px + 8);
+        return if cfg.double && cfg.net_on() && cfg.metrics_on() {
+            (row * 2, true)
+        } else {
+            (row, false)
+        };
+    }
+    let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+    let bar_h = if !tray.is_null() {
+        let mut cr: RECT = zeroed();
+        GetClientRect(tray, &mut cr);
+        cr.bottom
+    } else {
+        scale_for(h, 44)
+    };
+    let want_double = cfg.double && cfg.net_on() && cfg.metrics_on();
+    // 两行各自要容下"字号 + 上下留白"。按当前字号动态算，不再写死 54：
+    // 默认 13px 字号 → 单行 19px → 38px 即可，40px 的默认任务栏刚好够两行。
+    let row_need = scale_for(h, cfg.font_px + 6);
+    if want_double && bar_h >= row_need * 2 {
+        (bar_h - 2, true)
+    } else {
+        ((bar_h - 2).max(scale_for(h, 22)), false)
+    }
+}
+
+/// 内容宽度自适应：取各行宽度最大值 + 内边距
+unsafe fn measure_window_width(h: HWND) -> i32 {
+    let s = perf::latest();
+    let cfg = cfg_cached();
+    let (_, double) = window_height(h);
+    let mem_dc = CreateCompatibleDC(null_mut());
+    let old = SelectObject(mem_dc, font(h) as _);
+    let pad = scale_for(h, 12);
+    let gap = scale_for(h, 12);
+    let mut net_w = pad;
+    for (label, val) in net_segments(&s, &cfg) {
+        net_w += measure_dc(mem_dc, &label) + measure_dc(mem_dc, &val) + gap;
+    }
+    let mut met_w = pad;
+    for (label, val) in metric_segments(&s, &cfg) {
+        met_w += measure_dc(mem_dc, &label) + measure_dc(mem_dc, &val) + gap;
+    }
+    // 双行：两行各自独立，取较宽者；单行：两段接在同一行尾部，宽度必须相加。
+    // 铁律是"画什么就量什么"——否则内容会被窗口右缘裁掉。
+    let w = if double { net_w.max(met_w) } else { net_w + (met_w - pad) };
+    SelectObject(mem_dc, old);
+    DeleteDC(mem_dc);
+    w
+}
+
+// ---------- 数据分段 ----------
+
+/// 第一行：网速（↑ 上传 / ↓ 下载）。
+fn net_segments(s: &perf::Snapshot, cfg: &Cfg) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if cfg.show_net {
+        v.push(("↑".to_string(), perf::Snapshot::speed(s.tx_bps)));
+        v.push(("↓".to_string(), perf::Snapshot::speed(s.rx_bps)));
+    }
+    v
+}
+
+/// 第二行：其余系统指标（CPU / 内存 / GPU / 磁盘 / 电池）。
+/// 音乐与通知属于灵动岛，不在这里出现。
+fn metric_segments(s: &perf::Snapshot, cfg: &Cfg) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if cfg.show_cpu {
+        v.push(("CPU".to_string(), perf::Snapshot::pct(s.cpu)));
+    }
+    if cfg.show_mem {
+        v.push(("内存".to_string(), perf::Snapshot::pct(s.mem)));
+    }
+    if cfg.show_gpu {
+        v.push(("GPU".to_string(), perf::Snapshot::pct(s.gpu)));
+    }
+    if cfg.show_disk {
+        v.push(("磁盘".to_string(), perf::Snapshot::pct(s.disk)));
+    }
+    if cfg.show_battery {
+        if let Some(p) = s.battery {
+            let label = if s.charging { "⚡" } else { "🔋" };
+            v.push((label.to_string(), format!("{}%", p)));
+        }
+    }
+    v
+}
+
+/// 配色方案（0 深色 / 1 浅色 / 2 蓝色）
+struct Palette {
+    bg: u32,
+    label: u32,
+    val: u32,
+    up: u32,
+    down: u32,
+    bat: u32,
+}
+
+fn palette(i: i32) -> Palette {
+    match i {
+        1 => Palette {
+            bg: rgb(245, 245, 248),
+            label: rgb(90, 90, 100),
+            val: rgb(28, 28, 34),
+            up: rgb(205, 95, 28),
+            down: rgb(20, 110, 200),
+            bat: rgb(20, 140, 70),
+        },
+        2 => Palette {
+            bg: rgb(26, 42, 74),
+            label: rgb(150, 180, 220),
+            val: rgb(235, 245, 255),
+            up: rgb(255, 200, 110),
+            down: rgb(120, 220, 255),
+            bat: rgb(130, 235, 170),
+        },
+        _ => Palette {
+            bg: rgb(24, 24, 28),
+            label: rgb(150, 150, 150),
+            val: rgb(240, 240, 240),
+            up: rgb(255, 176, 92),
+            down: rgb(110, 200, 255),
+            bat: rgb(120, 220, 140),
+        },
+    }
+}
+
+// ---------- 字体 ----------
+
+unsafe fn font(h: HWND) -> HFONT {
+    let d = dpi(h);
+    if FONT_DPI != d {
+        if FONT != 0 {
+            DeleteObject(FONT as windows_sys::Win32::Foundation::HANDLE);
+        }
+        FONT = 0;
+        FONT_DPI = d;
+    }
+    if FONT == 0 {
+        let px = scale_for(h, CFG_FONT.load(Ordering::Relaxed) as i32);
+        FONT = make_font_px(px, false) as isize;
+    }
+    FONT as HFONT
+}
+
+/// 按像素高建一个微软雅黑字体（traytip.rs 同款）
+unsafe fn make_font_px(px: i32, bold: bool) -> HFONT {
+    static mut CACHE: (i32, isize) = (0, 0);
+    if CACHE.0 == px && CACHE.1 != 0 {
+        return CACHE.1 as HFONT;
+    }
+    if CACHE.1 != 0 {
+        DeleteObject(CACHE.1 as windows_sys::Win32::Foundation::HANDLE);
+    }
+    let face = w("Microsoft YaHei UI");
+    let f = CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        (if bold { FW_BOLD } else { FW_NORMAL }) as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        face.as_ptr(),
+    ) as isize;
+    CACHE = (px, f);
+    f as HFONT
+}
+
+// ---------- 绘制 ----------
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // TaskbarCreated（explorer 重启）：重新挂靠。注册消息号 > 0xC000，无法写进
+    // match 字面量，放在 match 前判断。
+    if msg == MSG_TASKBAR_CREATED && MSG_TASKBAR_CREATED >= 0xC000 {
+        HWND = None; // 旧窗口的父任务栏已失效，重建再挂
+        if enabled() {
+            show_window();
+        }
+        return 0;
+    }
+    match msg {
+        WM_TIMER if wp == TIMER_REFRESH => {
+            // 全屏应用在前台：自动藏起来不挡画面（退回自动恢复）
+            let hide = enabled() && perf::fullscreen_app();
+            let visible = IsWindowVisible(hwnd) != 0;
+            if hide == visible {
+                ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+            // 数据刷新 + 重定位（托盘区宽度随图标增减变化）
+            InvalidateRect(hwnd, null(), 0);
+            place(hwnd);
+            0
+        }
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        // 显示器/任务栏变化：重新摆位
+        WM_DISPLAYCHANGE => {
+            place(hwnd);
+            0
+        }
+        // 点击条子：拿键盘焦点（滚轮消息只发给焦点窗口，先点一下才能滚轮调音量）
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            if cfg_cached().mode == 1 {
+                let mut pt: POINT = zeroed();
+                let mut rc: RECT = zeroed();
+                GetCursorPos(&mut pt);
+                GetWindowRect(hwnd, &mut rc);
+                DRAG = Some((pt.x, pt.y, rc.left, rc.top));
+                SetCapture(hwnd);
+            }
+            0
+        }
+        // 独立悬浮窗拖动
+        WM_MOUSEMOVE => {
+            if let Some((sx, sy, wx, wy)) = *std::ptr::addr_of!(DRAG) {
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                let dx = pt.x - sx;
+                let dy = pt.y - sy;
+                if dx.abs() + dy.abs() > 3 {
+                    DRAGGED.store(true, Ordering::Relaxed);
+                    let mut rc: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut rc);
+                    MoveWindow(hwnd, wx + dx, wy + dy, rc.right - rc.left, rc.bottom - rc.top, 0);
+                }
+            }
+            0
+        }
+        // 左键动作：0 无 / 1 网络详情 / 2 历史流量 / 3 打开设置
+        WM_LBUTTONUP => {
+            let was_drag = cfg_cached().mode == 1 && DRAGGED.load(Ordering::Relaxed);
+            let had_drag = DRAG.take().is_some();
+            if had_drag && cfg_cached().mode == 1 {
+                ReleaseCapture();
+            }
+            if !was_drag {
+                match cfg_cached().left_action {
+                    1 => crate::tm::show_detail(),
+                    2 => crate::tm::show_history(),
+                    3 => crate::settings::show(crate::ui_main::main_hwnd()),
+                    _ => {}
+                }
+            }
+            0
+        }
+        // 滚轮：向上音量+ / 向下音量-
+        WM_MOUSEWHEEL => {
+            let up = ((wp >> 16) as i16) > 0;
+            volume::step(if up { 1 } else { -1 });
+            0
+        }
+        // 中键：静音开/关
+        WM_MBUTTONDOWN => {
+            volume::toggle_mute();
+            0
+        }
+        // 右键 = 隐藏并记住（托盘菜单可再打开）
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            // 走统一入口：写盘 + 同步缓存开关（否则托盘勾选状态会停在旧值）
+            set_enabled(false);
+            0
+        }
+        WM_DESTROY | WM_NCDESTROY => {
+            KillTimer(hwnd, TIMER_REFRESH);
+            HWND = None;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// 双缓冲绘制：内存 DC 画完一次性 BitBlt 到屏幕，避免深色底反复刷新闪烁。
+unsafe fn paint(hwnd: HWND) {
+    let s = perf::latest();
+    let cfg = cfg_cached();
+    let (_, double) = window_height(hwnd);
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let wd = cr.right;
+    let ht = cr.bottom;
+
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, wd, ht);
+    let old_bmp = SelectObject(mem, bmp as _);
+    let old_font = SelectObject(mem, font(hwnd) as _);
+    SetBkMode(mem, TRANSPARENT as i32);
+
+    let pal = palette(cfg.palette);
+    let bg = CreateSolidBrush(pal.bg) as HBRUSH;
+    let mut full: RECT = RECT { left: 0, top: 0, right: wd, bottom: ht };
+    FillRect(mem, &mut full, bg);
+    DeleteObject(bg as _);
+
+    let line_h = if double { ht / 2 } else { ht };
+    let pad = scale_for(hwnd, 6);
+    let gap = scale_for(hwnd, 12);
+
+    // 第一行：网速。双行时第二行画其余指标，单行时接在第一行尾部。
+    let mut x = pad;
+    for (label, val) in net_segments(&s, &cfg) {
+        let (lc, vc) = match label.as_str() {
+            "↑" => (pal.up, pal.val),
+            "↓" => (pal.down, pal.val),
+            _ => (pal.label, pal.val),
+        };
+        SetTextColor(mem, lc);
+        text_out(mem, &mut x, 0, line_h, &label);
+        SetTextColor(mem, vc);
+        text_out(mem, &mut x, 0, line_h, &val);
+        x += gap;
+    }
+    let (y2, mut x2) = if double { (line_h, pad) } else { (0, x) };
+    for (label, val) in metric_segments(&s, &cfg) {
+        let (lc, vc) = match label.as_str() {
+            "⚡" | "🔋" => (pal.bat, pal.val),
+            _ => (pal.label, pal.val),
+        };
+        SetTextColor(mem, lc);
+        text_out(mem, &mut x2, y2, line_h, &label);
+        SetTextColor(mem, vc);
+        text_out(mem, &mut x2, y2, line_h, &val);
+        x2 += gap;
+    }
+
+    BitBlt(hdc, 0, 0, wd, ht, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    SelectObject(mem, old_font);
+    DeleteObject(bmp as _);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+/// 文本绘制：垂直居中于 [top, top+line_h]，x 递增（调用方继续画下一段）
+unsafe fn text_out(hdc: HDC, x: &mut i32, top: i32, line_h: i32, s: &str) {
+    let mut rc: RECT = RECT { left: *x, top, right: *x + 4000, bottom: top + line_h };
+    let ws = w(s);
+    DrawTextW(hdc, ws.as_ptr(), ws.len() as i32, &mut rc, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+    *x += measure_dc(hdc, s);
+}
+
+/// 文本宽度（自绘布局用）
+unsafe fn measure_dc(hdc: HDC, s: &str) -> i32 {
+    let mut sz: windows_sys::Win32::Foundation::SIZE = zeroed();
+    let ws = w(s);
+    GetTextExtentPoint32W(hdc, ws.as_ptr(), ws.len() as i32, &mut sz);
+    sz.cx
+}
+
+/// UTF-16 编码（语义同 util::w；本模块自带一份避免与 UI 层相互依赖）
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 设置界面改字号后调用：重建字体 + 重摆位，下次绘制生效。
+pub fn set_font_px(px: i32) {
+    CFG_FONT.store(px.clamp(10, 20), Ordering::Relaxed);
+    unsafe {
+        if let Some(h) = *std::ptr::addr_of!(HWND) {
+            if FONT != 0 {
+                DeleteObject(FONT as windows_sys::Win32::Foundation::HANDLE);
+            }
+            FONT = 0;
+            FONT_DPI = 0;
+            InvalidateRect(h, null(), 0);
+            place(h);
+        }
+    }
+}

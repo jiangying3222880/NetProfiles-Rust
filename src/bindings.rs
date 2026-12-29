@@ -188,31 +188,19 @@ pub fn resolve_adapter(data_file: &Path, key: &str, saved_name: &str) -> Resolve
     // ① 用户当下明确选的名字（或配置里存的有效名字）真实存在 → 直接用，
     //    绝不查绑定。这一条同时保证"改名提示"不会被误触发（matched_by 非 Guid）。
     if adapter_exists(saved_name) {
-        return ResolvedAdapter {
-            name: saved_name.to_string(),
-            matched_by: MatchKind::SavedName,
-        };
+        return ResolvedAdapter { name: saved_name.to_string(), matched_by: MatchKind::SavedName };
     }
     // ② 名字确实失效了，才用 GUID 兜底找改名后的当前名字
     let b = load(data_file);
     if let Some(binding) = b.entries.get(key) {
         if let Some(name) = crate::netinfo::adapter_name_by_guid(&binding.adapterGuid) {
-            return ResolvedAdapter {
-                name,
-                matched_by: MatchKind::Guid,
-            };
+            return ResolvedAdapter { name, matched_by: MatchKind::Guid };
         }
         if !binding.adapterName.is_empty() && adapter_exists(&binding.adapterName) {
-            return ResolvedAdapter {
-                name: binding.adapterName.clone(),
-                matched_by: MatchKind::BoundName,
-            };
+            return ResolvedAdapter { name: binding.adapterName.clone(), matched_by: MatchKind::BoundName };
         }
     }
-    ResolvedAdapter {
-        name: saved_name.to_string(),
-        matched_by: MatchKind::NotFound,
-    }
+    ResolvedAdapter { name: saved_name.to_string(), matched_by: MatchKind::NotFound }
 }
 
 /// 解析结果：实际要用的连接名 + 是靠什么匹配上的。

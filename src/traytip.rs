@@ -32,7 +32,11 @@ unsafe fn dpi() -> u32 {
         return 96;
     }
     let d = GetDpiForWindow(hwnd);
-    if d == 0 { 96 } else { d }
+    if d == 0 {
+        96
+    } else {
+        d
+    }
 }
 
 /// 按 DPI 把 96 基准下的像素值缩放到当前显示器

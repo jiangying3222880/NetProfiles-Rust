@@ -328,10 +328,7 @@ unsafe fn selected_nic_ip() -> u32 {
             shown += 1;
             continue;
         }
-        return n.ips[0]
-            .parse::<Ipv4Addr>()
-            .map(|ip| u32::from_ne_bytes(ip.octets()))
-            .unwrap_or(0);
+        return n.ips[0].parse::<Ipv4Addr>().map(|ip| u32::from_ne_bytes(ip.octets())).unwrap_or(0);
     }
     0
 }
@@ -519,14 +516,13 @@ unsafe fn start() {
     TOTAL_I.store(remote.len(), Ordering::SeqCst);
     SendMessageW(GetDlgItem(h(), IDC_PROG), PBM_SETRANGE32, 0, remote.len() as isize);
     let src_ip = selected_nic_ip();
-    let src_label = if src_ip == 0 {
-        "系统自动选路".to_string()
-    } else {
-        Ipv4Addr::from(src_ip.to_ne_bytes()).to_string()
-    };
+    let src_label =
+        if src_ip == 0 { "系统自动选路".to_string() } else { Ipv4Addr::from(src_ip.to_ne_bytes()).to_string() };
     set_stat(&format!(
         "正在扫描 {} 个地址（{}），源地址 {}，结果实时显示，找到目标即可点停止。",
-        hosts.len(), label, src_label
+        hosts.len(),
+        label,
+        src_label
     ));
     let shared = Arc::new(remote);
     for _ in 0..WORKERS {

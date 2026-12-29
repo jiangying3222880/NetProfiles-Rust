@@ -9,9 +9,7 @@ use std::ptr::null;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -296,7 +294,12 @@ unsafe fn append_site_memos(items: &mut Vec<crate::traytip::TipItem>) {
     let site = if ms[0].site.trim().is_empty() { hint } else { ms[0].site.clone() };
     items.push(TipItem { text: format!("【{} · 常用地址】", site), disabled: true, cmd: None, bold: true });
     for m in ms {
-        items.push(TipItem { text: format!("     · {}  {}", m.name, m.first_addr()), disabled: false, cmd: None, bold: false });
+        items.push(TipItem {
+            text: format!("     · {}  {}", m.name, m.first_addr()),
+            disabled: false,
+            cmd: None,
+            bold: false,
+        });
     }
 }
 
@@ -448,6 +451,8 @@ unsafe fn add_entry_items(menu: *mut c_void, cs: &ContentCfg) {
     if cs.menu_main {
         add_item(menu, "打开主界面", CMD_MAIN, true);
         added = true;
+        // 任务栏数据条与灵动岛的开关、显示项都在主界面「设置」里，
+        // 托盘菜单不再放入口（避免两处入口、状态不同步）。
     }
     if show_tools {
         let sub = popup_menu();

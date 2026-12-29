@@ -2,10 +2,10 @@
 //! 控件的现代化由 app.manifest 里的 comctl32 v6 负责（按钮/树/输入框自动变 Win11 风格），
 //! 这里只补：窗口底色、静态文字颜色、标题栏下信息条强调色、Win11 圆角。
 
-use windows_sys::Win32::Foundation::{HWND, SIZE};
+use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawFocusRect, ExtTextOutW, FillRect, GetTextExtentPoint32W,
-    HBRUSH, HDC, HGDIOBJ, HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateSolidBrush, DeleteObject, DrawFocusRect, ExtTextOutW, FillRect, GetTextExtentPoint32W, HBRUSH, HDC, HGDIOBJ,
+    HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 pub use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
@@ -94,6 +94,45 @@ pub unsafe fn draw_primary_button(dis: *const DRAWITEMSTRUCT) {
 
     if (d.itemState & ODS_FOCUS) != 0 {
         DrawFocusRect(hdc, &d.rcItem);
+    }
+}
+
+/// 自绘平铺标签页按钮：无边框、无底色差，选中项用强调色文字 + 底部 2px 强调线。
+/// 供设置窗口的页签栏使用（BS_OWNERDRAW 控件在 WM_DRAWITEM 里调用）。
+pub unsafe fn draw_tab(dis: *const DRAWITEMSTRUCT, selected: bool) {
+    let d = &*dis;
+    let hdc: HDC = d.hDC;
+
+    // 铺满窗口底色：按钮本身的立体边框就被盖掉了，看起来是平的
+    let brush: HBRUSH = CreateSolidBrush(CLR_BG);
+    FillRect(hdc, &d.rcItem, brush);
+    DeleteObject(brush);
+
+    let hfont = GetWindowLongPtrW(d.hwndItem, GWLP_HFONT) as HFONT;
+    let old: HGDIOBJ = SelectObject(hdc, hfont as HGDIOBJ);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, if selected { CLR_ACCENT } else { CLR_SUBTEXT });
+
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
+    let mut size = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, buf.as_ptr(), n, &mut size);
+    let tx = d.rcItem.left + ((d.rcItem.right - d.rcItem.left) - size.cx) / 2;
+    let ty = d.rcItem.top + ((d.rcItem.bottom - d.rcItem.top) - size.cy) / 2 - 1;
+    ExtTextOutW(hdc, tx, ty, 0, std::ptr::null(), buf.as_ptr(), n as u32, std::ptr::null());
+    SelectObject(hdc, old);
+
+    if selected {
+        // 底部 2px 强调线，左右各留 12px 不顶到边
+        let line = RECT {
+            left: d.rcItem.left + 12,
+            top: d.rcItem.bottom - 2,
+            right: d.rcItem.right - 12,
+            bottom: d.rcItem.bottom,
+        };
+        let b: HBRUSH = CreateSolidBrush(CLR_ACCENT);
+        FillRect(hdc, &line, b);
+        DeleteObject(b);
     }
 }
 

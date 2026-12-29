@@ -129,10 +129,7 @@ pub fn adapter_name_by_guid(guid: &str) -> Option<String> {
     if guid.is_empty() {
         return None;
     }
-    registry_adapters_full()
-        .into_iter()
-        .find(|a| a.guid.eq_ignore_ascii_case(guid))
-        .map(|a| a.name)
+    registry_adapters_full().into_iter().find(|a| a.guid.eq_ignore_ascii_case(guid)).map(|a| a.name)
 }
 
 /// ncpa.cpl 口径的完整网卡列表（含 GUID）
@@ -375,11 +372,7 @@ pub fn get_nics() -> Vec<NicInfo> {
         // 同时建一张"连接名 → GUID"表：WiFi 信息要靠 GUID 精确配对到网卡
         let reg_full = registry_adapters_full();
         let guid_of = |name: &str| -> String {
-            reg_full
-                .iter()
-                .find(|a| a.name == name)
-                .map(|a| a.guid.clone())
-                .unwrap_or_default()
+            reg_full.iter().find(|a| a.name == name).map(|a| a.guid.clone()).unwrap_or_default()
         };
         let reg: Vec<(String, String)> = reg_full.iter().map(|a| (a.name.clone(), a.pnp.clone())).collect();
         let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -794,10 +787,7 @@ fn is_netsh_already_done_notice(text: &str) -> bool {
         return true;
     }
     // 追加 IP/DNS 时对象已存在（目标同样已达成）
-    if t.contains("对象已存在")
-        || t.contains("物件已经存在")
-        || t.contains("object already exists")
-    {
+    if t.contains("对象已存在") || t.contains("物件已经存在") || t.contains("object already exists") {
         return true;
     }
     false
@@ -995,18 +985,17 @@ fn run_dns_steps(
     // validate=no：不对 DNS 服务器做可达性验证（DNS 不可达不该导致设置失败）
     // register=primary：把主 DNS 注册到系统（仅 set dns 支持，add dns 不支持）
     let first = dns_list[0].clone();
-    let dns1_ok = match runner.run(&[
-        "interface", "ip", "set", "dns", a, "static", &first, "register=primary", "validate=no",
-    ]) {
-        Ok(_) => {
-            applied.push(format!("DNS {}", first));
-            true
-        }
-        Err(e) => {
-            failed.push((format!("DNS1 {}", first), e.to_string()));
-            false
-        }
-    };
+    let dns1_ok =
+        match runner.run(&["interface", "ip", "set", "dns", a, "static", &first, "register=primary", "validate=no"]) {
+            Ok(_) => {
+                applied.push(format!("DNS {}", first));
+                true
+            }
+            Err(e) => {
+                failed.push((format!("DNS1 {}", first), e.to_string()));
+                false
+            }
+        };
     if !dns1_ok {
         // 只有一个 DNS 时不存在"DNS2"，别报一条不存在的失败项误导用户
         if dns_list.len() > 1 {
@@ -1016,10 +1005,7 @@ fn run_dns_steps(
     }
     for (i, d) in dns_list.iter().skip(1).enumerate() {
         if !budget_left() {
-            failed.push((
-                format!("DNS{}", i + 2),
-                format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS),
-            ));
+            failed.push((format!("DNS{}", i + 2), format!("超过整体时间预算 {}ms，已中止后续命令", APPLY_BUDGET_MS)));
             break;
         }
         let idx = (i + 2).to_string();
@@ -1130,12 +1116,8 @@ fn run_steps(
             ));
             break;
         }
-        let extra_mask = p
-            .masks
-            .get(i)
-            .filter(|m| crate::tools::mask_to_bits(m).is_some())
-            .cloned()
-            .unwrap_or_else(|| mask.clone());
+        let extra_mask =
+            p.masks.get(i).filter(|m| crate::tools::mask_to_bits(m).is_some()).cloned().unwrap_or_else(|| mask.clone());
         match runner.run(&["interface", "ip", "add", "address", &a, extra, &extra_mask]) {
             Ok(_) => applied.push(format!("IP {}", extra)),
             Err(e) => failed.push((format!("追加 IP {}", extra), e.to_string())),
@@ -1396,7 +1378,8 @@ fn parse_ping_rtt(text: &str) -> Option<u32> {
     for pat in ["时间=", "時間=", "time=", "平均 = ", "Average = "] {
         if let Some(i) = text.find(pat) {
             let rest = &text[i + pat.len()..];
-            let digits: String = rest.chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String =
+                rest.chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u32>() {
                 return Some(v);
             }
@@ -1524,11 +1507,7 @@ pub fn nic_detail_text(cs: &crate::store::ContentCfg, hidden: &[String]) -> Stri
     let mut sb = String::new();
     // 只有开了对应开关才去查无线信息：不需要时一次 API 都不调
     let want_wifi = cs.show_wifi_name || cs.show_wifi_password;
-    let wifi = if want_wifi {
-        crate::wifi::current_connections(cs.show_wifi_password)
-    } else {
-        Vec::new()
-    };
+    let wifi = if want_wifi { crate::wifi::current_connections(cs.show_wifi_password) } else { Vec::new() };
     for n in get_nics() {
         if hidden.iter().any(|h| h == &n.name) {
             continue;
@@ -1618,7 +1597,11 @@ fn same_iface(iface: &str, nic: &str) -> bool {
 ///
 /// GUID 是唯一可靠依据：网卡列表按注册表 `Network\{GUID}\Connection\Name` 的连接名排，
 /// WLAN 接口的 GUID 与之**完全同一个**，因此一一对应，不受重名/改名影响。
-fn match_wifi<'a>(wifi: &'a [crate::wifi::WifiInfo], nic: &str, nic_guid: Option<&str>) -> Option<&'a crate::wifi::WifiInfo> {
+fn match_wifi<'a>(
+    wifi: &'a [crate::wifi::WifiInfo],
+    nic: &str,
+    nic_guid: Option<&str>,
+) -> Option<&'a crate::wifi::WifiInfo> {
     if let Some(g) = nic_guid {
         if let Some(w) = wifi.iter().find(|w| w.interface_guid.eq_ignore_ascii_case(g)) {
             return Some(w);
@@ -2492,8 +2475,15 @@ mod tests {
         assert_eq!(
             calls[1],
             vec![
-                "interface", "ip", "set", "dns", "name=以太网", "static",
-                "114.114.114.114", "register=primary", "validate=no"
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                "name=以太网",
+                "static",
+                "114.114.114.114",
+                "register=primary",
+                "validate=no"
             ],
             "DHCP 模式下手工 DNS 不能被 set dns dhcp 吞掉"
         );
@@ -2512,10 +2502,7 @@ mod tests {
         assert!(out.failed.is_empty(), "失败项：{:?}", out.failed);
         let calls = fake.calls();
         assert_eq!(calls.len(), 3, "命令序列：{:?}", calls);
-        assert_eq!(
-            calls[2],
-            vec!["interface", "ip", "add", "dns", "name=以太网", "8.8.8.8", "index=2", "validate=no"]
-        );
+        assert_eq!(calls[2], vec!["interface", "ip", "add", "dns", "name=以太网", "8.8.8.8", "index=2", "validate=no"]);
     }
 
     #[test]
@@ -2843,11 +2830,7 @@ mod tests {
     fn ping_outcome_distinguishes_three_states() {
         // 三态语义：可达 / 不可达 / 解析不了，界面要能分别给出不同文案
         assert_ne!(PingOutcome::Reachable(12), PingOutcome::Unreachable, "可达与不可达必须可区分");
-        assert_ne!(
-            PingOutcome::Unreachable,
-            PingOutcome::Unresolvable("x".into()),
-            "不可达与解析不了必须可区分"
-        );
+        assert_ne!(PingOutcome::Unreachable, PingOutcome::Unresolvable("x".into()), "不可达与解析不了必须可区分");
     }
 
     // ---------- P1-12d：/0 掩码在执行层不被误判 ----------
@@ -2870,11 +2853,7 @@ mod tests {
         let fake = FakeNetsh::all_ok();
         let out = apply_profile_from(ADAPTER, &p, &fake, &pre_dhcp());
         assert!(out.failed.is_empty(), "不该有失败项：{:?}", out.failed);
-        assert!(
-            applied_contains(&out, "IP 192.168.1.10/0"),
-            "/0 必须原样显示前缀 0，实际生效项：{:?}",
-            out.applied
-        );
+        assert!(applied_contains(&out, "IP 192.168.1.10/0"), "/0 必须原样显示前缀 0，实际生效项：{:?}", out.applied);
     }
 
     #[test]

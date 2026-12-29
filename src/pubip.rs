@@ -11,8 +11,8 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 
 /// WinHTTP 的状态码查询级别（windows-sys 0.59 未导出该常量，值来自 winhttp.h）
@@ -100,7 +100,13 @@ fn parse_plain(body: &str) -> Option<PubIp> {
 /// 为了它让用户等十秒是不划算的。
 unsafe fn http_get(host: &str, path: &str, secure: bool) -> Option<String> {
     let agent = crate::util::w("NetProfiles/1.0");
-    let session = WinHttpOpen(agent.as_ptr(), 0 /* DEFAULT_PROXY：跟随系统代理 */, std::ptr::null(), std::ptr::null(), 0);
+    let session = WinHttpOpen(
+        agent.as_ptr(),
+        0, /* DEFAULT_PROXY：跟随系统代理 */
+        std::ptr::null(),
+        std::ptr::null(),
+        0,
+    );
     if session.is_null() {
         return None;
     }

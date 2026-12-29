@@ -15,8 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
     LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_GETITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK,
-    NMHDR, PBM_SETRANGE32, PBM_SETPOS,
+    LVM_SETITEM, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, NM_DBLCLK, NMHDR,
+    PBM_SETRANGE32, PBM_SETPOS,
 };
 use windows_sys::Win32::UI::Controls::{LVS_SHOWSELALWAYS, LVS_SINGLESEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -183,16 +183,7 @@ unsafe fn build() {
     ctl("BUTTON", "只显示在线", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 320, 76, 110, 24, IDC_ONLYALIVE);
     ctl("STATIC", "出口网卡", 0, 452, 76, 60, 18, -1);
     // 高度 200 是下拉展开高度，显示部分由控件按字体自定（约 25px）
-    ctl(
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        516,
-        72,
-        228,
-        200,
-        IDC_NIC,
-    );
+    ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL, 516, 72, 228, 200, IDC_NIC);
 
     let bar = ctl("msctls_progress32", "", 0, 16, 112, 728, 16, IDC_PROG);
     SendMessageW(bar, PBM_SETRANGE32, 0, 100);
@@ -341,13 +332,7 @@ unsafe fn link_check(first_ip: &str) -> (Option<String>, Option<String>) {
             )
         }
     } else {
-        (
-            None,
-            Some(format!(
-                "注意：本机没有配在 {} 同网段的网卡，ICMP 走默认路由（WLAN / VPN）",
-                first_ip
-            )),
-        )
+        (None, Some(format!("注意：本机没有配在 {} 同网段的网卡，ICMP 走默认路由（WLAN / VPN）", first_ip)))
     }
 }
 
@@ -444,7 +429,9 @@ unsafe fn start() {
         None => String::new(),
     };
     set_stat(&match &note {
-        Some(n) => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms{}（{}）", list.len(), threads, timeout, src_note, n),
+        Some(n) => {
+            format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms{}（{}）", list.len(), threads, timeout, src_note, n)
+        }
         None => format!("正在扫描… 共 {} 个地址，{} 线程，超时 {}ms{}", list.len(), threads, timeout, src_note),
     });
     set_busy(true);

@@ -78,9 +78,7 @@ pub fn make_bold_font() -> HFONT {
 
 /// 日志等宽字体 Consolas 9pt（对齐看列）
 pub fn make_mono_font() -> HFONT {
-    unsafe {
-        CreateFontW(-12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, 1, 0, 0, 5, 0, w("Consolas").as_ptr())
-    }
+    unsafe { CreateFontW(-12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, 1, 0, 0, 5, 0, w("Consolas").as_ptr()) }
 }
 
 /// 任意像素高度/粗细的字体（-px 表示字符高度，正数表示单元格高度）

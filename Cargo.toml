@@ -44,15 +44,30 @@ path = "tests/golden_regression.rs"
 required-features = ["devtools"]
 
 [dependencies]
+# 通知大卡（noticard.rs）：UserNotificationListener 走 WinRT，windows-sys 不含
+# WinRT 接口，引入官方 windows crate（只开需要的 feature，控制编译量）。
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "ApplicationModel",
+    "Media_Control",
+    "Media_Playback",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_System_Com",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_UI_Shell",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",

@@ -12,9 +12,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_PRESENT, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER,
     SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
-use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_REQUIRED,
-};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_REQUIRED};
 
 /// 一次枚举得到的设备条目
 struct Dev {
@@ -138,10 +136,7 @@ pub fn set_enabled(pnp_id: &str, enable: bool) -> Result<DevChange, String> {
                     return Err("需要管理员权限才能启用/禁用网卡。".to_string());
                 }
                 _ => {
-                    return Err(format!(
-                        "设备管理器拒绝该操作（错误码 {e}{}）",
-                        win32_code_hint(e)
-                    ));
+                    return Err(format!("设备管理器拒绝该操作（错误码 {e}{}）", win32_code_hint(e)));
                 }
             }
         }

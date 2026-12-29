@@ -1,0 +1,183 @@
+<p align="center"><img src="app/res/notchi.svg" width="96" alt=""></p>
+
+<h1 align="center">Notchi</h1>
+
+<p align="center"><b>A live notch for Windows.</b><br>
+Your music, timers, tasks, files and batteries, one glance away at the top of the screen.</p>
+
+<p align="center">
+<a href="https://github.com/NiAlCa/notchi/releases/latest"><img src="https://img.shields.io/github/v/release/NiAlCa/notchi?label=release&color=ff8a3d" alt="Latest release"></a>
+<a href="https://github.com/NiAlCa/notchi/actions/workflows/ci.yml"><img src="https://github.com/NiAlCa/notchi/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+<img src="https://img.shields.io/badge/Windows-10%20%7C%2011-7b5cff" alt="Windows 10 and 11">
+<img src="https://img.shields.io/badge/x64%20%7C%20arm64-2fbeb4" alt="x64 and arm64">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT licence"></a>
+</p>
+
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
+
+<p align="center"><img src=".github/readme/notchi-en.webp" width="780" alt="The notch opens from the clock and goes through music, Pomodoro, water, shelf and tasks, closes, and shows that the headphones connected"></p>
+
+Closed, it is a small clock with your battery. Move the pointer onto it and it opens; turn the wheel to change page. When something happens, like plugging in the charger, it tells you for a moment and goes back to being a clock.
+
+- **Light.** One program of about 2 MB, written in Rust, with no browser engine inside. With the notch closed and nothing moving it uses 0 % CPU and about 10 MB of memory.
+- **Private.** Nothing leaves your PC except lyrics lookups, and only when you open the lyrics.
+- **Out of the way.** It never takes the keyboard on its own, and it hides during full-screen games, videos and presentations.
+
+## 中文适配版说明（fork 自 NiAlCa/notchi v0.2.0）
+
+本分支在原版基础上做了中文环境的深度适配：
+
+**1. 全中文界面**
+- 界面文案、设置页、提示语全部汉化。
+
+**2. 国产音乐播放器适配（原版仅支持 SMTC 标准会话）**
+- **波点音乐**：SMTC 识别 + 窗口标题兜底，封面与歌词接入。
+- **酷我音乐**：不报 SMTC，走窗口标题解析兜底；封面从歌曲详情接口获取。
+- **酷狗音乐**：SMTC 存在但时间轴恒为 0，用墙上时钟累计估算播放进度，并用歌词末句时间戳兜底总时长。
+- **网易云音乐**：服务端 A/B 实验（`PH-PC-newSMTCoff`）关闭 SMTC，走窗口标题兜底；歌词走网易云接口（`lyrics_cn.rs`），封面从歌曲详情接口补齐。
+
+**3. 音乐常驻三档模式**（设置 → 音乐 → 播放时常驻显示）
+- **关**：仅播放瞬间弹出，播完收回（原版行为）。
+- **卡片**：播放时岛保持展开显示音乐大卡。
+- **胶囊**：灵动岛胶囊模式——封面 + 「歌名 - 歌手」+ 剩余时间 + 底部进度条；文本超宽自动跑马灯滚动（无缝循环）。
+
+**4. 通知推送体系**
+- **本地推送接口**：`POST http://127.0.0.1:27124/notify`，JSON `{"title":"...","body":"..."}`，任何本机程序（如 AI 助手）都可往岛上推通知大卡；显示时长 1–60 秒可调。
+- **系统通知中心监听**（`toast_watch.rs`）：轮询 Windows 通知中心，识别微信等应用的新通知并转发成岛上大卡（需在微信设置里开启"系统通知"）。
+- **通知不再被吞**：岛展开显示音乐卡时来的推送会临时收起卡片、显示通知、到期后自动弹回音乐卡。
+
+**5. 稳定性修复**
+- 设置下拉框弹层宽度 `clamp(96.0, 0.0)` panic 导致整个进程退出的问题（宽度下限兜底）。
+- 切换常驻模式后需鼠标触碰岛才生效的问题（切档即时重算开合状态）。
+- 胶囊剩余时间负数溢出（`rem` 未取模）。
+
+**构建**：`cargo build --release`，产物在 `target/release/notchi.exe`。743 项测试：`cargo test --release`。
+
+---
+
+## Install
+
+1. Open [**Rusty Files**](https://github.com/gelenmedya/rustyfiles) → **Add-ons** → **Notchi** → **Install**.
+2. Press **Open**.
+3. The notch asks **"Start with Windows?"**. Choose Yes or No; you can change it later.
+
+Rusty Files keeps it up to date; Notchi never updates itself. To open Settings, click the gear on the open notch or right-click its icon in the taskbar tray.
+
+<details>
+<summary><b>Without Rusty Files</b></summary>
+
+Download the zip for your PC from the [latest release](https://github.com/NiAlCa/notchi/releases/latest) (`x64` for most, `arm64` for ARM), unzip it where you want to keep it and open `notchi.exe`.
+
+- It is not code-signed, so Windows may warn you before opening it. The release has a `SHA256SUMS.txt` to check your download.
+- Opened this way it turns on **Start with Windows** the first time. Turn it off in Settings → General.
+- New versions are up to you: download the new zip and replace the file.
+
+</details>
+
+## What's inside
+
+<table>
+<tr>
+<td width="50%"><img src=".github/readme/music-en.webp" alt="Music page: cover, title, progress bar and playback buttons"><br><b>Music</b><br>Cover, progress bar you can click, playback and volume. For Spotify, YouTube in your browser and any player that shows up in Windows' media controls.</td>
+<td width="50%"><img src=".github/readme/lyrics-en.webp" alt="Lyrics next to the player, with the current line highlighted"><br><b>Lyrics</b><br>The words in time with the song. Click a line to jump there.</td>
+</tr>
+<tr>
+<td><img src=".github/readme/video-en.webp" alt="Video page: wide thumbnail and 10-second buttons"><br><b>Video</b><br>The whole thumbnail, 10 seconds back and forward, and a button that brings its window to the front.</td>
+<td><img src=".github/readme/pomodoro-en.webp" alt="Pomodoro page: ring, countdown, Break and Focus"><br><b>Pomodoro</b><br>Focus and breaks, with your own lengths. When one ends you hear it and the notch opens for a moment.</td>
+</tr>
+<tr>
+<td><img src=".github/readme/shelf-en.webp" alt="Shelf page with an image, two documents and a folder"><br><b>Shelf</b><br>Drop files and folders on the notch, and drag them out anywhere. Removing one never deletes the file.</td>
+<td><img src=".github/readme/clipboard-en.webp" alt="Clipboard page with the last copied texts, one of them pinned"><br><b>Clipboard</b><br>The last texts you copied. Click to copy again, pin the ones you reuse. What password managers mark as private is never saved.</td>
+</tr>
+<tr>
+<td><img src=".github/readme/water-en.webp" alt="Water page: litres today, Drink button and hourly chart"><br><b>Water</b><br>Today's total against your goal, an hourly chart and optional reminders.</td>
+<td><img src=".github/readme/devices-en.webp" alt="Devices page with the battery of a controller, a mouse, headphones and a keyboard"><br><b>Devices</b><br>The battery of Bluetooth headphones and mice, Xbox controllers and some wireless mice and keyboards. Off until you turn it on.</td>
+</tr>
+</table>
+
+### Tasks, with a planner
+
+Type a task and press Enter. Open the planner to see the month, drag a task to another day, and give it a time, a note, a colour list or a repeat.
+
+<p align="center"><img src=".github/readme/planner-en.webp" width="780" alt="The planner: December calendar on the left, the tasks of the day and those without a date on the right"></p>
+
+### It tells you, then leaves
+
+Headphones, charger, low battery, a task that is due, water, Internet lost and back; and small displays for volume, brightness, Caps Lock and keyboard language. Turn off the ones you don't want.
+
+<p align="center"><img src=".github/readme/notices-en.webp" width="830" alt="Six notices: headphones connected, charging, low mouse battery, a task due, time to drink water and the volume"></p>
+
+### And when you leave the PC
+
+**Bolitas** takes the clock's place: it blinks, looks around, falls asleep, and says hello when you come back.
+
+<p align="center"><img src=".github/readme/closed-en.webp" width="830" alt="The closed notch with the time, with Bolitas awake and with Bolitas asleep"></p>
+
+## Make it yours
+
+Five styles, from solid black to liquid glass, plus one that follows Rusty Files' own backdrop and accent. Choose the display, the size (80 % to 160 %), which pages you see and in what order, or shrink the closed notch to a thin line. Everything changes at once.
+
+<p align="center">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset=".github/readme/settings-dark-en.webp">
+<img src=".github/readme/settings-light-en.webp" width="700" alt="Settings, Appearance: the five styles and the liquid glass sliders">
+</picture>
+</p>
+
+<details>
+<summary><b>Every setting</b></summary>
+
+| Section | What you can change |
+| --- | --- |
+| **General** | Start with Windows · open on hover (fast, normal, slow) or on click · lift on hover · what a right-click does · language |
+| **Display** | Which display shows the notch, or follow the main one · its size |
+| **Appearance** | Style, and for the glass ones their blur, transparency, edge, colour and shadow · minimal · date and time format · hide in screenshots, screen sharing and full screen |
+| **Pages** | Turn each page on or off and change their order · keep the clipboard history after closing |
+| **Notifications and HUD** | Charger, headphones and Internet · volume, brightness, Caps Lock and keyboard language |
+| **Devices** | Read wireless batteries · show them in the bar · low battery alert and its threshold |
+| **Mascot** | Whether Bolitas appears, and after how long |
+| **Music & video** | Synced lyrics · equalizer and video thumbnail on the closed notch |
+| **Pomodoro** | Presets or your own lengths and names · what starts on its own · sound |
+| **Water** | Daily goal and sip size · reminders: from, until and how often |
+| **Tasks** | "It's time" alerts and how long Snooze waits |
+
+</details>
+
+## Your privacy
+
+- The only connection Notchi makes is to [LRCLIB](https://lrclib.net), to ask for a song's lyrics (title, artist, album and length), and only when you open the lyrics.
+- It never asks for administrator rights.
+- It never records what you type. To show Caps Lock and the keyboard language it looks at each key and lets it through; with those two displays off, it doesn't look at the keyboard at all.
+- Your settings and data stay in `%APPDATA%\Notchi`.
+
+## Questions
+
+<details>
+<summary><b>Does it work with my music player?</b></summary>
+
+If it shows up in Windows' own media controls (the ones above the volume in Quick Settings), yes.
+</details>
+
+<details>
+<summary><b>Do the glass styles cost more?</b></summary>
+
+Yes. Frosted and Liquid copy what is behind the notch and keep the graphics card awake: count on about 75 MB of memory and some CPU. Classic, Smoked and Light are the light ones.
+</details>
+
+<details>
+<summary><b>It covers something I need to click.</b></summary>
+
+Right-click the notch to shrink it to a thin line, make it smaller in Settings → Display, or move it to another display. Only the notch itself catches the mouse; clicks around it go through.
+</details>
+
+<details>
+<summary><b>How do I remove it?</b></summary>
+
+Rusty Files → Add-ons → Notchi → Remove. Your settings stay in `%APPDATA%\Notchi`; delete that folder if you don't want them.
+</details>
+
+Something else, or something broken? [Open an issue](https://github.com/NiAlCa/notchi/issues).
+
+## Licence
+
+[MIT](LICENSE). If you use any part of Notchi in your own project, you must keep its licence notice, which credits **NiAlCa** and **Notchi** and links here. The images above were drawn by the app itself with made-up data.

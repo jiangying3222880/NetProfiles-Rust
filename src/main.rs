@@ -97,11 +97,14 @@ mod cams;
 mod csvio;
 mod devctl;
 mod dialog;
+mod float;
 mod ipscan;
 mod maskcalc;
 mod memo;
 mod multiping;
+mod island;
 mod netinfo;
+mod perf;
 mod portscan;
 mod pubip;
 mod route;
@@ -112,14 +115,16 @@ mod settings;
 mod shot;
 mod store;
 mod theme;
-mod wifi;
+mod tm;
 mod tools;
 mod tray;
 mod traytip;
 mod udpprobe;
 mod ui_main;
 mod util;
+mod volume;
 mod version;
+mod wifi;
 
 use crate::util::w;
 use std::mem::zeroed;
@@ -176,10 +181,7 @@ const AUTOSTART_MARK_MAGIC: &str = "NP-AUTOSTART-CHECK v1";
 
 /// 当前 Unix 秒
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// 读自启自检标记 → (上次检查时间, 当时的 exe 路径)
@@ -339,11 +341,23 @@ fn main() {
                 let hw = traytip::window_handle();
                 if !hw.is_null() {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST};
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW};
-                    SetWindowPos(hw, HWND_TOPMOST, 400, 250, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                    };
+                    SetWindowPos(
+                        hw,
+                        HWND_TOPMOST,
+                        400,
+                        250,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
             }
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, TranslateMessage, DispatchMessageW, MSG};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                PeekMessageW, PM_REMOVE, TranslateMessage, DispatchMessageW, MSG,
+            };
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
             let mut msg: MSG = std::mem::zeroed();
             while std::time::Instant::now() < deadline {
@@ -409,6 +423,14 @@ fn main() {
             return;
         }
 
+        // TrafficMonitor 式悬浮窗：开性能采集线程，按设置决定是否嵌进任务栏。
+        // 必须在主窗口就绪之后（开关持久化走主窗口持有的 Store）。
+        float::init();
+        // 灵动岛：主屏正上方常驻胶囊（正在播放 + 通知 + 播放控制）。
+        island::init();
+        // 音量控制工作线程（媒体/通知由内置 notchi 组件负责）。
+        volume::init();
+
         // /menudump：把托盘各页真正要渲染的菜单/悬停文字写进 menu_dump.txt 后退出。
         // 弹窗菜单截不了图，核对"某区块是否已删除""● 激活标记是否打对"只能看这份文本。
         // 必须放在自启自检线程之前：那个线程会调 schtasks，在受限环境里会被安全策略拦掉
@@ -455,7 +477,12 @@ fn main() {
             for (iname, guid, state) in wifi::interfaces() {
                 s.push_str(&format!("接口 {} (guid={} state={})\r\n", iname, guid.to_braced_upper_for_debug(), state));
                 let (pwd, note) = wifi::password_of_profile(&guid.to_braced_upper_for_debug(), name);
-                s.push_str(&format!("  配置「{}」密码 = {}{}\r\n", name, pwd.unwrap_or_else(|| "（无）".into()), note.map(|n| format!("  [{}]", n)).unwrap_or_default()));
+                s.push_str(&format!(
+                    "  配置「{}」密码 = {}{}\r\n",
+                    name,
+                    pwd.unwrap_or_else(|| "（无）".into()),
+                    note.map(|n| format!("  [{}]", n)).unwrap_or_default()
+                ));
             }
             let _ = std::fs::write(exe_dir_file("wifi_pwd.txt"), s);
             return;
@@ -636,4 +663,3 @@ fn devtools_dispatch(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
 
     false
 }
-

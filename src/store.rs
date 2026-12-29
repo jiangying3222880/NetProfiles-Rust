@@ -73,17 +73,10 @@ fn json_as_string(v: &Value) -> Option<String> {
 fn json_as_string_list(v: &Value) -> Vec<String> {
     match v {
         Value::Null => Vec::new(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(json_as_string)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        other => json_as_string(other)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .into_iter()
-            .collect(),
+        Value::Array(a) => {
+            a.iter().filter_map(json_as_string).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        }
+        other => json_as_string(other).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).into_iter().collect(),
     }
 }
 
@@ -94,18 +87,11 @@ fn json_as_string_list(v: &Value) -> Vec<String> {
 fn json_as_ip_list(v: &Value) -> Vec<String> {
     match v {
         Value::Null => Vec::new(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(json_as_string)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        Value::Array(a) => {
+            a.iter().filter_map(json_as_string).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        }
         Value::String(s) => s.split([';', ',']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        other => json_as_string(other)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .into_iter()
-            .collect(),
+        other => json_as_string(other).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).into_iter().collect(),
     }
 }
 
@@ -314,7 +300,8 @@ impl Profile {
             .enumerate()
             .skip(1)
             .map(|(i, ip)| {
-                let m = self.masks.get(i).filter(|m| !m.trim().is_empty()).cloned().unwrap_or_else(|| self.mask.clone());
+                let m =
+                    self.masks.get(i).filter(|m| !m.trim().is_empty()).cloned().unwrap_or_else(|| self.mask.clone());
                 (ip.clone(), m)
             })
             .collect()
@@ -1367,6 +1354,17 @@ impl Store {
     pub fn s_set_int(&mut self, key: &str, v: i64) {
         self.data.settings.insert(key.into(), serde_json::json!(v));
     }
+    /// 读单个字符串设置项（宽松：数字/布尔也转字符串；缺失 → 默认值）
+    pub fn s_str(&self, key: &str, d: &str) -> String {
+        self.data.settings.get(key).map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => d.to_string(),
+            other => other.to_string(),
+        }).unwrap_or_else(|| d.to_string())
+    }
+    pub fn s_set_str(&mut self, key: &str, v: &str) {
+        self.data.settings.insert(key.into(), serde_json::json!(v));
+    }
     /// 读字符串列表设置项（**宽松**：数组元素里的数字/布尔也转成字符串；null 元素跳过）
     pub fn s_str_list(&self, key: &str) -> Vec<String> {
         self.data.settings.get(key).map(json_as_string_list).unwrap_or_default()
@@ -1842,7 +1840,8 @@ mod tests {
     #[test]
     fn lenient_ips_string_is_split_like_csharp() {
         // C# 版 Profile.FromDict 专门为这种历史文件写了兼容分支（老版本/src/Profile.cs:99-104）
-        let d = parse_json(r#"{"profiles":[{"id":"a","ips":"192.168.1.1;10.0.0.1"}]}"#).expect("ips 为字符串必须能解析");
+        let d =
+            parse_json(r#"{"profiles":[{"id":"a","ips":"192.168.1.1;10.0.0.1"}]}"#).expect("ips 为字符串必须能解析");
         assert_eq!(
             d.profiles[0].ips,
             vec!["192.168.1.1".to_string(), "10.0.0.1".to_string()],
@@ -2006,16 +2005,12 @@ mod tests {
     #[test]
     fn cs_migration_keeps_detail_and_entry_mapping() {
         // 旧 0=详情 → 新 1=详情；旧 2=快捷入口 → 新 2=快捷入口
-        let st = load_json(
-            "cs-migrate-num2",
-            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":0},"profiles":[]}"#,
-        );
+        let st =
+            load_json("cs-migrate-num2", r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":0},"profiles":[]}"#);
         assert_eq!(st.content_of(0), 1, "旧 0=详情 应迁到新 1=网卡详情，实际={}", st.content_of(0));
 
-        let st2 = load_json(
-            "cs-migrate-num3",
-            r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":2},"profiles":[]}"#,
-        );
+        let st2 =
+            load_json("cs-migrate-num3", r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":2},"profiles":[]}"#);
         assert_eq!(st2.content_of(0), 2, "旧 2=快捷入口 应迁到新 2=快捷入口，实际={}", st2.content_of(0));
     }
 
@@ -2066,7 +2061,8 @@ mod tests {
     #[test]
     fn cs_migration_is_idempotent() {
         // 迁过一次之后再迁，值不得再变（否则每次启动都会漂移）
-        let st = load_json("cs-migrate-idem", r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":1},"profiles":[]}"#);
+        let st =
+            load_json("cs-migrate-idem", r#"{"version":1,"settings":{"contentFmt":0,"hoverContent":1},"profiles":[]}"#);
         let once = st.content_of(0);
         let mut d = st.data.clone();
         migrate_cs_settings(&mut d.settings);
@@ -2081,11 +2077,7 @@ mod tests {
         d.settings.insert("contentFmt".into(), serde_json::json!(0));
         d.settings.insert("hoverContent".into(), serde_json::json!(1));
         let notes = migrate_cs_settings(&mut d.settings);
-        assert!(
-            notes.iter().any(|n| n.contains("v1 格式迁移到 v3")),
-            "迁移必须留下可读的日志说明，实际={:?}",
-            notes
-        );
+        assert!(notes.iter().any(|n| n.contains("v1 格式迁移到 v3")), "迁移必须留下可读的日志说明，实际={:?}", notes);
     }
 
     #[test]
@@ -2130,20 +2122,9 @@ mod tests {
         }
         assert_eq!(s["contentFmt"], 3, "contentFmt 必须是 3（C# 期望的格式标记）");
         let p = v["profiles"][0].as_object().expect("profile 必须是对象");
-        for k in [
-            "id",
-            "group",
-            "name",
-            "adapter",
-            "ips",
-            "mask",
-            "gateway",
-            "dns1",
-            "dns2",
-            "note",
-            "lastUsed",
-            "dhcp",
-        ] {
+        for k in
+            ["id", "group", "name", "adapter", "ips", "mask", "gateway", "dns1", "dns2", "note", "lastUsed", "dhcp"]
+        {
             assert!(p.contains_key(k), "C# 认的 profile 键 {} 不能丢", k);
         }
         assert!(p["ips"].is_array(), "ips 必须是数组（C# 按 IEnumerable 读）");
@@ -2323,7 +2304,11 @@ mod tests {
     fn set_ip_plan_drops_blank_extra_rows() {
         // 双击加了一行没填就保存：空行必须丢掉，不能往 netsh 塞空 IP
         let mut p = Profile::default();
-        p.set_ip_plan("192.168.1.10", "255.255.255.0", &[("   ".into(), "255.255.0.0".into()), ("10.0.0.5".into(), "".into())]);
+        p.set_ip_plan(
+            "192.168.1.10",
+            "255.255.255.0",
+            &[("   ".into(), "255.255.0.0".into()), ("10.0.0.5".into(), "".into())],
+        );
         assert_eq!(p.ips, vec!["192.168.1.10", "10.0.0.5"]);
         // 额外 IP 没填掩码 → 退回主掩码，保证 masks 与 ips 一一对应
         assert_eq!(p.masks, vec!["255.255.255.0", "255.255.255.0"]);

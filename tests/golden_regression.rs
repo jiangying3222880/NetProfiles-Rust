@@ -56,16 +56,8 @@ struct Sandbox {
 impl Sandbox {
     /// 建一个全新的隔离目录，把 exe 与夹具放进去
     fn new(tag: &str) -> Sandbox {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "np-golden-{}-{}-{}",
-            tag,
-            std::process::id(),
-            nanos
-        ));
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("np-golden-{}-{}-{}", tag, std::process::id(), nanos));
         fs::create_dir_all(&dir).expect("建临时目录失败");
 
         // exe 必须**复制**进去：current_exe().parent() 决定 dump 文件落在哪、
@@ -149,9 +141,7 @@ fn normalize_menudump(s: &str) -> String {
 
 /// 与基线比对；`NP_GOLDEN_UPDATE=1` 时改写基线
 fn assert_golden(name: &str, actual: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(GOLDEN_DIR)
-        .join(format!("{}.expected.txt", name));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN_DIR).join(format!("{}.expected.txt", name));
     let updating = std::env::var_os("NP_GOLDEN_UPDATE").is_some();
 
     if updating {
@@ -186,12 +176,7 @@ fn diff_hint(expected: &str, actual: &str) -> String {
         let le = e.get(i).copied().unwrap_or("<无>");
         let la = a.get(i).copied().unwrap_or("<无>");
         if le != la {
-            return format!(
-                "首个差异在第 {} 行：\n  期望：{}\n  实际：{}",
-                i + 1,
-                le,
-                la
-            );
+            return format!("首个差异在第 {} 行：\n  期望：{}\n  实际：{}", i + 1, le, la);
         }
     }
     "行数不同".to_string()
@@ -208,11 +193,7 @@ fn golden_menudump() {
     let sb = Sandbox::new("menudump");
     sb.run(&["/menudump"]);
     let actual = normalize_menudump(&sb.read_out("menu_dump.txt"));
-    assert!(
-        actual.contains("快捷入口"),
-        "菜单 dump 结构异常，期望含「快捷入口」：\n{}",
-        actual
-    );
+    assert!(actual.contains("快捷入口"), "菜单 dump 结构异常，期望含「快捷入口」：\n{}", actual);
     assert_golden("menudump", &actual);
 }
 
@@ -222,20 +203,13 @@ fn golden_drag_out_of_group() {
     let sb = Sandbox::new("dragout");
     sb.run(&["/dragtest=out:0"]);
     let actual = sb.read_out("dragtest_result.txt");
-    assert!(
-        actual.contains("out 0 -> new_idx="),
-        "拖拽结果异常：\n{}",
-        actual
-    );
+    assert!(actual.contains("out 0 -> new_idx="), "拖拽结果异常：\n{}", actual);
     assert_golden("dragtest_out", &actual);
     // 隔离验证：/dragtest= 真的改写了 profiles.json，
     // 但改的是**沙箱里的**那份，不是用户的。
     // 注意 serde_json::to_string_pretty 输出的是 `"group": ""`（冒号后有空格），
     // 断言要匹配真实序列化格式，否则永远不成立。
-    assert!(
-        sb.profiles_json().contains("\"group\": \"\""),
-        "拖出分组后沙箱内的 profiles.json 应已更新"
-    );
+    assert!(sb.profiles_json().contains("\"group\": \"\""), "拖出分组后沙箱内的 profiles.json 应已更新");
 }
 
 /// 拖入分组：归属改为 g 并移到该组现有成员之后
@@ -244,11 +218,7 @@ fn golden_drag_into_group() {
     let sb = Sandbox::new("draginto");
     sb.run(&["/dragtest=into:0:分公司"]);
     let actual = sb.read_out("dragtest_result.txt");
-    assert!(
-        actual.contains("into 0 -> 分公司 new_idx="),
-        "拖拽结果异常：\n{}",
-        actual
-    );
+    assert!(actual.contains("into 0 -> 分公司 new_idx="), "拖拽结果异常：\n{}", actual);
     assert_golden("dragtest_into", &actual);
 }
 
@@ -258,11 +228,7 @@ fn golden_drag_adjacent() {
     let sb = Sandbox::new("dragadj");
     sb.run(&["/dragtest=adj:0,2,1"]);
     let actual = sb.read_out("dragtest_result.txt");
-    assert!(
-        actual.contains("adj 0,2,1 -> new_idx="),
-        "拖拽结果异常：\n{}",
-        actual
-    );
+    assert!(actual.contains("adj 0,2,1 -> new_idx="), "拖拽结果异常：\n{}", actual);
     assert_golden("dragtest_adj", &actual);
 }
 
@@ -279,19 +245,11 @@ fn golden_sandbox_does_not_touch_repo() {
     sb.run(&["/dragtest=out:0"]);
 
     let after = fs::read(&repo_profiles).ok();
-    assert_eq!(
-        before, after,
-        "沙箱运行不得影响仓库根目录的 profiles.json"
-    );
+    assert_eq!(before, after, "沙箱运行不得影响仓库根目录的 profiles.json");
     // 沙箱里的那份必须被改过 —— 否则说明 /dragtest= 根本没生效，测试是假的
     assert_ne!(
         sb.profiles_json(),
-        fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(GOLDEN_DIR)
-                .join(FIXTURE)
-        )
-        .unwrap_or_default(),
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN_DIR).join(FIXTURE)).unwrap_or_default(),
         "沙箱里的 profiles.json 应已被 /dragtest= 改写"
     );
 }

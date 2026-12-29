@@ -18,15 +18,14 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    EM_SETSEL, HDM_GETITEMRECT, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM,
-    LVIF_TEXT, LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT,
-    LVM_GETITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE, NM_DBLCLK,
-    NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT,
-    TVI_LAST, TVI_ROOT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND,
-    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW,
-    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    EM_SETSEL, HDM_GETITEMRECT, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT,
+    LVIR_BOUNDS, LVITEMW, LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEM, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SINGLESEL, NMITEMACTIVATE, NM_DBLCLK, NMTREEVIEWW,
+    TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_ROOT, TVIF_PARAM, TVIF_TEXT, TVI_LAST, TVI_ROOT,
+    TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVN_SELCHANGEDW, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -75,8 +74,10 @@ pub struct IpEntry {
 
 impl IpEntry {
     fn is_blank(&self) -> bool {
-        self.addr.trim().is_empty() && self.mask.trim().is_empty()
-            && self.gateway.trim().is_empty() && self.note.trim().is_empty()
+        self.addr.trim().is_empty()
+            && self.mask.trim().is_empty()
+            && self.gateway.trim().is_empty()
+            && self.note.trim().is_empty()
     }
 }
 
@@ -105,8 +106,7 @@ impl Memo {
     /// 托盘悬停/结果弹框只需要一个代表地址：取第一条非空 IP。
     /// 没有 IP 时返回空串，调用方据此跳过该条。
     pub fn first_addr(&self) -> &str {
-        self.ips.iter().find(|e| !e.addr.trim().is_empty())
-            .map(|e| e.addr.trim()).unwrap_or("")
+        self.ips.iter().find(|e| !e.addr.trim().is_empty()).map(|e| e.addr.trim()).unwrap_or("")
     }
 }
 
@@ -114,14 +114,22 @@ impl Memo {
 /// 新写入只用 Memo，不再写 addr/note，但老 memo.json 不会因为升级而丢数据。
 #[derive(Default, Deserialize)]
 struct LegacyMemo {
-    #[serde(default)] id: String,
-    #[serde(default)] site: String,
-    #[serde(default)] category: String,
-    #[serde(default)] name: String,
-    #[serde(default)] addr: String,
-    #[serde(default)] note: String,
-    #[serde(default)] model: String,
-    #[serde(default)] ips: Vec<IpEntry>,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    addr: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    ips: Vec<IpEntry>,
 }
 
 impl From<LegacyMemo> for Memo {
@@ -197,7 +205,8 @@ pub fn invalidate_cache() {
 /// 否则所有没填单位的备忘都会被"匹配"上。
 fn site_key_matches(site: &str, hint_lower: &str) -> bool {
     let site = site.trim().to_lowercase();
-    !site.is_empty() && !hint_lower.trim().is_empty()
+    !site.is_empty()
+        && !hint_lower.trim().is_empty()
         && (hint_lower.contains(&site) || site.contains(hint_lower.trim()))
 }
 
@@ -287,10 +296,14 @@ fn load() -> Vec<Memo> {
         Some(mf) => {
             // 旧格式（顶层 addr/note）在这里统一转成一条 IpEntry；
             // 空白 IP 行直接丢掉，避免升级后界面里出现一堆空行。
-            mf.memos.into_iter()
+            mf.memos
+                .into_iter()
                 .map(Memo::from)
                 .filter(|m| !m.name.trim().is_empty() || !m.ips.is_empty())
-                .map(|mut m| { m.ips.retain(|e| !e.is_blank()); m })
+                .map(|mut m| {
+                    m.ips.retain(|e| !e.is_blank());
+                    m
+                })
                 .collect()
         }
         None => {
@@ -573,7 +586,11 @@ unsafe fn ip_selected_index() -> Option<usize> {
         return None;
     }
     let i = it.lParam as usize;
-    if i < (*std::ptr::addr_of!(FORM_IPS)).len() { Some(i) } else { None }
+    if i < (*std::ptr::addr_of!(FORM_IPS)).len() {
+        Some(i)
+    } else {
+        None
+    }
 }
 
 /// IP 列表第 col 列对应的字段（0=IP 1=掩码 2=网关 3=备注）
@@ -812,8 +829,7 @@ unsafe fn form_fields() -> Option<(String, String, String, String, Vec<IpEntry>)
     let cat = get_edit(IDC_CAT).trim().to_string();
     let name = get_edit(IDC_NAME).trim().to_string();
     let model = get_edit(IDC_MODEL).trim().to_string();
-    let ips: Vec<IpEntry> = (*std::ptr::addr_of!(FORM_IPS)).clone()
-        .into_iter().filter(|e| !e.is_blank()).collect();
+    let ips: Vec<IpEntry> = (*std::ptr::addr_of!(FORM_IPS)).clone().into_iter().filter(|e| !e.is_blank()).collect();
     if name.is_empty() || !ips.iter().any(|e| !e.addr.is_empty()) {
         MessageBoxW(
             h(),
@@ -925,9 +941,7 @@ unsafe fn chosen_addr() -> String {
             }
         }
     }
-    if let Some(a) = (*std::ptr::addr_of!(FORM_IPS)).iter()
-        .find(|e| !e.addr.is_empty()).map(|e| e.addr.clone())
-    {
+    if let Some(a) = (*std::ptr::addr_of!(FORM_IPS)).iter().find(|e| !e.addr.is_empty()).map(|e| e.addr.clone()) {
         return a;
     }
     selected_memo_index()
@@ -1075,8 +1089,7 @@ unsafe fn build(hwnd: HWND) {
         hwnd,
         "SysTreeView32",
         "",
-        (TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS
-            | TVS_FULLROWSELECT | WS_TABSTOP) as u32,
+        (TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | WS_TABSTOP) as u32,
         WS_EX_CLIENTEDGE,
         10,
         36,
@@ -1100,7 +1113,18 @@ unsafe fn build(hwnd: HWND) {
     ctl_in(hwnd, "EDIT", "", ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 648, 240, 262, 24, IDC_MODEL);
     set_cue_in(hwnd, IDC_MODEL, "RXM 1800 / S7706…");
 
-    ctl_in(hwnd, "STATIC", "IP 列表：双击单元格直接修改，双击下方空白处新增一行；选中后点「删除 IP」移除", 0, 0, 10, 272, 640, 18, -1);
+    ctl_in(
+        hwnd,
+        "STATIC",
+        "IP 列表：双击单元格直接修改，双击下方空白处新增一行；选中后点「删除 IP」移除",
+        0,
+        0,
+        10,
+        272,
+        640,
+        18,
+        -1,
+    );
     let lv = ctl_in(
         hwnd,
         "SysListView32",
@@ -1113,7 +1137,8 @@ unsafe fn build(hwnd: HWND) {
         150,
         IDC_IPLIST,
     );
-    for (i, (name, cx)) in [("IP / 域名", 180), ("掩码", 140), ("网关", 180), ("备注", 390)].iter().enumerate() {
+    for (i, (name, cx)) in [("IP / 域名", 180), ("掩码", 140), ("网关", 180), ("备注", 390)].iter().enumerate()
+    {
         let mut col: LVCOLUMNW = zeroed();
         col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
         col.fmt = LVCFMT_LEFT;
@@ -1247,7 +1272,12 @@ mod tests {
             category: "NTP".into(),
             name: "阿里云".into(),
             model: "S7706".into(),
-            ips: vec![IpEntry { addr: "ntp.aliyun.com".into(), mask: "255.255.255.0".into(), note: "国内".into(), ..Default::default() }],
+            ips: vec![IpEntry {
+                addr: "ntp.aliyun.com".into(),
+                mask: "255.255.255.0".into(),
+                note: "国内".into(),
+                ..Default::default()
+            }],
         };
         assert!(matches(&m, ""));
         assert!(matches(&m, "ntp"));
@@ -1334,7 +1364,12 @@ mod tests {
             id: "m2".into(),
             name: "核心交换机".into(),
             ips: vec![
-                IpEntry { addr: "192.168.1.1".into(), mask: "255.255.255.0".into(), gateway: "192.168.1.254".into(), note: "管理".into() },
+                IpEntry {
+                    addr: "192.168.1.1".into(),
+                    mask: "255.255.255.0".into(),
+                    gateway: "192.168.1.254".into(),
+                    note: "管理".into(),
+                },
                 IpEntry { addr: "10.0.0.1".into(), note: "业务".into(), ..Default::default() },
             ],
             ..Default::default()

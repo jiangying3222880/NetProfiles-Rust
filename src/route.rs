@@ -174,7 +174,18 @@ unsafe fn build(hwnd: HWND) {
         CH - 130,
         IDC_OUT,
     );
-    ctl_in(hwnd, "STATIC", "说明：结果直接来自系统 tracert（-d 不反解域名）。某跳显示 * 通常是该设备不回 ICMP，不代表断网。", 0, 0, 10, CH - 50, CW - 20, 36, -1);
+    ctl_in(
+        hwnd,
+        "STATIC",
+        "说明：结果直接来自系统 tracert（-d 不反解域名）。某跳显示 * 通常是该设备不回 ICMP，不代表断网。",
+        0,
+        0,
+        10,
+        CH - 50,
+        CW - 20,
+        36,
+        -1,
+    );
 }
 
 unsafe fn ctl_in(
@@ -290,7 +301,11 @@ mod tests {
         );
         let text = r.unwrap_or_else(|e| format!("ERR: {}", e));
         eprintln!("{}", text);
-        assert!(text.contains("223.5.5.5") || text.contains("跟踪") || text.contains("Tracing"), "输出不像 tracert：{}", text);
+        assert!(
+            text.contains("223.5.5.5") || text.contains("跟踪") || text.contains("Tracing"),
+            "输出不像 tracert：{}",
+            text
+        );
     }
 
     #[test]
