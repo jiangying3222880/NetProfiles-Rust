@@ -98,6 +98,9 @@ fn run(snap: &'static Mutex<Snapshot>) {
         let (rx, tx) = net.tick();
         // 历史流量统计（TrafficMonitor 同款，按今日累计并定期落盘）
         crate::tm::add_bytes(tx.unwrap_or(0.0) as u64, rx.unwrap_or(0.0) as u64);
+        if let Some(p) = pdh.as_ref() {
+            p.collect();
+        }
         let s = Snapshot {
             rx_bps: rx,
             tx_bps: tx,
@@ -272,12 +275,15 @@ mod pdh {
             lpdwType: *mut u32,
             pValue: *mut PDH_FMT_COUNTERVALUE,
         ) -> i32;
+        /// winpdh.h 的真实签名：buffer 是**最后一个**参数，size/count 是指针。
+        /// 曾经把顺序写成 (counter, fmt, buffer, size, count)，PDH 把 buffer
+        /// 当成了 lpdwBufferSize，结果永远拿不到实例数组 → GPU 恒显示 "--"。
         pub fn PdhGetFormattedCounterArrayW(
             hCounter: usize,
             dwFormat: u32,
-            pDataBuffer: *mut u8,
-            pdwBufferSize: *mut u32,
-            pdwItemCount: *mut u32,
+            lpdwBufferSize: *mut u32,
+            lpdwItemCount: *mut u32,
+            pItemBuffer: *mut u8,
         ) -> i32;
         pub fn PdhCloseQuery(hQuery: usize) -> i32;
     }
@@ -317,6 +323,15 @@ impl PdhQuery {
         }
     }
 
+    /// 每拍只 collect 一次。GPU（数组接口）与磁盘（单值接口）共用一个 query，
+    /// 若各自 collect，`% Disk Time` 这类差分计数器的第二次采样间隔几乎为 0，
+    /// 磁盘会恒显示 0%。
+    fn collect(&self) {
+        unsafe {
+            let _ = pdh::PdhCollectQueryData(self.query);
+        }
+    }
+
     /// 磁盘活动百分比（单实例计数器，单值接口）
     fn disk(&self) -> Option<f64> {
         if self.disk == 0 {
@@ -326,32 +341,35 @@ impl PdhQuery {
     }
 
     /// GPU 占用：通配实例计数器，把所有实例求和（各引擎 × 各进程），
-    /// 必须 PdhGetFormattedCounterArrayW 两段式取值。
+    /// 必须 PdhGetFormattedCounterArrayW 两段式取值，且参数顺序按 winpdh.h。
     fn gpu(&self) -> Option<f64> {
         if self.gpu == 0 {
             return None;
         }
         unsafe {
-            if pdh::PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
-            // 两段式：先问要多大缓冲，再正式取
+            // 第一段：空缓冲问所需字节数（返回 PDH_MORE_DATA 并填 size/count）
             let mut size: u32 = 0;
             let mut count: u32 = 0;
             let need = pdh::PdhGetFormattedCounterArrayW(
                 self.gpu,
                 pdh::PDH_FMT_DOUBLE,
-                std::ptr::null_mut(),
                 &mut size,
                 &mut count,
+                std::ptr::null_mut(),
             );
             if need != pdh::PDH_MORE_DATA || size == 0 {
                 return None;
             }
             let mut buf: Vec<u8> = vec![0u8; size as usize];
-            if pdh::PdhGetFormattedCounterArrayW(self.gpu, pdh::PDH_FMT_DOUBLE, buf.as_mut_ptr(), &mut size, &mut count)
-                != 0
-            {
+            let r = pdh::PdhGetFormattedCounterArrayW(
+                self.gpu,
+                pdh::PDH_FMT_DOUBLE,
+                &mut size,
+                &mut count,
+                buf.as_mut_ptr(),
+            );
+            // 0xC0000BBA：本拍实例集合仍在刷新，下一拍就正常，不算硬失败
+            if r != 0 || count == 0 {
                 return None;
             }
             let items = std::slice::from_raw_parts(buf.as_ptr() as *const pdh::Item, count as usize);
@@ -367,9 +385,6 @@ impl PdhQuery {
 
     fn single(&self, counter: usize) -> Option<f64> {
         unsafe {
-            if pdh::PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
             let mut v: pdh::Value = std::mem::zeroed();
             if pdh::PdhGetFormattedCounterValue(counter, pdh::PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) != 0
                 || v.c_status != 0

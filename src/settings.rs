@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CW: i32 = 480; // 客户区宽
-const CH: i32 = 600;
+const CH: i32 = 680; // 任务栏数据条页新增「文字颜色」区，底部按钮随 CH 下移
 
 const IDC_AUTOSTART: i32 = 10;
 const IDC_IMPORT: i32 = 11;
@@ -58,6 +58,9 @@ const IDC_FL_PAL_BASE: i32 = 110;  // 110 深色 / 111 浅色 / 112 蓝色
 const IDC_FL_ACT_BASE: i32 = 120;  // 120 无 / 121 网络详情 / 122 历史流量 / 123 设置
 const IDC_FL_NIC_AUTO: i32 = 130;
 const IDC_FL_NIC_LIST: i32 = 131;
+/// 任务栏数据条自定义颜色：160..=163 自绘色块（名称/数值/↑/↓），164 恢复预设
+const IDC_FL_COLOR_BASE: i32 = 160;
+const IDC_FL_COLOR_RESET: i32 = 164;
 // 灵动岛：二级平铺子页签（200..=206），与顶层 140..=143、控件 300.. 互不冲突
 const IDC_IS_SUB_BASE: i32 = 200;
 const IS_SUB_PAGES: usize = 8;
@@ -121,6 +124,81 @@ static mut PAGE_CTRLS: [Vec<HWND>; TOP_PAGES] = [Vec::new(), Vec::new(), Vec::ne
 static mut BUILDING: Option<usize> = None;
 /// 登记期间的 Y 偏移（给顶部页签栏让位）
 static mut BUILD_DY: i32 = 0;
+
+// ===== 任务栏数据条：自定义文字颜色 =====
+/// 设置窗里的取色结果：None = 跟随配色方案
+static mut FL_COLORS: crate::float::Colors = [None; 4];
+/// 系统取色器的 16 格自定义色板（ChooseColorW 要求调用方持有）
+static mut CUST_COLORS: [u32; 16] = [0; 16];
+
+#[repr(C)]
+struct ChooseColorDlg {
+    l_struct_size: u32,
+    hwnd_owner: *mut c_void,
+    h_instance: *mut c_void,
+    rgb_result: u32,
+    lp_cust_colors: *mut u32,
+    flags: u32,
+    l_cust_data: isize,
+    lpfn_hook: *mut c_void,
+    lp_template_name: *const u16,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn ChooseColorW(cc: *mut ChooseColorDlg) -> i32;
+}
+
+/// 弹出系统取色器；取消返回 None。CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR
+unsafe fn pick_color(owner: HWND, cur: u32) -> Option<u32> {
+    let mut cc: ChooseColorDlg = zeroed();
+    cc.l_struct_size = std::mem::size_of::<ChooseColorDlg>() as u32;
+    cc.hwnd_owner = owner;
+    cc.rgb_result = cur;
+    cc.lp_cust_colors = (*std::ptr::addr_of_mut!(CUST_COLORS)).as_mut_ptr();
+    cc.flags = 0x1 | 0x2 | 0x100;
+    if ChooseColorW(&mut cc) != 0 { Some(cc.rgb_result) } else { None }
+}
+
+/// 色块按钮自绘：左边一块实际颜色，右边写名称 + 当前色值/「跟随预设」
+unsafe fn draw_color_swatch(dis: *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT, idx: usize) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SetBkMode, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, TRANSPARENT,
+    };
+    let d = &*dis;
+    let pal = (0..3).find(|&i| get_check(IDC_FL_PAL_BASE + i)).unwrap_or(0) as i32;
+    let defaults = crate::float::color_defaults(pal);
+    let color = (*std::ptr::addr_of!(FL_COLORS))[idx].unwrap_or(defaults[idx]);
+    let custom = (*std::ptr::addr_of!(FL_COLORS))[idx].is_some();
+    let name = ["名称", "数值", "↑上传", "↓下载"][idx];
+    // 按钮只有 88px 宽，写不下完整 hex：色块本身即颜色，自定义用 * 标记
+    let text = if custom { format!("{} *", name) } else { name.to_string() };
+
+    let bg: windows_sys::Win32::Graphics::Gdi::HBRUSH = CreateSolidBrush(crate::theme::CLR_BG);
+    FillRect(d.hDC, &d.rcItem, bg);
+    DeleteObject(bg as _);
+    // 色块外框 + 内填
+    let frame = RECT {
+        left: d.rcItem.left + 4,
+        top: d.rcItem.top + 5,
+        right: d.rcItem.left + 22,
+        bottom: d.rcItem.bottom - 5,
+    };
+    let fb = CreateSolidBrush(crate::theme::CLR_SUBTEXT);
+    FillRect(d.hDC, &frame, fb);
+    DeleteObject(fb as _);
+    let inner = RECT { left: frame.left + 1, top: frame.top + 1, right: frame.right - 1, bottom: frame.bottom - 1 };
+    let cb = CreateSolidBrush(color);
+    FillRect(d.hDC, &inner, cb);
+    DeleteObject(cb as _);
+
+    SetBkMode(d.hDC, TRANSPARENT as i32);
+    windows_sys::Win32::Graphics::Gdi::SetTextColor(d.hDC, crate::theme::CLR_TEXT);
+    let mut rc = RECT { left: frame.right + 5, top: d.rcItem.top, right: d.rcItem.right, bottom: d.rcItem.bottom };
+    let ws = w(&text);
+    DrawTextW(d.hDC, ws.as_ptr(), ws.len() as i32, &mut rc, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+}
 
 // ===== 灵动岛完整设置（原版 settings.json 全字段，7 个平铺子页） =====
 /// 当前灵动岛子页
@@ -798,6 +876,11 @@ unsafe fn save() {
     );
     let nic = list_selected_text(h(), IDC_FL_NIC_LIST).unwrap_or_else(|| "auto".into());
     store.s_set_str("float.nic", &nic);
+    // 4 个自定义文字颜色：空串 = 跟随配色方案（"恢复预设"清空）
+    for i in 0..4 {
+        let s = FL_COLORS[i].map(crate::float::color_hex).unwrap_or_default();
+        store.s_set_str(crate::float::COLOR_KEYS[i], &s);
+    }
     // 灵动岛：开关键在 profiles.json，其余全部字段生成补丁下发到同进程内置 notchi
     let island_patch = collect_island_patch();
     store.s_set_bool("island.enabled", get_check(IDC_IS_ON));
@@ -1332,7 +1415,33 @@ unsafe fn build() {
     ctl("BUTTON", "自动", BS_PUSHBUTTON as u32 | WS_TABSTOP as u32, CW - 14 - 90, 384, 90, 26, IDC_FL_NIC_AUTO);
     ctl("LISTBOX", "", LBS_NOTIFY as u32 | WS_VSCROLL as u32 | WS_BORDER as u32 | WS_TABSTOP as u32, 14, 418, CW - 28, 88, IDC_FL_NIC_LIST);
 
+    flat_header("文字颜色（点色块自定义，留空跟随上方配色方案）", 14, 514, CW - 28, bold);
+    for (i, name) in ["名称", "数值", "↑上传", "↓下载"].iter().enumerate() {
+        ctl(
+            "BUTTON",
+            name,
+            BS_OWNERDRAW as u32 | WS_TABSTOP as u32,
+            14 + i as i32 * 94,
+            540,
+            88,
+            28,
+            IDC_FL_COLOR_BASE + i as i32,
+        );
+    }
+    ctl("BUTTON", "恢复预设", BS_PUSHBUTTON as u32 | WS_TABSTOP as u32, 390, 540, 76, 28, IDC_FL_COLOR_RESET);
+    let _ = ctl(
+        "STATIC",
+        "点色块取色，带 * 为自定义；名称 = 标签文字，数值 = 百分比/网速。保存后立即生效。",
+        0,
+        14,
+        574,
+        CW - 28,
+        18,
+        -1,
+    );
+
     let fc = crate::float::cfg_now();
+    FL_COLORS = fc.colors;
     set_check(IDC_FL_ON, crate::float::enabled());
     set_check(IDC_FL_DOUBLE, fc.double);
     set_check(IDC_FL_NET, fc.show_net);
@@ -1776,6 +1885,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 点「自动」= 清空网卡列表选中
                     SendMessageW(GetDlgItem(hwnd, IDC_FL_NIC_LIST), LB_SETCURSEL as u32, (-1isize) as WPARAM, 0);
                 }
+                // 点色块 → 系统取色器；只改设置窗内的待保存状态，保存时统一落盘
+                _ if (IDC_FL_COLOR_BASE..IDC_FL_COLOR_BASE + 4).contains(&id) => {
+                    let i = (id - IDC_FL_COLOR_BASE) as usize;
+                    let pal = (0..3).find(|&n| get_check(IDC_FL_PAL_BASE + n)).unwrap_or(0) as i32;
+                    let cur = FL_COLORS[i].unwrap_or(crate::float::color_defaults(pal)[i]);
+                    if let Some(c) = pick_color(hwnd, cur) {
+                        FL_COLORS[i] = Some(c);
+                        InvalidateRect(GetDlgItem(hwnd, id), null(), 0);
+                    }
+                }
+                IDC_FL_COLOR_RESET => {
+                    FL_COLORS = [None; 4];
+                    for i in 0..4 {
+                        InvalidateRect(GetDlgItem(hwnd, IDC_FL_COLOR_BASE + i), null(), 0);
+                    }
+                }
+                // 换配色方案时，"跟随预设"的色块要跟着重画
+                _ if (IDC_FL_PAL_BASE..IDC_FL_PAL_BASE + 3).contains(&id) => {
+                    for i in 0..4 {
+                        InvalidateRect(GetDlgItem(hwnd, IDC_FL_COLOR_BASE + i), null(), 0);
+                    }
+                }
                 IDC_IMPORT => do_import(),
                 IDC_EXPORT => do_export(),
                 IDC_IMPORT_CSV => do_import_csv(),
@@ -1793,6 +1924,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else if (IDC_TAB_BASE..IDC_TAB_BASE + TOP_PAGES as i32).contains(&id) {
                 let selected = (id - IDC_TAB_BASE) as usize == *std::ptr::addr_of!(TOP);
                 unsafe { crate::theme::draw_tab(dis, selected) };
+                1
+            } else if (IDC_FL_COLOR_BASE..IDC_FL_COLOR_BASE + 4).contains(&id) {
+                unsafe { draw_color_swatch(dis, (id - IDC_FL_COLOR_BASE) as usize) };
                 1
             } else if (IDC_IS_SUB_BASE..IDC_IS_SUB_BASE + IS_SUB_PAGES as i32).contains(&id)
                 && *std::ptr::addr_of!(TOP) == 3

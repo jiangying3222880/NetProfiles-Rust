@@ -63,6 +63,31 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 /// 透明模式下用这个颜色填背景，再由 SetLayeredWindowAttributes(LWA_COLORKEY) 抠掉。
 const COLOR_KEY: u32 = rgb(1, 2, 3);
 
+/// 自定义文字颜色槽：0 标签(CPU/GPU/内存/磁盘…) / 1 数值 / 2 上传↑ / 3 下载↓。
+/// None = 跟随配色方案；存 profiles.json 的 `float.color.*`，格式 "#RRGGBB"。
+pub type Colors = [Option<u32>; 4];
+pub const COLOR_KEYS: [&str; 4] = [
+    "float.color.label",
+    "float.color.value",
+    "float.color.up",
+    "float.color.down",
+];
+
+/// "#RRGGBB" → COLORREF(0x00BBGGRR)；空串或非法值 = None（跟随配色）
+fn parse_color(s: &str) -> Option<u32> {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(t, 16).ok()?;
+    Some(((v >> 16) & 0xFF) | (((v >> 8) & 0xFF) << 8) | ((v & 0xFF) << 16))
+}
+
+/// COLORREF(0x00BBGGRR) → "#RRGGBB"
+pub fn color_hex(v: u32) -> String {
+    format!("#{:02X}{:02X}{:02X}", v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
+}
+
 /// 按配置开/关色键透明（Win8+ 支持子窗口 WS_EX_LAYERED）
 unsafe fn apply_transparency(h: HWND, on: bool) {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -114,6 +139,8 @@ struct Cfg {
     transparent: bool,
     /// 字号基准（96 DPI 像素，默认 13）
     font_px: i32,
+    /// 自定义文字颜色（None = 跟随配色方案）
+    colors: Colors,
 }
 
 impl Cfg {
@@ -132,6 +159,12 @@ impl Cfg {
             show_battery: st.s_bool("float.show.battery", false),
             transparent: st.s_bool("float.transparent", false),
             font_px: st.s_int("float.font", 13).clamp(10, 20) as i32,
+            colors: [
+                parse_color(&st.s_str(COLOR_KEYS[0], "")),
+                parse_color(&st.s_str(COLOR_KEYS[1], "")),
+                parse_color(&st.s_str(COLOR_KEYS[2], "")),
+                parse_color(&st.s_str(COLOR_KEYS[3], "")),
+            ],
         }
     }
     /// 第一行（网速）有没有东西。
@@ -163,6 +196,14 @@ pub fn reload_cfg() {
     let m = CFG_CACHE.get_or_init(|| Mutex::new(fresh));
     if let Ok(mut g) = m.lock() {
         *g = fresh;
+    }
+    // 颜色/显示项改了要立刻重绘，别等下一次 1 秒定时器
+    unsafe {
+        if let Some(hh) = *std::ptr::addr_of!(HWND) {
+            if !hh.is_null() {
+                RedrawWindow(hh, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+        }
     }
     // 形态变了：重建窗口（任务栏子窗口 ↔ 顶层悬浮窗的样式不同）
     if old_mode != fresh.mode {
@@ -200,6 +241,8 @@ pub struct FloatCfgPub {
     pub show_battery: bool,
     pub transparent: bool,
     pub font_px: i32,
+    /// 自定义文字颜色（None = 跟随配色方案）
+    pub colors: Colors,
 }
 
 /// 读当前悬浮条配置（设置界面回填用）。
@@ -218,6 +261,7 @@ pub fn cfg_now() -> FloatCfgPub {
         show_battery: c.show_battery,
         transparent: c.transparent,
         font_px: c.font_px,
+        colors: c.colors,
     }
 }
 
@@ -565,8 +609,8 @@ struct Palette {
     bat: u32,
 }
 
-fn palette(i: i32) -> Palette {
-    match i {
+fn palette(i: i32, colors: &Colors) -> Palette {
+    let mut p = match i {
         1 => Palette {
             bg: rgb(245, 245, 248),
             label: rgb(90, 90, 100),
@@ -591,7 +635,19 @@ fn palette(i: i32) -> Palette {
             down: rgb(110, 200, 255),
             bat: rgb(120, 220, 140),
         },
-    }
+    };
+    // 自定义颜色覆盖预设配色（标签名、数值、↑、↓ 各自独立）
+    if let Some(c) = colors[0] { p.label = c; }
+    if let Some(c) = colors[1] { p.val = c; }
+    if let Some(c) = colors[2] { p.up = c; }
+    if let Some(c) = colors[3] { p.down = c; }
+    p
+}
+
+/// 某套配色的默认四色：设置窗色块在"跟随预设"时显示的底色
+pub fn color_defaults(i: i32) -> [u32; 4] {
+    let p = palette(i, &[None; 4]);
+    [p.label, p.val, p.up, p.down]
 }
 
 // ---------- 字体 ----------
@@ -771,7 +827,7 @@ unsafe fn paint(hwnd: HWND) {
     let old_font = SelectObject(mem, font(hwnd) as _);
     SetBkMode(mem, TRANSPARENT as i32);
 
-    let pal = palette(cfg.palette);
+    let pal = palette(cfg.palette, &cfg.colors);
     // 透明模式下用色键填背景，稍后由 SetLayeredWindowAttributes(LWA_COLORKEY) 抠掉
     let bg = CreateSolidBrush(if cfg.transparent { COLOR_KEY } else { pal.bg }) as HBRUSH;
     let mut full: RECT = RECT { left: 0, top: 0, right: wd, bottom: ht };
