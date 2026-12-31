@@ -12,38 +12,16 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
 
-// HiDpi feature 未启用，windows-sys 没有导出 GetDpiForWindow；直接声明链接 user32.dll
-#[link(name = "user32")]
-extern "system" {
-    fn GetDpiForWindow(hwnd: HWND) -> u32;
-}
-
 /// windows-sys 0.59 没有导出 RGB 宏，这里等价实现 COLORREF：(B<<16)|(G<<8)|R
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-/// 窗口所在显示器的 DPI。程序清单是 PerMonitorV2，GDI 的像素坐标不会自动缩放，
-/// 必须自己按 DPI 放大字号和布局，否则 150%/200% 屏上文字只有一半大。
-/// 取不到时退回 96（=100%）。
-unsafe fn dpi() -> u32 {
-    let hwnd = h();
-    if hwnd.is_null() {
-        return 96;
-    }
-    let d = GetDpiForWindow(hwnd);
-    if d == 0 {
-        96
-    } else {
-        d
-    }
-}
-
-/// 按 DPI 把 96 基准下的像素值缩放到当前显示器
+/// 按全局缩放把 96 基准下的像素值换算到当前窗口。
+/// 与 `util::make_font_px` 使用同一套 `dpi` 基准：既跟随系统 DPI，
+/// 也跟随「常规 → 界面缩放」的用户选择，避免布局与字体各算各的。
 unsafe fn scale(px: i32) -> i32 {
-    let d = dpi();
-    // 四舍五入：(px*d + 48) / 96
-    (px * d as i32 + 48) / 96
+    crate::dpi::s(px)
 }
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -136,7 +114,8 @@ pub fn show_text(text: &str) {
         let hinst = GetModuleHandleW(null());
         let lines: Vec<&str> = text.lines().collect();
         let wd = scale(340);
-        let line_h = scale(17);
+        // 12px 微软雅黑实际行高约 16px，留 3px 余量，防止放大后文字上下被裁
+        let line_h = scale(19);
         let mut y = scale(8);
         let mut first = true;
         for l in lines {
@@ -259,8 +238,8 @@ pub fn show_items(items: Vec<TipItem>) {
 
 unsafe fn font(bold: bool) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     use windows_sys::Win32::Graphics::Gdi::HFONT;
-    let d = dpi();
-    // 跨屏移动或 DPI 变化：销毁旧字体重建，避免文字大小不跟随显示器
+    let d = crate::dpi::current();
+    // 缩放变化或用户改了「界面缩放」：销毁旧字体重建
     if FONT_DPI != d {
         if FONT != 0 {
             DeleteObject(FONT as HANDLE);
@@ -272,8 +251,10 @@ unsafe fn font(bold: bool) -> windows_sys::Win32::Graphics::Gdi::HFONT {
         FONT_BOLD = 0;
         FONT_DPI = d;
     }
-    // 96 基准下 12px，按 DPI 放大（-px 表示字符高度）
-    let px = scale(12);
+    // 传 96 基准字号：make_font_px 内部会按 dpi::s 统一缩放一次，
+    // 切忌在这里先 scale(12)，否则 175% 下会变成 12*1.75*1.75=36.75px，
+    // 远大于行高导致文字互相挤压、底部被裁（"放大后显示不全"的根因）。
+    let px = 12;
     if FONT == 0 {
         FONT = make_font_px(px, false) as isize;
     }

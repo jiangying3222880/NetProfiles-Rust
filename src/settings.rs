@@ -1907,7 +1907,7 @@ fn notchi_app_settings_dir() -> Option<std::path::PathBuf> {
 }
 
 fn notchi_log_path() -> std::path::PathBuf {
-    // 与 notchi_app::paths::log_path() 一致（STABAR_HOME/cache/notchi.log）
+    // 与 notchi_app::paths::log_path() 一致（统一模式下为 exe 同目录 logs\notchi.log）
     notchi_app::paths::log_path()
 }
 
