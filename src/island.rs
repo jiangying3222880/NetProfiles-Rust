@@ -113,6 +113,9 @@ fn start() {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    // 让灵动岛的设置按钮把请求发回 NetProfiles 主窗口，而不是弹 Notchi 独立设置窗
+    let main_hwnd = crate::ui_main::main_hwnd() as isize;
+    notchi_app::HOST_MAIN_HWND.store(main_hwnd, Ordering::SeqCst);
     disable_notchi_autostart();
     let spawned = std::thread::Builder::new()
         .name("notchi-island".into())

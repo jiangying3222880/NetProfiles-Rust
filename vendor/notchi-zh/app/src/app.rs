@@ -3171,7 +3171,25 @@ impl App {
     }
 
     /// Abre la ventana de ajustes, o la trae al frente si ya está (D106).
+    /// En modo compartido con NetProfiles, el engranaje del notch abre la
+    /// página de ajustes del宿主 en lugar de la ventana nativa de Notchi.
     fn open_settings(&mut self) {
+        if crate::SHARED_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            let host = crate::HOST_MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if host != 0 {
+                // Cierra cualquier ventana nativa residual (p. ej. de una versión anterior).
+                self.settings_win = None;
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(host as *mut core::ffi::c_void),
+                        crate::WM_APP_NP_OPEN_SETTINGS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                return;
+            }
+        }
         if let Some(w) = &self.settings_win {
             w.bring_to_front();
             return;

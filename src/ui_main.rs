@@ -2795,6 +2795,11 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             tray::add(hwnd);
             0
         }
+        // 灵动岛上的「设置」按钮：直接打开 NetProfiles 设置页的「灵动岛」标签
+        _ if msg == notchi_app::WM_APP_NP_OPEN_SETTINGS => {
+            crate::settings::show_island_tab(hwnd);
+            0
+        }
         WM_GETMINMAXINFO => {
             // 宽度锁 996（980 客户区 + 边框），高度可拉
             let mmi = lp as *mut MINMAXINFO;

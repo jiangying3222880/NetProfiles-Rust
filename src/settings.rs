@@ -249,6 +249,13 @@ unsafe fn h() -> HWND {
     }
 }
 
+/// 灵动岛设置按钮入口：打开 NetProfiles 设置窗口并直接切到「灵动岛」页。
+/// 不再弹出 Notchi 自己的独立设置窗口。
+pub fn show_island_tab(parent: HWND) {
+    show(parent);
+    debug_select_top(3);
+}
+
 /// 调试用：直接切到指定显示内容页（0 配置切换 / 1 网卡详情 / 2 快捷入口），供截图核对版式
 /// 调试用：直接切到指定顶层页 / 灵动岛子页（配合 /settings /settop= /setsub= 截图核对版式）
 pub fn debug_select_top(p: usize) {

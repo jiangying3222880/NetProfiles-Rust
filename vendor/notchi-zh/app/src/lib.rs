@@ -44,6 +44,14 @@ mod winfmt;
 /// 是否由 NetProfiles 同进程承载（`app::try_add_tray` 据此跳过托盘图标）。
 pub static SHARED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 宿主 NetProfiles 主窗口 HWND（isize，由 `island::start` 在启动前写入）。
+/// SHARED_MODE 下点击灵动岛的「设置」按钮时不再弹 Notchi 自己的设置窗口，
+/// 而是向宿主发 [`WM_APP_NP_OPEN_SETTINGS`]，由宿主打开自己的设置页（灵动岛标签）。
+pub static HOST_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 灵动岛请求宿主打开 NetProfiles 设置页（PostMessage，无参数）。
+pub const WM_APP_NP_OPEN_SETTINGS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 50;
+
 /// 向同进程运行中的灵动岛下发设置补丁（同步等待应用完成并落盘）。
 /// 返回 false 表示灵动岛未运行或超时；调用方应回退为直接写 settings.json。
 pub fn apply_settings(patch: &serde_json::Value) -> bool {
