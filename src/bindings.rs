@@ -1,4 +1,4 @@
-//! 配置 ↔ 网卡身份绑定（sidecar 文件 `profiles.bindings.json`）
+//! 配置 ↔ 网卡身份绑定（嵌入主配置 `profiles.json` 的 `settings.rust.bindings`）
 //!
 //! ## 为什么需要这个模块
 //!
@@ -11,26 +11,24 @@
 //! 改名、换插槽都不变。把「配置 → GUID」记下来，应用时用 GUID 反查**当前**的
 //! 连接名，配置就能跨改名继续工作。
 //!
-//! ## 为什么必须放 sidecar，不能进 profiles.json
+//! ## 存储位置
 //!
-//! C# 版 `Profile.ToDict()`（`老版本/src/Profile.cs:391-402`）写死了 12 个键，
-//! `TraySettings.ToDict()` 每次**重建**字典。往 profiles.json 里加自定义键，
-//! C# 保存一次就把它们全抹掉。而 C# 版仍在别的机器上用，互导契约不能破。
-//!
-//! sidecar 是 Rust 独有的旁路文件，C# 完全不碰 → 零兼容风险。
+//! 老 C# 版已不再使用，互导约束解除，绑定数据直接嵌进唯一的 `profiles.json`
+//! 的 `settings.rust.bindings` 命名空间。读取时仍兜底兼容旧独立文件
+//! `profiles.bindings.json`（一次性迁移），但不再写它。
 //!
 //! ## 失败策略
 //!
-//! sidecar 是**辅助数据**，不是事实来源。文件损坏/读不出来时一律当作「没有绑定」，
-//! 退回按连接名匹配 —— 绝不能因为一个旁路文件坏了就阻塞用户改 IP。
+//! 绑定是**辅助数据**，不是事实来源。损坏/读不出来时一律当作「没有绑定」，
+//! 退回按连接名匹配 —— 绝不能因为一个旁路数据坏了就阻塞用户改 IP。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// sidecar 文件名（与 profiles.json 同目录）
-pub const FILE_NAME: &str = "profiles.bindings.json";
+/// 旧版独立绑定文件名（仅作一次性迁移读取，不再写入）
+pub const LEGACY_FILE_NAME: &str = "profiles.bindings.json";
 
 /// sidecar 结构版本（与 profiles.json 的 schema_version 独立演进）
 pub const VERSION: u32 = 1;
@@ -98,27 +96,16 @@ where
 
 // ---------- 路径与读写 ----------
 
-/// sidecar 路径：与 profiles.json 同目录。
+/// 旧版独立绑定文件路径（仅一次性迁移兼容）。
 pub fn path_for(data_file: &Path) -> PathBuf {
     match data_file.parent() {
-        Some(dir) => dir.join(FILE_NAME),
-        None => PathBuf::from(FILE_NAME),
+        Some(dir) => dir.join(LEGACY_FILE_NAME),
+        None => PathBuf::from(LEGACY_FILE_NAME),
     }
 }
 
-/// 读 sidecar。**任何失败都返回空绑定**（辅助数据，坏了就当没有）。
-pub fn load(data_file: &Path) -> Bindings {
-    let p = path_for(data_file);
-    let Ok(bytes) = std::fs::read(&p) else {
-        return Bindings::default();
-    };
-    // 兼容带 BOM 的写法（有人手工编辑过 / 被别的工具写过）
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
-    let text = text.trim_start_matches('\u{feff}');
-    match serde_json::from_str::<Bindings>(text) {
+fn parse_bindings(text: &str) -> Bindings {
+    match serde_json::from_str::<Bindings>(text.trim_start_matches('\u{feff}')) {
         Ok(mut b) => {
             if b.version == 0 {
                 b.version = VERSION;
@@ -130,11 +117,28 @@ pub fn load(data_file: &Path) -> Bindings {
     }
 }
 
-/// 写 sidecar：原子写（与主配置同一套 helper，避免断电留半截文件）。
-pub fn save(data_file: &Path, b: &Bindings) -> Result<(), String> {
-    let p = path_for(data_file);
-    let text = serde_json::to_string_pretty(b).map_err(|e| format!("序列化绑定失败：{e}"))?;
-    crate::store::atomic_write(&p, text.as_bytes())
+/// 读绑定：优先主配置 `settings.rust.bindings`；缺失时兜底读旧独立文件。
+/// **任何失败都返回空绑定**（辅助数据，坏了就当没有）。
+pub fn load(data_file: &Path) -> Bindings {
+    use notchi_app::config_doc as cd;
+    if let Some(v) = cd::read_embedded(cd::KEY_BINDINGS) {
+        let text = serde_json::to_string(&v).unwrap_or_default();
+        return parse_bindings(&text);
+    }
+    let Ok(bytes) = std::fs::read(path_for(data_file)) else {
+        return Bindings::default();
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    parse_bindings(&text)
+}
+
+/// 写绑定：嵌入主配置 `settings.rust.bindings`（与主配置共享写锁，原子写）。
+pub fn save(_data_file: &Path, b: &Bindings) -> Result<(), String> {
+    let val = serde_json::to_value(b).map_err(|e| format!("序列化绑定失败：{e}"))?;
+    notchi_app::config_doc::write_embedded(notchi_app::config_doc::KEY_BINDINGS, &val)
 }
 
 /// 记录一条绑定（应用成功后调用）。
@@ -244,6 +248,8 @@ fn adapter_exists(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "np_bind_{}_{}_{}",
@@ -255,35 +261,48 @@ mod tests {
         d
     }
 
+    /// 把统一配置文档指向临时 profiles.json；TEST_LOCK 串行化 env 变量访问。
+    fn isolate(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
+        let g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmp_dir(tag);
+        std::env::set_var("NP_CONFIG_FILE", d.join("profiles.json"));
+        (g, d)
+    }
+
+    fn cleanup(d: &Path) {
+        std::env::remove_var("NP_CONFIG_FILE");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
-    fn sidecar_path_is_next_to_data_file() {
+    fn legacy_sidecar_path_is_next_to_data_file() {
         let p = path_for(Path::new("D:/x/profiles.json"));
-        assert!(p.ends_with(FILE_NAME), "sidecar 应与主配置同目录");
+        assert!(p.ends_with(LEGACY_FILE_NAME), "旧绑定文件应与主配置同目录");
         assert_eq!(p.parent().unwrap(), Path::new("D:/x"));
     }
 
     #[test]
-    fn missing_sidecar_is_empty_not_error() {
-        let d = tmp_dir("missing");
+    fn missing_bindings_is_empty_not_error() {
+        let (_g, d) = isolate("missing");
         let b = load(&d.join("profiles.json"));
         assert_eq!(b.version, VERSION, "缺文件时应返回带当前版本的空绑定");
         assert!(b.entries.is_empty(), "缺文件时不应有绑定条目");
-        let _ = std::fs::remove_dir_all(&d);
+        cleanup(&d);
     }
 
     #[test]
-    fn broken_sidecar_is_ignored_not_fatal() {
-        let d = tmp_dir("broken");
+    fn broken_embedded_bindings_is_ignored_not_fatal() {
+        let (_g, d) = isolate("broken");
         let data = d.join("profiles.json");
         std::fs::write(path_for(&data), b"{ this is not json").unwrap();
         let b = load(&data);
-        assert!(b.entries.is_empty(), "损坏的 sidecar 应被忽略（辅助数据不该阻塞主流程）");
-        let _ = std::fs::remove_dir_all(&d);
+        assert!(b.entries.is_empty(), "损坏的绑定应被忽略（辅助数据不该阻塞主流程）");
+        cleanup(&d);
     }
 
     #[test]
     fn remember_then_load_roundtrip() {
-        let d = tmp_dir("roundtrip");
+        let (_g, d) = isolate("roundtrip");
         let data = d.join("profiles.json");
         remember(&data, "p1", "{11111111-2222-3333-4444-555555555555}", "以太网");
         let b = load(&data);
@@ -291,53 +310,75 @@ mod tests {
         assert_eq!(e.adapterGuid, "{11111111-2222-3333-4444-555555555555}");
         assert_eq!(e.adapterName, "以太网");
         assert!(!e.updated.is_empty(), "应记录更新时间");
-        let _ = std::fs::remove_dir_all(&d);
+        // 必须写入主配置的 settings.rust.bindings，而不是独立文件
+        assert!(!path_for(&data).exists(), "不应再写旧独立绑定文件");
+        let text = std::fs::read_to_string(&data).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        assert!(doc["settings"]["rust"]["bindings"]["entries"]["p1"].is_object());
+        cleanup(&d);
     }
 
     #[test]
     fn remember_skips_empty_key_or_guid() {
-        let d = tmp_dir("skipempty");
+        let (_g, d) = isolate("skipempty");
         let data = d.join("profiles.json");
         remember(&data, "", "{x}", "以太网");
         remember(&data, "p1", "", "以太网");
         assert!(load(&data).entries.is_empty(), "空 key / 空 GUID 不应写入");
-        let _ = std::fs::remove_dir_all(&d);
+        cleanup(&d);
+    }
+
+    #[test]
+    fn legacy_standalone_file_still_loads_once() {
+        let (_g, d) = isolate("legacy");
+        let data = d.join("profiles.json");
+        std::fs::write(
+            path_for(&data),
+            r#"{"version":1,"entries":{"p1":{"adapterGuid":"{abc}","adapterName":"以太网","updated":"20260101"}}}"#,
+        )
+        .unwrap();
+        let b = load(&data);
+        assert_eq!(b.entries["p1"].adapterGuid, "{abc}", "旧独立文件应可一次性读取");
+        cleanup(&d);
     }
 
     #[test]
     fn resolve_falls_back_to_saved_name_when_no_binding() {
-        let d = tmp_dir("fallback");
+        let (_g, d) = isolate("fallback");
         let data = d.join("profiles.json");
         // 用一个必然不存在的名字，确认返回的是配置里的原值而不是空
         let r = resolve_adapter(&data, "nope", "绝不存在的网卡名XYZ");
         assert_eq!(r.name, "绝不存在的网卡名XYZ");
         assert_eq!(r.matched_by, MatchKind::NotFound);
-        let _ = std::fs::remove_dir_all(&d);
+        cleanup(&d);
     }
 
     #[test]
     fn resolve_uses_bound_name_when_adapter_exists() {
-        let d = tmp_dir("boundname");
+        let (_g, d) = isolate("boundname");
         let data = d.join("profiles.json");
         // 用本机真实存在的第一块网卡（没有网卡的环境跳过）
         let Some((real, _)) = crate::netinfo::registry_adapters().into_iter().next() else {
+            cleanup(&d);
             return;
         };
         remember(&data, "p1", "{00000000-0000-0000-0000-000000000000}", &real);
         let r = resolve_adapter(&data, "p1", "不存在的旧名");
         assert_eq!(r.name, real, "GUID 无效时应退回绑定里的名字");
         assert_eq!(r.matched_by, MatchKind::BoundName);
-        let _ = std::fs::remove_dir_all(&d);
+        cleanup(&d);
     }
 
     /// 回归测试：用户在下拉里选的网卡真实存在时，不能被陈旧 GUID 绑定覆盖。
     /// 复刻 2026-11-19 事故——选了「本地连接」却被旧绑定掰回 WLAN。
     #[test]
     fn resolve_existing_saved_name_beats_stale_guid_binding() {
-        let d = tmp_dir("staleguid");
+        let (_g, d) = isolate("staleguid");
         let data = d.join("profiles.json");
         // 拿一块本机真实存在的网卡当"用户当前选的 valid name"
         let Some((real, real_guid)) = crate::netinfo::registry_adapters().into_iter().next() else {
+            cleanup(&d);
             return; // 无网卡环境跳过
         };
         // 伪造一条陈旧绑定：GUID 指向另一块网卡的名字，但 key 与本次相同
@@ -348,7 +389,7 @@ mod tests {
         assert_eq!(r.matched_by, MatchKind::SavedName, "不该报成'改名自动对应'");
         // real_guid 只是确保上面拿到的确实是有身份的真实网卡（无网卡环境已 return）
         let _ = real_guid;
-        let _ = std::fs::remove_dir_all(&d);
+        cleanup(&d);
     }
 
     #[test]

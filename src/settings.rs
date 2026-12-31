@@ -1839,13 +1839,13 @@ unsafe fn build_island_pages(bold: HFONT) {
     let cfg_path = crate::island::notchi_settings_path()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let _ = ctl("STATIC", &format!("配置文件：{}", cfg_path), 0, 14, 200, CW - 28, 20, -1);
+    let _ = ctl("STATIC", &format!("统一配置文件：{}", cfg_path), 0, 14, 200, CW - 28, 20, -1);
     ctl("BUTTON", "打开数据目录", BS_PUSHBUTTON as u32 | WS_TABSTOP, 14, 232, 130, 28, IDC_IS_OPEN_DIR);
     ctl("BUTTON", "打开日志", BS_PUSHBUTTON as u32 | WS_TABSTOP, 154, 232, 130, 28, IDC_IS_OPEN_LOG);
     ctl("BUTTON", "打开设置文件", BS_PUSHBUTTON as u32 | WS_TABSTOP, 294, 232, 172, 28, IDC_IS_OPEN_CFG);
     let _ = ctl(
         "STATIC",
-        "已完整迁移：常规与显示 / 外观样式 / 玻璃材质 / 页面开关与顺序 /\r\n通知与 HUD / 音乐与视频 / 外设电量 / 番茄钟 / 喝水 /\r\n任务 / 宠物 / 剪贴板，共 70 余个字段，与原版\r\nsettings.json 一一对应，保存后立即生效，无需重启。",
+        "已完整迁移：常规与显示 / 外观样式 / 玻璃材质 / 页面开关与顺序 /\r\n通知与 HUD / 音乐与视频 / 外设电量 / 番茄钟 / 喝水 /\r\n任务 / 宠物 / 剪贴板，共 70 余个字段，与原版\r\n设置字段一一对应，统一保存在 profiles.json，保存后立即生效。",
         0, 14, 278, CW - 28, 120, -1,
     );
 

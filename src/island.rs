@@ -24,20 +24,16 @@ static LAST: Mutex<Option<bool>> = Mutex::new(None);
 /// 串行化启停，防止设置页与启动流程同时操作
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 灵动岛设置路径：跟随 `STABAR_HOME`（main.rs 启动时已指向 exe 同目录），
-/// 因此实际落在软件同目录的 `settings.json`，与 `profiles.json` 放一起。
-/// 曾经误用 `%LOCALAPPDATA%\Notchi\`（那是缓存/日志目录），导致设置页读到一份
-/// 自己写出来的垃圾配置：点保存后重开永远显示默认值，真实灵动岛也读不到改动。
+/// 灵动岛设置寄宿在宿主主配置 `profiles.json` 的 `settings.rust.island`，
+/// 因此这里返回的就是主配置文件路径（设置页「打开设置文件」直接打开它）。
 pub fn notchi_settings_path() -> Option<std::path::PathBuf> {
-    Some(notchi_app::paths::settings_path())
+    Some(notchi_app::config_doc::host_config_path())
 }
 
-/// 读取 notchi 原版完整设置（不裁剪字段）：设置页 7 个平铺子页直接按
+/// 读取 notchi 原版完整设置（不裁剪字段）：设置页 8 个平铺子页直接按
 /// 字段路径读写这份 JSON，这样新增字段不用再改 Rust 结构体。
 pub fn cfg_json() -> serde_json::Value {
-    notchi_settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+    notchi_app::config_doc::read_embedded(notchi_app::config_doc::KEY_ISLAND)
         .unwrap_or(serde_json::Value::Null)
 }
 
@@ -52,12 +48,16 @@ pub fn apply_patch(patch: &serde_json::Value) {
     }
 }
 
-/// 灵动岛未运行时，把补丁递归合并进 settings.json（保留其余字段）
+/// 灵动岛未运行时，把补丁递归合并进 `profiles.json` 的 `settings.rust.island`（保留其余字段）
 fn merge_settings_file(patch: &serde_json::Value) {
-    let Some(path) = notchi_settings_path() else { return };
-    let mut cur: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    use notchi_app::config_doc as cd;
+    let _g = cd::lock();
+    let mut doc = cd::read_doc();
+    let mut cur = doc
+        .get("settings")
+        .and_then(|s| s.get(cd::NS_KEY))
+        .and_then(|n| n.get(cd::KEY_ISLAND))
+        .cloned()
         .unwrap_or_else(|| serde_json::json!({ "settings_version": 6, "autostart": false, "autostart_asked": true, "language": "Zh", "language_chosen": true }));
     fn merge(dst: &mut serde_json::Value, src: &serde_json::Value) {
         match (dst.as_object_mut(), src.as_object()) {
@@ -73,11 +73,13 @@ fn merge_settings_file(patch: &serde_json::Value) {
         }
     }
     merge(&mut cur, patch);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&cur) {
-        let _ = std::fs::write(&path, text);
+    if let Some(obj) = doc.as_object_mut() {
+        let settings = obj.entry("settings").or_insert_with(|| serde_json::json!({}));
+        let settings = settings.as_object_mut().unwrap();
+        let ns = settings.entry(cd::NS_KEY).or_insert_with(|| serde_json::json!({}));
+        let ns = ns.as_object_mut().unwrap();
+        ns.insert(cd::KEY_ISLAND.into(), cur);
+        let _ = cd::write_doc(&doc);
     }
 }
 
@@ -160,26 +162,22 @@ fn stop() {
 /// 把 notchi 的 autostart 关掉：由 NetProfiles 统一按 island.enabled 拉起，
 /// 防止它自己往 HKCU Run 里再写一条自启动。只改这一个字段，其余中文设置全保留。
 fn disable_notchi_autostart() {
-    let Some(file) = notchi_settings_path() else { return };
-    let text = match std::fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(_) => {
-            // 首次运行：预置最小配置，避免弹"Start with Windows?"问询
-            let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new(".")));
-            let _ = std::fs::write(
-                &file,
-                r#"{"settings_version":6,"autostart":false,"autostart_asked":true,"language":"Zh","language_chosen":true,"hide_fullscreen":true}"#,
-            );
-            return;
-        }
-    };
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&text) else { return };
-    if let Some(obj) = val.as_object_mut() {
+    use notchi_app::config_doc as cd;
+    let _g = cd::lock();
+    let mut doc = cd::read_doc();
+    let Some(root) = doc.as_object_mut() else { return };
+    let settings = root.entry("settings").or_insert_with(|| serde_json::json!({}));
+    let Some(settings) = settings.as_object_mut() else { return };
+    let ns = settings.entry(cd::NS_KEY).or_insert_with(|| serde_json::json!({}));
+    let Some(ns) = ns.as_object_mut() else { return };
+    let island = ns.entry(cd::KEY_ISLAND).or_insert_with(|| {
+        // 首次运行：预置最小配置，避免弹"Start with Windows?"问询
+        serde_json::json!({"settings_version":6,"autostart":false,"autostart_asked":true,"language":"Zh","language_chosen":true,"hide_fullscreen":true})
+    });
+    if let Some(obj) = island.as_object_mut() {
         if obj.get("autostart").and_then(|v| v.as_bool()) == Some(true) {
             obj.insert("autostart".into(), serde_json::Value::Bool(false));
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                let _ = std::fs::write(&file, pretty);
-            }
+            let _ = cd::write_doc(&doc);
         }
     }
 }

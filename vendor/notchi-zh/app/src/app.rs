@@ -32,7 +32,7 @@ use notchi_core::hover::{HoverEvent, HoverFsm};
 use notchi_core::mascot::{can_rest, rest_wait, Mascot, RestBlockers, SLEEP_AFTER_S};
 use notchi_core::settings::{needs, next_monitor, RightClick, Settings};
 use notchi_core::shelf::PathInfo;
-use notchi_core::store::{load_json, save_json_atomic, LoadOutcome, Store};
+use notchi_core::store::{load_json, parse_json, LoadOutcome, Store};
 use notchi_core::sysnews::{quiet, ChargerWatch, NetNews, NetWatch, BRIGHTNESS_QUIET_S, RESUME_QUIET_S};
 use notchi_core::timeline::Timeline;
 use notchi_core::water::{self, ReminderQueue, WaterEntry};
@@ -156,6 +156,33 @@ pub enum Deferred {
     DragOut(Vec<u64>),
 }
 
+/// 灵动岛设置统一寄宿在宿主 `profiles.json` 的 `settings.rust.island`。
+/// 首次运行若找不到嵌入键，则把旧版独立 `settings.json` 一次性迁入。
+fn load_embedded_settings() -> (Settings, LoadOutcome) {
+    if let Some(v) = crate::config_doc::read_embedded(crate::config_doc::KEY_ISLAND) {
+        let text = serde_json::to_string(&v).unwrap_or_default();
+        return match parse_json::<Settings>(&text) {
+            Ok(s) => (s, LoadOutcome::Loaded),
+            Err(e) => (
+                Settings::default(),
+                LoadOutcome::Unreadable(format!("settings.rust.island: {e}")),
+            ),
+        };
+    }
+    let (s, outcome) = load_json(&paths::settings_path());
+    if matches!(outcome, LoadOutcome::Loaded | LoadOutcome::Missing) {
+        match serde_json::to_value(&s) {
+            Ok(v) => {
+                if let Err(e) = crate::config_doc::write_embedded(crate::config_doc::KEY_ISLAND, &v) {
+                    pwarn!("migrating settings into profiles.json failed: {e}");
+                }
+            }
+            Err(e) => pwarn!("migrating settings into profiles.json failed: {e}"),
+        }
+    }
+    (s, outcome)
+}
+
 pub fn main_entry() -> i32 {
     match run() {
         Ok(code) => code,
@@ -179,7 +206,7 @@ fn run() -> Result<i32> {
     }
     pinfo!("windows created");
 
-    let (raw_settings, s_out): (Settings, _) = load_json(&paths::settings_path());
+    let (raw_settings, s_out): (Settings, _) = load_embedded_settings();
     if let Some(m) = s_out.message() {
         pwarn!("settings: {m}");
     }
@@ -191,15 +218,20 @@ fn run() -> Result<i32> {
     let settings_writable = s_out.writable() && !raw_settings.from_a_newer_version();
     if raw_settings.from_a_newer_version() {
         pwarn!(
-            "settings.json is from a newer version (v{}); using it read-only",
+            "settings are from a newer version (v{}); using them read-only",
             raw_settings.settings_version
         );
     }
     // Escribir el archivo nuevo, y los valores saneados, para que la
     // migración ocurra una vez y se quede.
     if s_out == LoadOutcome::Missing || (settings != raw_settings && settings_writable) {
-        if let Err(e) = save_json_atomic(&paths::settings_path(), &settings) {
-            pwarn!("saving settings failed: {e}");
+        match serde_json::to_value(&settings) {
+            Ok(v) => {
+                if let Err(e) = crate::config_doc::write_embedded(crate::config_doc::KEY_ISLAND, &v) {
+                    pwarn!("saving settings failed: {e}");
+                }
+            }
+            Err(e) => pwarn!("saving settings failed: {e}"),
         }
     }
     let (raw_store, d_out): (Store, _) = load_json(&paths::store_path());
@@ -900,20 +932,19 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_SAVE_SETTINGS);
         }
-        let path = paths::settings_path();
-        if self.st.settings == self.saved_settings && !self.saver.failed(&path) {
+        if self.st.settings == self.saved_settings {
             return;
         }
         if !self.settings_writable {
-            pwarn!("settings.json couldn't be read at start; not overwriting it");
+            pwarn!("settings couldn't be read at start; not overwriting it");
             return;
         }
-        // Con sangría: es el que se toca a mano. Lo escribe `saver` (O15).
-        match serde_json::to_vec_pretty(&self.st.settings) {
-            Ok(bytes) => {
-                self.saver.save(path, bytes);
-                self.saved_settings = self.st.settings.clone();
-            }
+        // 统一写回宿主 profiles.json 的 settings.rust.island（同步原子写，与宿主共享写锁）
+        match serde_json::to_value(&self.st.settings) {
+            Ok(v) => match crate::config_doc::write_embedded(crate::config_doc::KEY_ISLAND, &v) {
+                Ok(()) => self.saved_settings = self.st.settings.clone(),
+                Err(e) => pwarn!("saving settings failed: {e}"),
+            },
             Err(e) => pwarn!("saving settings failed: {e}"),
         }
     }

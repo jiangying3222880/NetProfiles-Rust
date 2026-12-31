@@ -169,11 +169,28 @@ fn init_unified_config_dir() {
     let _ = std::env::set_var("STABAR_HOME", &dir);
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let old = std::path::PathBuf::from(appdata).join("Notchi");
-    for name in ["settings.json", "data.json", "clipboard.json"] {
+    // 运行数据仍各自独立成文件
+    for name in ["data.json", "clipboard.json"] {
         let src = old.join(name);
         let dst = dir.join(name);
         if src.is_file() && !dst.exists() {
             let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    // 旧独立配置（灵动岛 settings.json、网卡绑定）一次性嵌入主配置 profiles.json
+    use notchi_app::config_doc as cd;
+    if cd::read_embedded(cd::KEY_ISLAND).is_none() {
+        if let Ok(text) = std::fs::read_to_string(old.join("settings.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+                let _ = cd::write_embedded(cd::KEY_ISLAND, &v);
+            }
+        }
+    }
+    if cd::read_embedded(cd::KEY_BINDINGS).is_none() {
+        if let Ok(text) = std::fs::read_to_string(dir.join(crate::bindings::LEGACY_FILE_NAME)) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+                let _ = cd::write_embedded(cd::KEY_BINDINGS, &v);
+            }
         }
     }
 }

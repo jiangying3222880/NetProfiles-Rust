@@ -18,6 +18,7 @@ pub mod app;
 mod autostart;
 mod clock;
 mod commands;
+pub mod config_doc;
 mod dragdrop;
 mod events;
 mod gfx;

@@ -713,7 +713,14 @@ pub struct Store {
 
 impl Store {
     /// exe 同目录 profiles.json 优先，不可写则回退 %APPDATA%\NetProfiles
+    /// `NP_CONFIG_FILE` 仅供隔离测试覆盖路径，正常运行不设置。
     pub fn resolve_data_file() -> PathBuf {
+        if let Some(p) = std::env::var_os("NP_CONFIG_FILE") {
+            let p = PathBuf::from(p);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let probe = dir.join("profiles.json");
@@ -937,8 +944,25 @@ impl Store {
                 return Err(e);
             }
         }
-        let out = encode_store_data(&self.data)?;
+        // 与灵动岛线程 / 网卡绑定共享写锁，写盘前合并磁盘上最新的嵌入式子键
+        let _g = notchi_app::config_doc::lock();
+        let out = self.encode_merged()?;
         atomic_write(&self.data_file, &out)
+    }
+
+    /// 规范化主配置后，把磁盘上最新的 `settings.rust.*`（网卡绑定、灵动岛设置）
+    /// 合并进来，避免内存里的旧 settings 覆盖其他线程刚保存的内容。
+    fn encode_merged(&self) -> Result<Vec<u8>, String> {
+        let out = encode_store_data(&self.data)?;
+        let text = String::from_utf8_lossy(&out);
+        let mut doc: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("规范化配置失败：{e}"))?;
+        notchi_app::config_doc::merge_embedded_into(&mut doc);
+        let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(json.len() + 3);
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        out.extend_from_slice(json.as_bytes());
+        Ok(out)
     }
 
     /// 防线①：状态保护
@@ -2357,5 +2381,42 @@ mod tests {
         let mut p = Profile::default();
         p.set_ip_plan("192.168.1.10", "255.255.255.0", &[]);
         assert!(p.extra_ips().is_empty(), "单 IP 不该在多 IP 列表里出现一行");
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 回归测试：主程序保存 profiles.json 时不能抹掉灵动岛线程或网卡绑定
+    /// 刚写入的 `settings.rust.*` 嵌入式数据。
+    #[test]
+    fn save_preserves_embedded_island_and_bindings() {
+        use notchi_app::config_doc as cd;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "np_store_embed_{}_{}",
+            std::process::id(),
+            backup_timestamp()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("profiles.json");
+        std::env::set_var("NP_CONFIG_FILE", &file);
+        let mut st = Store::load_from(file.clone());
+        st.s_set_bool("float.enabled", true);
+        st.save().expect("首次保存应成功");
+        cd::write_embedded(cd::KEY_ISLAND, &serde_json::json!({"settings_version":6,"minimal":true}))
+            .expect("嵌入式灵动岛设置应写入成功");
+        cd::write_embedded(
+            cd::KEY_BINDINGS,
+            &serde_json::json!({"version":1,"entries":{"p1":{"adapterGuid":"{x}"}}}),
+        )
+        .expect("嵌入式绑定应写入成功");
+        st.s_set_bool("float.enabled", false);
+        st.save().expect("二次保存应成功");
+        assert_eq!(cd::read_embedded(cd::KEY_ISLAND).unwrap()["minimal"], true);
+        assert_eq!(
+            cd::read_embedded(cd::KEY_BINDINGS).unwrap()["entries"]["p1"]["adapterGuid"],
+            "{x}"
+        );
+        std::env::remove_var("NP_CONFIG_FILE");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
