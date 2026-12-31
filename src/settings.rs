@@ -1907,12 +1907,8 @@ fn notchi_app_settings_dir() -> Option<std::path::PathBuf> {
 }
 
 fn notchi_log_path() -> std::path::PathBuf {
-    // 与 notchi_app::paths::log_path() 一致（缓存目录）
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Notchi")
-        .join("notchi.log")
+    // 与 notchi_app::paths::log_path() 一致（STABAR_HOME/cache/notchi.log）
+    notchi_app::paths::log_path()
 }
 
 /// 切顶层页签：整页显隐（控件不重建，用户未保存的改动不会丢）。

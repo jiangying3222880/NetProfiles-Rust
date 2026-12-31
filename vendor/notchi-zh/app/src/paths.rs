@@ -46,7 +46,10 @@ pub fn clipboard_path() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf {
-    cache_dir().join("notchi.log")
+    // 统一模式下（NetProfiles 设置 STABAR_HOME），日志放进同目录的 logs\
+    home_override()
+        .map(|h| h.join("logs").join("notchi.log"))
+        .unwrap_or_else(|| cache_dir().join("notchi.log"))
 }
 
 #[allow(dead_code)] // usado por el plan de letras

@@ -149,6 +149,35 @@ fn exe_dir_file(name: &str) -> std::path::PathBuf {
     util::exe_dir_file(name)
 }
 
+/// 把所有配置文件统一到 exe 同目录（绿色版）。
+///
+/// notchi 原版默认把 settings.json / data.json / clipboard.json 写在
+/// `%APPDATA%\Notchi\`，缓存与日志写在 `%LOCALAPPDATA%\Notchi\`。
+/// 它的 `paths.rs` 支持 `STABAR_HOME` 同时覆盖这两个目录，所以启动最早期
+/// 把该变量指向 exe 同目录，并把旧位置已有配置一次性复制过来（不删原件，
+/// 避免升级异常时丢配置）。用户若手动设过 STABAR_HOME 则完全尊重。
+fn init_unified_config_dir() {
+    if std::env::var_os("STABAR_HOME").is_some() {
+        return;
+    }
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+    else {
+        return;
+    };
+    let _ = std::env::set_var("STABAR_HOME", &dir);
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let old = std::path::PathBuf::from(appdata).join("Notchi");
+    for name in ["settings.json", "data.json", "clipboard.json"] {
+        let src = old.join(name);
+        let dst = dir.join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
 // ---------- 单实例互斥体 ----------
 
 /// 互斥体名，**与 C# 版完全一致**（老版本/src/AppCore.cs:316）。
@@ -259,9 +288,11 @@ fn spawn_autostart_repair() {
 }
 
 fn main() {
+    // 所有配置统一到 exe 同目录，必须在任何配置/灵动岛读取之前
+    init_unified_config_dir();
     // panic 日志（windows_subsystem 无控制台，崩溃信息写文件）
     std::panic::set_hook(Box::new(|info| {
-        let _ = std::fs::write(exe_dir_file("panic_log.txt"), format!("{}", info));
+        let _ = std::fs::write(util::log_file("panic_log.txt"), format!("{}", info));
     }));
     unsafe {
         // DLL 搜索策略收紧：只从 System32 加载系统 DLL，防 DLL 种植劫持

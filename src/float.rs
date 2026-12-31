@@ -345,12 +345,7 @@ pub fn init() {
 /// 启动诊断日志（只写少量关键节点，不随刷新刷屏）
 fn float_log(msg: &str) {
     use std::io::Write;
-    let Some(path) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("netprofiles-runtime.log")))
-    else {
-        return;
-    };
+    let path = crate::util::log_file("netprofiles-runtime.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "float: {}", msg);
     }

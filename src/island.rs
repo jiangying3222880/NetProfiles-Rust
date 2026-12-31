@@ -24,7 +24,8 @@ static LAST: Mutex<Option<bool>> = Mutex::new(None);
 /// 串行化启停，防止设置页与启动流程同时操作
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 必须复用 notchi 原版路径（`%APPDATA%\Notchi\settings.json`，可被 STABAR_HOME 覆盖）。
+/// 灵动岛设置路径：跟随 `STABAR_HOME`（main.rs 启动时已指向 exe 同目录），
+/// 因此实际落在软件同目录的 `settings.json`，与 `profiles.json` 放一起。
 /// 曾经误用 `%LOCALAPPDATA%\Notchi\`（那是缓存/日志目录），导致设置页读到一份
 /// 自己写出来的垃圾配置：点保存后重开永远显示默认值，真实灵动岛也读不到改动。
 pub fn notchi_settings_path() -> Option<std::path::PathBuf> {
@@ -187,7 +188,7 @@ fn write_log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("netprofiles-runtime.log")
+        .open(crate::util::log_file("netprofiles-runtime.log"))
     {
         use std::io::Write;
         let _ = writeln!(f, "island: {}", msg);

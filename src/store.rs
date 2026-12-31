@@ -1125,9 +1125,14 @@ fn log_stamp() -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s)
 }
 
-/// 追加一行到数据目录下的 `NetProfiles-data.log`（尽力而为，失败不打扰用户）
+/// 追加 `NetProfiles-data.log`（尽力而为，失败不打扰用户）。
+/// 正式运行时统一写 exe 同目录的 `logs\`；单测用临时目录时仍写配置旁。
 fn log_to_file(data_file: &Path, msg: &str) {
-    let p = parent_dir(data_file).join("NetProfiles-data.log");
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+    let p = match exe_dir {
+        Some(d) if parent_dir(data_file) == d => crate::util::log_file("NetProfiles-data.log"),
+        _ => parent_dir(data_file).join("NetProfiles-data.log"),
+    };
     // 超过 512KB 就重开一份，避免日志无限增长
     if let Ok(md) = fs::metadata(&p) {
         if md.len() > 512 * 1024 {

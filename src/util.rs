@@ -505,17 +505,26 @@ pub fn now_stamp() -> String {
 
 // ---------- 运行期落盘日志 ----------
 
-/// 运行期日志文件路径：exe 同目录（绿色版），不可写时退回临时目录。
-fn runtime_log_path() -> std::path::PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("netprofiles-runtime.log");
-            if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() {
-                return p;
-            }
-        }
+/// 统一日志目录：exe 同目录的 `logs\`，方便集中管理与清理。
+pub fn logs_dir() -> std::path::PathBuf {
+    let d = exe_dir_file("logs");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// 统一日志文件路径；不可写时退回临时目录。
+pub fn log_file(name: &str) -> std::path::PathBuf {
+    let p = logs_dir().join(name);
+    if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() {
+        p
+    } else {
+        std::env::temp_dir().join(name)
     }
-    std::env::temp_dir().join("netprofiles-runtime.log")
+}
+
+/// 运行期日志文件路径：统一放 `logs\`，不可写时退回临时目录。
+fn runtime_log_path() -> std::path::PathBuf {
+    log_file("netprofiles-runtime.log")
 }
 
 /// 落盘一行运行期日志。
@@ -534,7 +543,7 @@ pub fn log_line(msg: &str) {
 #[allow(dead_code)]
 pub fn trace(s: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("trace.log") {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_file("trace.log")) {
         let _ = writeln!(f, "{}", s);
     }
 }
