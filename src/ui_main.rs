@@ -1,5 +1,6 @@
 //! 主窗口：分区布局 + 树 + 编辑区（含多 IP 列表）+ 工具 + 日志
 
+use crate::dpi;
 use crate::netinfo::{self};
 use crate::theme;
 use std::os::windows::process::CommandExt;
@@ -9,7 +10,9 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HFONT};
+use windows_sys::Win32::Graphics::Gdi::{
+    DeleteObject, InvalidateRect, ScreenToClient, SelectObject, SetTextColor, UpdateWindow, HGDIOBJ, HFONT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDFRAME, SS_ETCHEDVERT, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::{
@@ -31,6 +34,15 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_DEVICECHANGE_V: u32 = 0x0219;
+/// windows-sys 0.59 未导出这些 Win32 常量/函数，直接按 user32 声明
+const WM_DPICHANGED: u32 = 0x02E0;
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_ALLCHILDREN: u32 = 0x0080;
+#[link(name = "user32")]
+extern "system" {
+    fn RedrawWindow(hwnd: HWND, lprcUpdate: *const RECT, hrgnUpdate: isize, flags: u32) -> i32;
+}
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -186,8 +198,8 @@ pub fn create() -> HWND {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            996,
-            809,
+            dpi::s(996),
+            dpi::s(809),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -219,15 +231,16 @@ unsafe fn ctl(class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, wd: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        wd,
-        ht,
+        dpi::s(x),
+        dpi::s(y),
+        dpi::s(wd),
+        dpi::s(ht),
         ui().hwnd,
         id as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    dpi::register(h, x, y, wd, ht);
     apply_font(h, ui().font);
     h
 }
@@ -389,7 +402,7 @@ unsafe fn build_controls() {
         let mut col: LVCOLUMNW = zeroed();
         col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
         col.fmt = LVCFMT_LEFT;
-        col.cx = *cx;
+        col.cx = dpi::s(*cx);
         let mut t = w(name);
         col.pszText = t.as_mut_ptr();
         SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);
@@ -462,9 +475,21 @@ pub fn now_full() -> String {
 
 // ---------- 模块间访问器（settings / tray / 工具窗共用） ----------
 
+/// 当前 DPI 对应的主 UI 字体；DPI 变化时自动重建（供设置页/工具窗共用）
 pub fn ui_font() -> HFONT {
-    unsafe { ui().font }
+    unsafe {
+        let d = crate::dpi::current();
+        if ui().font.is_null() || UI_FONT_DPI != d {
+            if !ui().font.is_null() {
+                DeleteObject(ui().font as HGDIOBJ);
+            }
+            ui().font = make_font();
+            UI_FONT_DPI = d;
+        }
+        ui().font
+    }
 }
+static mut UI_FONT_DPI: u32 = 96;
 
 pub fn main_hwnd() -> HWND {
     unsafe { ui().hwnd }
@@ -1643,7 +1668,7 @@ unsafe fn begin_cell_edit(row: usize, col: usize) {
     if ed.is_null() {
         return;
     }
-    apply_font(ed, ui().font);
+    apply_font(ed, ui_font());
     let old = SetWindowLongPtrW(ed, GWLP_WNDPROC, cell_edit_proc as *const () as isize);
     SetWindowLongPtrW(ed, GWLP_USERDATA, old);
     CELL_EDIT = Some(ed);
@@ -2605,7 +2630,8 @@ unsafe fn open_control(args: &str) {
 }
 
 pub unsafe fn init_after_show() {
-    ui().font = make_font();
+    dpi::sync_from_window(ui().hwnd);
+    ui_font();
     build_controls();
     refresh_adapters();
     refresh_tree("");
@@ -2708,17 +2734,22 @@ unsafe fn on_tree_notify(nm: *const NMTREEVIEWW) -> LRESULT {
     0
 }
 
-/// 分组标题用的粗体（只创建一次，避免每次绘制泄漏 GDI 对象）
+/// 分组标题用的粗体（按 DPI 缓存，避免每次绘制泄漏 GDI 对象）
 static mut BOLD_FONT: HFONT = std::ptr::null_mut();
+static mut BOLD_FONT_DPI: u32 = 96;
 
 unsafe fn bold_font() -> HFONT {
-    let f = BOLD_FONT;
-    if f.is_null() {
+    let d = crate::dpi::current();
+    if BOLD_FONT.is_null() || BOLD_FONT_DPI != d {
+        if !BOLD_FONT.is_null() {
+            DeleteObject(BOLD_FONT as HGDIOBJ);
+        }
         let nf = make_bold_font();
         *std::ptr::addr_of_mut!(BOLD_FONT) = nf;
+        *std::ptr::addr_of_mut!(BOLD_FONT_DPI) = d;
         nf
     } else {
-        f
+        BOLD_FONT
     }
 }
 
@@ -2787,6 +2818,27 @@ unsafe fn tree_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+/// DPI 切换时给子控件换新字体（粗体/等宽按原角色保留）
+static mut REFRESH_OLD_BOLD: HFONT = std::ptr::null_mut();
+const GWLP_HFONT_: i32 = -16;
+
+unsafe extern "system" fn refresh_font_child(h: HWND, _: LPARAM) -> i32 {
+    let old = GetWindowLongPtrW(h, GWLP_HFONT_) as HFONT;
+    let is_log = GetDlgCtrlID(h) == IDC_LOG;
+    let f = if is_log {
+        make_mono_font()
+    } else if !REFRESH_OLD_BOLD.is_null() && old == REFRESH_OLD_BOLD {
+        bold_font()
+    } else {
+        ui_font()
+    };
+    SendMessageW(h, WM_SETFONT, f as usize, 1);
+    if is_log {
+        DeleteObject(f as HGDIOBJ);
+    }
+    1
+}
+
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
@@ -2801,12 +2853,37 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_GETMINMAXINFO => {
-            // 宽度锁 996（980 客户区 + 边框），高度可拉
+            // 宽度锁 996（980 客户区 + 边框），高度可拉；按当前 DPI 等比缩放
             let mmi = lp as *mut MINMAXINFO;
-            (*mmi).ptMinTrackSize.x = 996;
-            (*mmi).ptMinTrackSize.y = 619;
-            (*mmi).ptMaxTrackSize.x = 996;
-            (*mmi).ptMaxTrackSize.y = 4000;
+            (*mmi).ptMinTrackSize.x = dpi::s(996);
+            (*mmi).ptMinTrackSize.y = dpi::s(619);
+            (*mmi).ptMaxTrackSize.x = dpi::s(996);
+            (*mmi).ptMaxTrackSize.y = dpi::s(4000);
+            0
+        }
+        WM_DPICHANGED => {
+            // 系统缩放调整或窗口拖到不同缩放的显示器：全局 DPI、字体、控件坐标同步更新
+            let new_dpi = (wp & 0xFFFF) as u32;
+            let old_bold = bold_font();
+            dpi::set(new_dpi);
+            let _ = ui_font();
+            let _ = bold_font();
+            REFRESH_OLD_BOLD = old_bold;
+            EnumChildWindows(hwnd, Some(refresh_font_child), 0);
+            dpi::relayout();
+            let rc = lp as *const RECT;
+            if !rc.is_null() {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (*rc).left,
+                    (*rc).top,
+                    (*rc).right - (*rc).left,
+                    (*rc).bottom - (*rc).top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            RedrawWindow(hwnd, null(), 0, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
             0
         }
         WM_COMMAND => {

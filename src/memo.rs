@@ -1142,7 +1142,7 @@ unsafe fn build(hwnd: HWND) {
         let mut col: LVCOLUMNW = zeroed();
         col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
         col.fmt = LVCFMT_LEFT;
-        col.cx = *cx;
+        col.cx = crate::dpi::s(*cx);
         let mut t = w(name);
         col.pszText = t.as_mut_ptr();
         SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);
@@ -1184,15 +1184,16 @@ unsafe fn ctl_in(
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        wd,
-        ht,
+        crate::dpi::s(x),
+        crate::dpi::s(y),
+        crate::dpi::s(wd),
+        crate::dpi::s(ht),
         parent,
         id as usize as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    crate::dpi::register(hctl, x, y, wd, ht);
     // 无条件设字体：之前按 id != -1 过滤，导致所有纯文字标签（字段名、提示语）
     // 落到系统默认的宋体上，和按钮/输入框的微软雅黑混在一起，一眼就能看出不一致。
     apply_font(hctl, crate::ui_main::ui_font());
@@ -1226,7 +1227,12 @@ pub fn show(parent: HWND) {
         RegisterClassW(&wc);
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
-        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: CW, bottom: CH };
+        let mut rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: crate::dpi::s(CW),
+            bottom: crate::dpi::s(CH),
+        };
         AdjustWindowRect(&mut rc, style, 0);
         let wd = rc.right - rc.left;
         let ht = rc.bottom - rc.top;

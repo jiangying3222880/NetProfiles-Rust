@@ -206,15 +206,16 @@ unsafe fn ctl_in(
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        wd,
-        ht,
+        crate::dpi::s(x),
+        crate::dpi::s(y),
+        crate::dpi::s(wd),
+        crate::dpi::s(ht),
         parent,
         id as usize as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    crate::dpi::register(hctl, x, y, wd, ht);
     // 无条件设字体：之前按 id != -1 过滤，导致说明文字这类标签用系统默认宋体，
     // 与本窗口其余控件、以及主界面的微软雅黑不一致。
     apply_font(hctl, crate::ui_main::ui_font());
@@ -248,7 +249,12 @@ pub fn show(parent: HWND) {
         RegisterClassW(&wc);
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
-        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: CW, bottom: CH };
+        let mut rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: crate::dpi::s(CW),
+            bottom: crate::dpi::s(CH),
+        };
         AdjustWindowRect(&mut rc, style, 0);
         let wd = rc.right - rc.left;
         let ht = rc.bottom - rc.top;

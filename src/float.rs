@@ -562,7 +562,16 @@ unsafe fn window_height(h: HWND) -> (i32, bool) {
     }
 }
 
-/// 内容宽度自适应：取各行宽度最大值 + 内边距
+/// 每段数值的固定模板宽度：单行/非固定列模式也按模板分配槽位，
+/// 宽度只由标签 + 模板决定，不随实时数字位数变化，避免窗口宽度抖动与重影。
+fn val_template(label: &str) -> &'static str {
+    match label {
+        "↑" | "↓" => "999.99 GB/s",
+        _ => "100%",
+    }
+}
+
+/// 内容宽度：按标签 + 数值模板 + 间距计算，与实时数值位数无关
 unsafe fn measure_window_width(h: HWND) -> i32 {
     let s = perf::latest();
     let cfg = cfg_cached();
@@ -580,15 +589,15 @@ unsafe fn measure_window_width(h: HWND) -> i32 {
         cl.total
     } else {
         let mut w1 = pad;
-        for (label, val) in &row1 {
-            w1 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
+        for (label, _) in &row1 {
+            w1 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val_template(label)) + gap;
         }
         let mut w2 = pad;
-        for (label, val) in &row2 {
-            w2 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val) + gap;
+        for (label, _) in &row2 {
+            w2 += measure_dc(mem_dc, label) + measure_dc(mem_dc, val_template(label)) + gap;
         }
         // 双行：两行各自独立，取较宽者；单行：两段接在同一行尾部，宽度必须相加。
-        // 铁律是"画什么就量什么"——否则内容会被窗口右缘裁掉。
+        // 都按固定模板算，宽度恒定；"画什么就量什么"保证内容不被右缘裁掉。
         if double { w1.max(w2) } else { w1 + (w2 - pad) }
     };
     SelectObject(mem_dc, old);
@@ -986,6 +995,7 @@ unsafe fn paint(hwnd: HWND) {
             text_out(mem, &mut vx, line_h, line_h, val);
         }
     } else {
+        // 顺序拼接也按固定数值模板推进游标：窗口宽度恒定，不随数字位数抖动
         let mut x = pad;
         for (label, val) in &row1 {
             let (lc, vc) = match label.as_str() {
@@ -993,11 +1003,14 @@ unsafe fn paint(hwnd: HWND) {
                 "↓" => (pal.down, pal.val),
                 _ => (pal.label, pal.val),
             };
+            let lw = measure_dc(mem, label);
+            let mut lx = x;
             SetTextColor(mem, lc);
-            text_out(mem, &mut x, 0, line_h, label);
+            text_out(mem, &mut lx, 0, line_h, label);
+            let mut vx = x + lw;
             SetTextColor(mem, vc);
-            text_out(mem, &mut x, 0, line_h, val);
-            x += gap;
+            text_out(mem, &mut vx, 0, line_h, val);
+            x += lw + measure_dc(mem, val_template(label)) + gap;
         }
         let (y2, mut x2) = if double { (line_h, pad) } else { (0, x) };
         for (label, val) in &row2 {
@@ -1005,11 +1018,14 @@ unsafe fn paint(hwnd: HWND) {
                 "⚡" | "🔋" => (pal.bat, pal.val),
                 _ => (pal.label, pal.val),
             };
+            let lw = measure_dc(mem, label);
+            let mut lx = x2;
             SetTextColor(mem, lc);
-            text_out(mem, &mut x2, y2, line_h, label);
+            text_out(mem, &mut lx, y2, line_h, label);
+            let mut vx = x2 + lw;
             SetTextColor(mem, vc);
-            text_out(mem, &mut x2, y2, line_h, val);
-            x2 += gap;
+            text_out(mem, &mut vx, y2, line_h, val);
+            x2 += lw + measure_dc(mem, val_template(label)) + gap;
         }
     }
 

@@ -2997,28 +2997,15 @@ impl App {
         self.skin.map_or(self.st.settings.style, |s| s.style)
     }
 
-    /// Lee otra vez la skin de Rusty Files (D157): al arrancar, al abrir el
-    /// notch, cuando Windows avisa de un cambio y al tocar el interruptor. Sin
-    /// hilo ni temporizador: un cambio en Rusty Files con el notch cerrado se
-    /// ve al abrirlo.
+    /// Rusty Files 皮肤联动已移除：灵动岛只用自带样式。
+    /// 仅在存在历史残留 skin 时清一次，保证强调色与玻璃状态复原。
     fn refresh_skin(&mut self) {
-        let on = self.st.settings.follow_rusty_skin && crate::addon::layout().is_addon() && !self.simulate;
-        let skin = on.then(crate::addon::rusty_skin);
-        if skin == self.skin {
+        if self.skin.is_none() {
             return;
         }
-        match skin {
-            Some(s) => pinfo!(
-                "skin: Rusty Files, {} {:?} with accent #{:06X}",
-                if s.dark { "dark" } else { "light" },
-                s.style,
-                s.notch_accent
-            ),
-            None => pinfo!("skin: Notchi's own"),
-        }
         let old_style = self.style();
-        self.skin = skin;
-        self.gfx.set_accent(skin.map(|s| Color::hex(s.notch_accent)));
+        self.skin = None;
+        self.gfx.set_accent(None);
         // Pasar a un cristal saca el notch de las capturas, como al elegirlo
         // a mano (D118): si no, el cristal se vería a sí mismo.
         if self.style() != old_style && self.style().is_glass() && !self.st.settings.hide_in_capture {
@@ -3032,7 +3019,7 @@ impl App {
         }
         self.request_frame();
         if let Some(w) = &mut self.settings_win {
-            w.set_skin(skin);
+            w.set_skin(None);
         }
     }
 
@@ -3265,9 +3252,6 @@ impl App {
         // rehacen; el resto se pinta con el nuevo en el frame siguiente (D147).
         if (old.language_chosen, old.language) != (new.language_chosen, new.language) {
             self.reapply_language();
-        }
-        if old.follow_rusty_skin != new.follow_rusty_skin {
-            self.refresh_skin();
         }
         let e = settings_effects(&old, &new, self.st.page);
         if old.devices.enabled && !new.devices.enabled {

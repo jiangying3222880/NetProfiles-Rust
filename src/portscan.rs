@@ -106,7 +106,12 @@ pub fn show_with(parent: HWND, host: &str, ports: &str, autostart: bool) {
         RegisterClassW(&wc);
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX) as u32;
-        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: CW, bottom: CH };
+        let mut rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: crate::dpi::s(CW),
+            bottom: crate::dpi::s(CH),
+        };
         AdjustWindowRect(&mut rc, style, 0);
         let mut pr = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(parent, &mut pr);
@@ -153,15 +158,16 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        wd,
-        ht,
+        crate::dpi::s(x),
+        crate::dpi::s(y),
+        crate::dpi::s(wd),
+        crate::dpi::s(ht),
         h(),
         id as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    crate::dpi::register(c, x, y, wd, ht);
     apply_font(c, crate::ui_main::ui_font());
     c
 }
@@ -225,22 +231,23 @@ unsafe fn build() {
         w("SysListView32").as_ptr(),
         w("").as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
-        16,
-        160,
-        748,
-        440,
+        crate::dpi::s(16),
+        crate::dpi::s(160),
+        crate::dpi::s(748),
+        crate::dpi::s(440),
         h(),
         IDC_LIST as *mut c_void,
         GetModuleHandleW(null()),
         null() as *const c_void,
     );
+    crate::dpi::register(lv, 16, 160, 748, 440);
     apply_font(lv, crate::ui_main::ui_font());
     let cols = [("端口", 110), ("协议", 80), ("状态", 110), ("耗时(ms)", 110), ("说明", 330)];
     for (i, (name, cx)) in cols.iter().enumerate() {
         let mut col: LVCOLUMNW = zeroed();
         col.mask = (LVCF_TEXT | LVCF_WIDTH | LVCF_FMT) as u32;
         col.fmt = LVCFMT_LEFT as i32;
-        col.cx = *cx;
+        col.cx = crate::dpi::s(*cx);
         let mut t = w(name);
         col.pszText = t.as_mut_ptr();
         SendMessageW(lv, LVM_INSERTCOLUMNW, i as usize, &col as *const _ as isize);

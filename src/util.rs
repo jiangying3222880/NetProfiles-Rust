@@ -47,11 +47,22 @@ pub fn exe_dir_file(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(name))
 }
 
-/// 微软雅黑 UI 9pt（-12px）——比"微软雅黑"字面更紧凑现代，是 Win10/11 系统默认 UI 字体
+/// 微软雅黑 UI 9pt（-12px @96DPI）——比"微软雅黑"字面更紧凑现代，是 Win10/11 系统默认 UI 字体。
+/// 字号随当前显示器 DPI 等比放大（175% → 21px），保证高分屏上清晰可读。
 pub fn make_font() -> HFONT {
+    make_font_px(12, false)
+}
+
+/// 微软雅黑 UI 9pt 粗体（随 DPI 缩放）
+pub fn make_bold_font() -> HFONT {
+    make_font_px(12, true)
+}
+
+/// 日志等宽字体 Consolas 9pt（随 DPI 缩放，对齐看列）
+pub fn make_mono_font() -> HFONT {
     unsafe {
         CreateFontW(
-            -12,
+            -crate::dpi::s(12),
             0,
             0,
             0,
@@ -59,33 +70,21 @@ pub fn make_font() -> HFONT {
             0,
             0,
             0,
-            1, /* DEFAULT_CHARSET */
+            1,
             0,
             0,
-            5, /* CLEARTYPE_QUALITY */
+            5,
             0,
-            w("Microsoft YaHei UI").as_ptr(),
+            w("Consolas").as_ptr(),
         )
     }
 }
 
-/// 微软雅黑 UI 9pt 粗体
-pub fn make_bold_font() -> HFONT {
-    unsafe {
-        CreateFontW(-12, 0, 0, 0, 700 /* FW_BOLD */, 0, 0, 0, 1, 0, 0, 5, 0, w("Microsoft YaHei UI").as_ptr())
-    }
-}
-
-/// 日志等宽字体 Consolas 9pt（对齐看列）
-pub fn make_mono_font() -> HFONT {
-    unsafe { CreateFontW(-12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, 1, 0, 0, 5, 0, w("Consolas").as_ptr()) }
-}
-
-/// 任意像素高度/粗细的字体（-px 表示字符高度，正数表示单元格高度）
+/// 任意像素高度/粗细的字体（px 为 96 DPI 基准，-px 表示字符高度，随 DPI 缩放）
 pub fn make_font_px(px: i32, bold: bool) -> HFONT {
     unsafe {
         CreateFontW(
-            -px,
+            -crate::dpi::s(px),
             0,
             0,
             0,

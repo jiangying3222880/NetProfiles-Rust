@@ -80,10 +80,11 @@ pub unsafe fn draw_primary_button(dis: *const DRAWITEMSTRUCT) {
     let mut buf = [0u16; 128];
     let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
     let mut rc = d.rcItem;
-    rc.left += 2;
-    rc.right -= 2;
-    rc.top += 2;
-    rc.bottom -= 2;
+    let p = crate::dpi::s(2);
+    rc.left += p;
+    rc.right -= p;
+    rc.top += p;
+    rc.bottom -= p;
     // 手动居中：取文本尺寸后按按钮客户区算居中坐标，ExtTextOut 输出
     let mut size = SIZE { cx: 0, cy: 0 };
     GetTextExtentPoint32W(hdc, buf.as_ptr(), n, &mut size);
@@ -118,16 +119,16 @@ pub unsafe fn draw_tab(dis: *const DRAWITEMSTRUCT, selected: bool) {
     let mut size = SIZE { cx: 0, cy: 0 };
     GetTextExtentPoint32W(hdc, buf.as_ptr(), n, &mut size);
     let tx = d.rcItem.left + ((d.rcItem.right - d.rcItem.left) - size.cx) / 2;
-    let ty = d.rcItem.top + ((d.rcItem.bottom - d.rcItem.top) - size.cy) / 2 - 1;
+    let ty = d.rcItem.top + ((d.rcItem.bottom - d.rcItem.top) - size.cy) / 2 - crate::dpi::s(1);
     ExtTextOutW(hdc, tx, ty, 0, std::ptr::null(), buf.as_ptr(), n as u32, std::ptr::null());
     SelectObject(hdc, old);
 
     if selected {
         // 底部 2px 强调线，左右各留 12px 不顶到边
         let line = RECT {
-            left: d.rcItem.left + 12,
-            top: d.rcItem.bottom - 2,
-            right: d.rcItem.right - 12,
+            left: d.rcItem.left + crate::dpi::s(12),
+            top: d.rcItem.bottom - crate::dpi::s(2),
+            right: d.rcItem.right - crate::dpi::s(12),
             bottom: d.rcItem.bottom,
         };
         let b: HBRUSH = CreateSolidBrush(CLR_ACCENT);

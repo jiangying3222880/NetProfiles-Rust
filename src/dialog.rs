@@ -66,8 +66,8 @@ pub fn prompt_input(parent: HWND, title: &str, label: &str, initial: &str) -> Op
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
         let mut rc: RECT = zeroed();
-        rc.right = CW;
-        rc.bottom = CH;
+        rc.right = crate::dpi::s(CW);
+        rc.bottom = crate::dpi::s(CH);
         AdjustWindowRect(&mut rc, style, 0);
         let wd = rc.right - rc.left;
         let ht = rc.bottom - rc.top;
@@ -100,20 +100,23 @@ pub fn prompt_input(parent: HWND, title: &str, label: &str, initial: &str) -> Op
 
         let hinst2 = GetModuleHandleW(null());
         let mk = |cls: &str, text: &str, st: u32, x: i32, y: i32, wd2: i32, ht2: i32, id: i32| {
-            CreateWindowExW(
+            let c = CreateWindowExW(
                 if cls == "EDIT" { WS_EX_CLIENTEDGE } else { 0 },
                 w(cls).as_ptr(),
                 w(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | st,
-                x,
-                y,
-                wd2,
-                ht2,
+                crate::dpi::s(x),
+                crate::dpi::s(y),
+                crate::dpi::s(wd2),
+                crate::dpi::s(ht2),
                 hwnd,
                 id as *mut c_void,
                 hinst2,
                 null() as *const c_void,
-            )
+            );
+            crate::dpi::register(c, x, y, wd2, ht2);
+            apply_font(c, crate::ui_main::ui_font());
+            c
         };
         mk("STATIC", label, 0, 18, 20, 120, 18, -1);
         let edit = mk("EDIT", initial, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 18, 46, CW - 36, 25, IDC_EDIT);

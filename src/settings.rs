@@ -17,11 +17,47 @@ use windows_sys::Win32::UI::Controls::{
     LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
     LVS_REPORT,
 };
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, HGDIOBJ};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+const WM_DPICHANGED: u32 = 0x02E0;
 const CW: i32 = 480; // 客户区宽
 const CH: i32 = 680; // 任务栏数据条页新增「文字颜色」区，底部按钮随 CH 下移
+/// 常规页「界面缩放」下拉（18 不与各页控件 ID 冲突）
+const IDC_DISPLAY_SCALE: i32 = 18;
+const SCALE_OPTIONS: [(&str, &str); 8] = [
+    ("自动（跟随系统）", "auto"),
+    ("100%", "100"),
+    ("125%", "125"),
+    ("150%", "150"),
+    ("175%", "175"),
+    ("200%", "200"),
+    ("225%", "225"),
+    ("250%", "250"),
+];
+
+/// 设置窗专用缩放 DPI：一般跟随全局，但受屏幕工作区尺寸限制，
+/// 避免 175% 下 680×1.75=1190 高的窗口超出小屏导致「保存/取消」被裁掉。
+static mut SCALE_DPI: u32 = 96;
+
+unsafe fn sc(px: i32) -> i32 {
+    crate::dpi::scale_with(px, SCALE_DPI)
+}
+
+unsafe fn calc_scale_dpi() -> u32 {
+    let base = crate::dpi::current();
+    // SPI_GETWORKAREA(0x0030)：GetSystemMetrics(SM_CXWORKAREA) 在部分环境返回 0
+    let mut wr: RECT = zeroed();
+    let ok = SystemParametersInfoW(0x0030, 0, &mut wr as *mut RECT as *mut c_void, 0);
+    let (work_w, work_h) = if ok != 0 && wr.right > wr.left && wr.bottom > wr.top {
+        ((wr.right - wr.left) as u32, (wr.bottom - wr.top) as u32)
+    } else {
+        (GetSystemMetrics(0) as u32, GetSystemMetrics(1) as u32)
+    };
+    let max_h = work_h.saturating_sub(40) * 96 / CH as u32;
+    let max_w = work_w.saturating_sub(16) * 96 / CW as u32;
+    base.min(max_h).min(max_w).max(96)
+}
 
 const IDC_AUTOSTART: i32 = 10;
 const IDC_IMPORT: i32 = 11;
@@ -296,6 +332,7 @@ pub fn show(parent: HWND) {
             SetForegroundWindow(h());
             return;
         }
+        SCALE_DPI = calc_scale_dpi();
         PAGE = 0;
         TOP = 0;
         BUILDING = None;
@@ -334,8 +371,8 @@ pub fn show(parent: HWND) {
         // 计算含边框的窗口尺寸（此前 0×0 创建，GetWindowRect 拿回 0 尺寸，内容全被裁掉只剩标题栏）
         let wstyle = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
         let mut wrc: RECT = zeroed();
-        wrc.right = CW;
-        wrc.bottom = CH;
+        wrc.right = sc(CW);
+        wrc.bottom = sc(CH);
         AdjustWindowRect(&mut wrc, wstyle, 0);
         let wd = wrc.right - wrc.left;
         let ht = wrc.bottom - wrc.top;
@@ -382,20 +419,22 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
     // 只有输入类控件保留凹边框；按钮/复选框/静态文本全部平铺，
     // 否则每个复选框都带一圈下陷的方框（用户反馈"方框陷进去"的根源）
     let ex = if class == "EDIT" || class == "COMBOBOX" { WS_EX_CLIENTEDGE } else { 0 };
+    let by = y + *std::ptr::addr_of!(BUILD_DY);
     let h = CreateWindowExW(
         ex,
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y + *std::ptr::addr_of!(BUILD_DY),
-        wd,
-        ht,
+        sc(x),
+        sc(by),
+        sc(wd),
+        sc(ht),
         h(),
         id as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    crate::dpi::register_with_dpi(h, x, by, wd, ht, SCALE_DPI);
     apply_font(h, crate::ui_main::ui_font());
     // 按页登记，换页时整页切显隐
     if let Some(p) = *std::ptr::addr_of!(BUILDING) {
@@ -897,11 +936,24 @@ unsafe fn save() {
     // 灵动岛：开关键在 profiles.json，其余全部字段生成补丁下发到同进程内置 notchi
     let island_patch = collect_island_patch();
     store.s_set_bool("island.enabled", get_check(IDC_IS_ON));
+    let sel = SendMessageW(GetDlgItem(h(), IDC_DISPLAY_SCALE), CB_GETCURSEL, 0, 0);
+    let scale_key = SCALE_OPTIONS.get(sel as usize).map(|(_, k)| *k).unwrap_or("auto");
+    store.s_set_str("settings.displayScale", scale_key);
     if let Err(e) = store.save() {
         MessageBoxW(h(), w(&e).as_ptr(), w("保存失败").as_ptr(), 0x10);
         return;
     }
     crate::island::apply_patch(&island_patch);
+    // 界面缩放：保存后即时重排主窗/设置窗/工具窗，无需重启
+    let old_dpi = crate::dpi::current();
+    let new_dpi = crate::dpi::scale_from_store(crate::dpi::system_dpi());
+    if new_dpi != old_dpi {
+        crate::dpi::set(new_dpi);
+        let wp = (((old_dpi & 0xFFFF) << 16) | (new_dpi & 0xFFFF)) as usize;
+        PostMessageW(crate::ui_main::main_hwnd(), WM_DPICHANGED, wp, 0);
+        PostMessageW(h(), WM_DPICHANGED, wp, 0);
+        crate::dpi::relayout();
+    }
     // 开机自启
     let want = get_check(IDC_AUTOSTART);
     let cur = netinfo::is_auto_start();
@@ -1263,6 +1315,27 @@ unsafe fn build() {
     ctl("BUTTON", "导出 CSV 配置…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 154, 68, 130, 26, IDC_EXPORT_CSV);
     let csv_tip = ctl("STATIC", "CSV 只含配置条目，\r\n不含 ID / 分组顺序 / 托盘设置", 0, 292, 68, 170, 32, -1);
     let _ = csv_tip;
+    // 界面缩放：高分屏（如 4K 175%）字体过小时，用户可手动指定更大比例
+    let slbl = ctl("STATIC", "界面缩放:", SS_RIGHT as u32, 14, 112, 70, 22, -1);
+    let _ = slbl;
+    let scl = ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 92, 110, 130, 220, IDC_DISPLAY_SCALE);
+    for (label, _) in SCALE_OPTIONS {
+        SendMessageW(scl, CB_ADDSTRING, 0, w(label).as_ptr() as isize);
+    }
+    let cur_scale = crate::store::Store::load().s_str("settings.displayScale", "auto");
+    let sel = SCALE_OPTIONS.iter().position(|(_, k)| *k == cur_scale).unwrap_or(0);
+    SendMessageW(scl, CB_SETCURSEL, sel as usize, 0);
+    let stip = ctl(
+        "STATIC",
+        "自动=跟随系统缩放；高分屏字小时可手动选更大比例（保存后立即生效）",
+        0,
+        236,
+        114,
+        CW - 250,
+        32,
+        -1,
+    );
+    let _ = stip;
 
     // ===== 第 1 页：托盘动作 =====
     *std::ptr::addr_of_mut!(BUILDING) = Some(1);
@@ -1310,20 +1383,22 @@ unsafe fn build() {
     check("WiFi 密码", 24, 378, 180, IDC_SHOW_WIFI_PWD);
     let ln = ctl("STATIC", "要显示的网卡（取消勾选则不显示）:", 0, 220, 210, 210, 18, IDC_LBL_NIC);
     let _ = ln;
+    let lv_y = 232 + *std::ptr::addr_of!(BUILD_DY);
     let lv = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         w("SysListView32").as_ptr(),
         w("").as_ptr(),
         WS_CHILD | WS_VISIBLE | LVS_REPORT | WS_TABSTOP as u32,
-        220,
-        232 + *std::ptr::addr_of!(BUILD_DY),
-        234,
-        180,
+        sc(220),
+        sc(lv_y),
+        sc(234),
+        sc(180),
         h(),
         IDC_NICLIST as *mut c_void,
         GetModuleHandleW(null()),
         null() as *const c_void,
     );
+    crate::dpi::register_with_dpi(lv, 220, lv_y, 234, 180, SCALE_DPI);
     apply_font(lv, crate::ui_main::ui_font());
     // ListView 不走 ctl()，手动登记到第 1 页
     (*std::ptr::addr_of_mut!(PAGE_CTRLS))[1].push(lv);
@@ -1331,7 +1406,7 @@ unsafe fn build() {
     col.mask = (windows_sys::Win32::UI::Controls::LVCF_TEXT | windows_sys::Win32::UI::Controls::LVCF_WIDTH) as u32;
     let mut ct = w("网卡");
     col.pszText = ct.as_mut_ptr();
-    col.cx = 224;
+    col.cx = sc(224);
     SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as isize);
     SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT) as isize);
     // 脚注（全局设置说明）
@@ -1591,7 +1666,6 @@ unsafe fn build_island_pages(bold: HFONT) {
     *std::ptr::addr_of_mut!(BUILDING_SUB) = Some(1);
     flat_header("外观样式", 14, 96, CW - 28, bold);
     f_combo("岛样式", 14, 124, 70, 88, 130, V_STYLE, L_STYLE, "style");
-    f_check("跟随 RustyFiles 皮肤", 248, 124, 218, "follow_rusty_skin");
     f_check("精简（收起成细线）", 14, 152, 210, "minimal");
     f_check("收起态显示完整日期", 248, 152, 218, "clock_date");
     f_combo("日期格式", 14, 180, 70, 88, 130, V_DATE, L_DATE, "date_format");
@@ -1860,8 +1934,48 @@ unsafe fn show_top(p: usize) {
     }
 }
 
+/// DPI 变化时按控件角色刷新字体（保存按钮与页签用粗体）
+unsafe extern "system" fn refresh_font_child(h: HWND, _: LPARAM) -> i32 {
+    let id = GetDlgCtrlID(h);
+    let bold = id == IDC_SAVE
+        || (IDC_TAB_BASE..IDC_TAB_BASE + TOP_PAGES as i32).contains(&id)
+        || (IDC_IS_SUB_BASE..IDC_IS_SUB_BASE + IS_SUB_PAGES as i32).contains(&id);
+    let f = if bold {
+        crate::util::make_bold_font()
+    } else {
+        crate::ui_main::ui_font()
+    };
+    SendMessageW(h, WM_SETFONT, f as usize, 1);
+    if bold {
+        DeleteObject(f as HGDIOBJ);
+    }
+    1
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED => {
+            crate::dpi::set((wp & 0xFFFF) as u32);
+            SCALE_DPI = calc_scale_dpi();
+            crate::dpi::set_dpi_for_root(hwnd, SCALE_DPI);
+            let _ = crate::ui_main::ui_font();
+            EnumChildWindows(hwnd, Some(refresh_font_child), 0);
+            crate::dpi::relayout();
+            let rc = lp as *const RECT;
+            if !rc.is_null() {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (*rc).left,
+                    (*rc).top,
+                    (*rc).right - (*rc).left,
+                    (*rc).bottom - (*rc).top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
             let code = (wp >> 16) as i32;

@@ -31,7 +31,7 @@
     </dependentAssembly>
   </dependency>
 
-  <!-- 高 DPI：文字清晰不模糊（布局按 100% 设计，当前系统即 96DPI） -->
+  <!-- 高 DPI：PerMonitorV2，窗口/控件/字体由 src/dpi.rs 按实际 DPI 等比缩放（175% / 200% 清晰不糊） -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>

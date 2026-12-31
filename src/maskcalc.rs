@@ -62,7 +62,12 @@ pub fn show(parent: HWND) {
         RegisterClassW(&wc);
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
-        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: CW, bottom: CH };
+        let mut rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: crate::dpi::s(CW),
+            bottom: crate::dpi::s(CH),
+        };
         AdjustWindowRect(&mut rc, style, 0);
         let wd = rc.right - rc.left;
         let ht = rc.bottom - rc.top;
@@ -102,15 +107,16 @@ unsafe fn ctl(class: &str, text: &str, style: u32, x: i32, y: i32, wd: i32, ht: 
         w(class).as_ptr(),
         w(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        wd,
-        ht,
+        crate::dpi::s(x),
+        crate::dpi::s(y),
+        crate::dpi::s(wd),
+        crate::dpi::s(ht),
         h(),
         id as *mut c_void,
         hinst,
         null() as *const c_void,
     );
+    crate::dpi::register(c, x, y, wd, ht);
     apply_font(c, crate::ui_main::ui_font());
     c
 }

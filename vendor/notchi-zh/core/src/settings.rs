@@ -480,11 +480,6 @@ pub struct Settings {
     /// cualquier estilo (v3, D117). El cristal solo corre con él (D118).
     #[serde(deserialize_with = "or_bool::<_, false>")]
     pub hide_in_capture: bool,
-    /// Como complemento, el notch sigue la skin de Rusty Files (D157): su
-    /// tema, su énfasis y su fondo deciden el estilo y el cristal. Apagado de
-    /// serie; los ajustes propios del estilo y del cristal se guardan.
-    #[serde(deserialize_with = "or_bool::<_, false>")]
-    pub follow_rusty_skin: bool,
     #[serde(deserialize_with = "lenient")]
     pub monitor: MonitorChoice,
     #[serde(deserialize_with = "lenient")]
@@ -567,7 +562,6 @@ impl Default for Settings {
             scale: 1.0,
             hide_fullscreen: true,
             hide_in_capture: false,
-            follow_rusty_skin: false,
             monitor: MonitorChoice::Primary,
             pomodoro: PomodoroSettings::default(),
             water: WaterSettings::default(),
@@ -1131,11 +1125,6 @@ b	c"
         assert!(s.minimal);
         assert_eq!(s.water.goal_ml, 1500);
         assert_eq!(s.monitor, MonitorChoice::Primary);
-        assert!(!s.follow_rusty_skin, "un archivo de antes no sigue la skin de Rusty Files");
-        let s: Settings = serde_json::from_str(r#"{"follow_rusty_skin":true}"#).unwrap();
-        assert!(s.follow_rusty_skin);
-        let s: Settings = serde_json::from_str(r#"{"follow_rusty_skin":"sí"}"#).unwrap();
-        assert!(!s.follow_rusty_skin, "un valor ilegible toma el de serie");
     }
 
     #[test]

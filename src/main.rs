@@ -97,6 +97,7 @@ mod cams;
 mod csvio;
 mod devctl;
 mod dialog;
+mod dpi;
 mod float;
 mod ipscan;
 mod maskcalc;
@@ -418,6 +419,7 @@ fn main() {
         }
 
         let _ = GetModuleHandleW(null());
+        dpi::init_system();
         let hwnd = ui_main::create();
         if hwnd.is_null() {
             return;
